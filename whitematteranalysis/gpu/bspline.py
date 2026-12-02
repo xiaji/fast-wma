@@ -158,7 +158,12 @@ if registration_kernel.triton is not None:
 
 
 def _bspline_1d_prefilter_matrix(resolution):
-    """Return the exact (R, R) float64 1D VTK cubic B-spline prefilter matrix."""
+    """Return the (R, R) 1D VTK cubic B-spline prefilter matrix as float64.
+
+    The entries are float32 values: vtkImageBSplineCoefficients outputs float
+    by default, and the VTK reference path (_CoefficientGrid) uses the same
+    filter, so the GPU path matches it. Do not switch to double output.
+    """
     cached = _PREFILTER_MATRIX_CACHE.get(resolution)
     if cached is not None:
         return cached

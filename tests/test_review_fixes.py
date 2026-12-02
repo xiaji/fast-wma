@@ -324,5 +324,119 @@ class PipelineRobustnessTests(unittest.TestCase):
                     second = atlas_cache._spectral_cache_file(atlas_p, atlas_vtp)
         self.assertNotEqual(first, second)
 
+
+def _write_complete_output(case_dir, atlas_family='org', reg_mode='rig'):
+    import json
+    (case_dir / 'AnatomicalTracts').mkdir(parents=True)
+    (case_dir / 'AnatomicalTracts' / 'anatomical_tracts_complete.log').write_text('done')
+    (case_dir / 'qc_summary.json').write_text(json.dumps(
+        {'atlas_family': atlas_family, 'reg_mode': reg_mode, 'retained_clustered_fibers': 7}))
+
+
+class SkipExistingAndStagingTests(unittest.TestCase):
+    """Level-3 fixes: batch skip_existing and the in-process staging guard."""
+
+    def _fake_run_subject(self, calls):
+        def _run(case_id, input_path, args, session, workers, slicer_path):
+            from pathlib import Path
+            calls.append(case_id)
+            out = Path(args.output) / case_id
+            (out / 'AnatomicalTracts').mkdir(parents=True, exist_ok=True)
+            return out, {'tracts': {}, 'retained_clustered_fibers': 1, 'stage_timings_s': {}}
+        return _run
+
+    def _subjects(self, root):
+        from test_pipelines_sdk import _write_synthetic_subject
+        in_dir = root / 'in'
+        in_dir.mkdir()
+        for name in ('sub-A', 'sub-B', 'sub-C'):
+            _write_synthetic_subject(in_dir / f'{name}.vtp')
+        _write_complete_output(root / 'out' / 'sub-A')
+        _write_complete_output(root / 'out' / 'sub-C', reg_mode='nonrig')
+        return in_dir
+
+    def test_sdk_batch_skips_complete_outputs_and_rejects_mismatched_ones(self):
+        from pathlib import Path
+        from test_org_pipeline_cli import _build_synthetic_org_atlas
+        from whitematteranalysis.pipelines import ORGParcellationPipeline
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_synthetic_org_atlas(root / 'atlas')
+            in_dir = self._subjects(root)
+            calls = []
+            with patch('whitematteranalysis.pipelines.org._run_subject',
+                       side_effect=self._fake_run_subject(calls)):
+                with ORGParcellationPipeline(root / 'atlas', gpu=False, jobs=1) as pipe:
+                    batch = pipe.run_batch(in_dir, root / 'out', continue_on_error=True,
+                                           skip_existing=True)
+        self.assertEqual(calls, ['sub-B'])
+        status = {r['case_id']: r['status'] for r in batch.summary['subjects']}
+        self.assertEqual(status, {'sub-A': 'skipped', 'sub-B': 'ok', 'sub-C': 'failed'})
+        self.assertIn('reg_mode', batch.errors['sub-C'])
+        self.assertEqual((batch.summary['skipped_subjects'], batch.succeeded, batch.failed), (1, 1, 1))
+
+    def test_cli_batch_skip_existing_flag(self):
+        from pathlib import Path
+        from test_org_pipeline_cli import _build_synthetic_org_atlas
+        from whitematteranalysis.pipelines import org
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_synthetic_org_atlas(root / 'atlas')
+            in_dir = self._subjects(root)
+            calls = []
+            args = org._build_arg_parser().parse_args(
+                ['-i', str(in_dir), '-o', str(root / 'out'), '-a', str(root / 'atlas'),
+                 '-gpu', 'off', '--continue-on-error', '--skip-existing'])
+            with patch.object(org, '_run_subject', side_effect=self._fake_run_subject(calls)):
+                _, failed = org._run_pipeline_with_status(args)
+            import json
+            summary = json.loads((root / 'out' / 'batch_qc_summary.json').read_text())
+        self.assertEqual(calls, ['sub-B'])
+        self.assertEqual(failed, 1)
+        self.assertEqual(summary['skipped_subjects'], 1)
+
+    def test_live_staging_directory_is_not_deleted(self):
+        from pathlib import Path
+        from test_org_pipeline_cli import _build_synthetic_org_atlas
+        from test_pipelines_sdk import _write_synthetic_subject
+        from whitematteranalysis.pipelines import ORGParcellationPipeline, org
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_synthetic_org_atlas(root / 'atlas')
+            _write_synthetic_subject(root / 'sub-01.vtp')
+            staging = (root / 'out').resolve() / f'.staging_sub-01_{os.getpid()}'
+            staging.mkdir(parents=True)
+            (staging / 'live.txt').write_text('in use')
+            org._ACTIVE_STAGING.add(str(staging))
+            try:
+                with ORGParcellationPipeline(root / 'atlas', gpu=False, jobs=1) as pipe:
+                    with self.assertRaisesRegex(RuntimeError, 'already being processed'):
+                        pipe.run(root / 'sub-01.vtp', root / 'out')
+                self.assertTrue((staging / 'live.txt').is_file())
+            finally:
+                org._ACTIVE_STAGING.discard(str(staging))
+            # A leftover from a finished process is still replaced, and the run cleans up.
+            with ORGParcellationPipeline(root / 'atlas', gpu=False, jobs=1) as pipe:
+                pipe.run(root / 'sub-01.vtp', root / 'out')
+            self.assertFalse(staging.exists())
+            self.assertTrue((root / 'out' / 'sub-01' / 'qc_summary.json').is_file())
+            self.assertEqual(org._ACTIVE_STAGING, set())
+
+
+class NystromRejectCopyTests(unittest.TestCase):
+    """Level-3: no full-matrix numpy.delete copy when nothing is rejected."""
+
+    def test_no_delete_without_rejections(self):
+        calls = []
+        real_delete = np.delete
+
+        def _counting_delete(arr, *args, **kwargs):
+            calls.append(np.ndim(arr))
+            return real_delete(arr, *args, **kwargs)
+
+        with patch.object(wma.cluster.numpy, 'delete', side_effect=_counting_delete):
+            _build_nystrom_atlas(_interleaved_nystrom_mask())
+        self.assertNotIn(2, calls)
+
 if __name__ == '__main__':
     unittest.main()

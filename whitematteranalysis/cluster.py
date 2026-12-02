@@ -376,10 +376,11 @@ def spectral(input_polydata, number_of_clusters=200,
     reject_A = bad_idx
     print(f"<{os.path.basename(__file__)}> Rejecting n=", len(bad_idx), "/", sz, "fibers >", outlier_std_threshold, "standard deviations below the mean total fiber similarity")
 
-    A = numpy.delete(A,reject_A,0)
-    A = numpy.delete(A,reject_A,1)
-    #print A.shape, B.shape
-    B = numpy.delete(B,reject_A,0)
+    # numpy.delete always copies; B can be many GB, so skip it when nothing is rejected.
+    if len(reject_A):
+        A = numpy.delete(A,reject_A,0)
+        A = numpy.delete(A,reject_A,1)
+        B = numpy.delete(B,reject_A,0)
     #print A.shape, B.shape, reorder_embedding.shape
                     
     # Ensure that A is positive definite.
@@ -435,8 +436,9 @@ def spectral(input_polydata, number_of_clusters=200,
             bad_idx = numpy.nonzero(row_sum_2 < atlas.row_sum_threshold_for_rejection)[0]
             reject_B = bad_idx
             print(f"<{os.path.basename(__file__)}> Rejecting n=", len(bad_idx), "/", B.shape[1], "fibers >", outlier_std_threshold, "standard deviations below the mean total fiber similarity")
-            row_sum_2 = numpy.delete(row_sum_2,reject_B)
-            B = numpy.delete(B,reject_B,1)
+            if len(reject_B):
+                row_sum_2 = numpy.delete(row_sum_2,reject_B)
+                B = numpy.delete(B,reject_B,1)
 
             print(f"<{os.path.basename(__file__)}> After outlier rejection A:", A.shape, "B:", B.shape)
             print(f"<{os.path.basename(__file__)}> Row sum check (min/max, should be > 0) A:", numpy.min(atlas.row_sum_1), numpy.median(atlas.row_sum_1), numpy.max(atlas.row_sum_1),  "B:", numpy.min(row_sum_2), numpy.median(row_sum_2), numpy.max(row_sum_2))

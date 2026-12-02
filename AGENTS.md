@@ -74,6 +74,8 @@ WMA_NONRIGID_ANALYTIC_GRAD=1 wma org -i /data/sub-01.vtp -o /out -a /atlas/ORG-A
 
 # Multi-subject persistent batch
 wma org --input-dir /data/subjects -o /out -a /atlas/ORG-Atlases -r rig -j 4 -gpu on --continue-on-error
+# Rerun a batch and skip subjects whose output is already complete (same atlas family and -r)
+wma org --input-dir /data/subjects -o /out -a /atlas/ORG-Atlases -r rig -j 4 -gpu on --continue-on-error --skip-existing
 
 # Standalone affine / BSpline / Composite transform hardening (no 3D Slicer; add -i to invert)
 wma harden --pure-python -j 4 /in_dir /out_dir -t /path/to/transform.tfm
@@ -87,7 +89,7 @@ wma harden --pure-python -j 4 /in_dir /out_dir -t /path/to/transform.tfm
   - `<output>/<case_id>/AnatomicalTracts/T_*.vtp` (76 tracts for ORG / East-West, 78 for NABA)
   - `<output>/<case_id>/AnatomicalTracts/anatomical_tracts_complete.log`
   - `<output>/<case_id>/qc_summary.json` — includes `case_id`, `atlas_family`, `reg_mode`, `hardening_backend`, `gpu_used`, `gpu_float32`, `input_fibers`, `filtered_fibers`, `outlier_removed_fibers`, `retained_clustered_fibers`, `anatomical_tracts_written`, `tracts` (`{name: {fibers, points}}`), `stage_timings_s`.
-  - `<output>/batch_qc_summary.json` (batch mode) — includes `total_subjects`, `succeeded_subjects`, `failed_subjects`, `total_wall_seconds`, `subjects[]`.
+  - `<output>/batch_qc_summary.json` (batch mode) — includes `total_subjects`, `succeeded_subjects`, `failed_subjects`, `skipped_subjects`, `total_wall_seconds`, `subjects[]` (`status`: `ok`, `failed`, or `skipped`). `--skip-existing` / `run_batch(..., skip_existing=True)` skips a subject only when `qc_summary.json` and `AnatomicalTracts/anatomical_tracts_complete.log` both exist; a complete output from a different atlas family or `reg_mode` counts as a failure.
 - **Exit Codes**: `wma org`, `wma doctor`, `wma list`, and `wma harden` return `0` on success, `1` on runtime failure (or any failed subject in `wma org --input-dir` batch mode), and `2` on invalid CLI arguments or unknown commands. Legacy wrapped `bin/wm_*.py` commands (`wma build-atlas`, `wma cluster`, `wma register`, `wma separate`, `wma download-atlas`) may call bare `exit()` on validation errors and return `0`; verify expected outputs or prefer `wma org` / the Python SDK for automation.
 
 ## 5. Performance & Resource Controls

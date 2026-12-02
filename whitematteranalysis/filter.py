@@ -485,7 +485,14 @@ def _preprocess_indices(inpd, min_length_mm, remove_u=False,
     return numpy.asarray(line_indices, dtype=numpy.int64), fiber_lengths, step_size
 
 def downsample(inpd, output_number_of_lines, return_indices=False, preserve_point_data=False, preserve_cell_data=True, initial_indices=None, verbose=True, random_seed=1234):
-    """ Random (down)sampling of fibers without replacement. """
+    """ Random (down)sampling of fibers without replacement.
+
+    A non-None ``random_seed`` reseeds numpy's *global* RNG, and the draws
+    use that global state. This side effect is relied on: multi-subject
+    registration (congeal_multisubject -> register.initialize_fiber_sample)
+    samples fibers from the global state that this call leaves behind, so a
+    local RandomState here would change seeded registration results.
+    """
 
     if initial_indices is None:
         num_lines = inpd.GetNumberOfLines()

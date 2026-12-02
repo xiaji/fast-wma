@@ -120,6 +120,10 @@ def _build_arg_parser():
                         help='Write directly to <output>/<caseID> instead of staging and atomic rename.')
     parser.add_argument('--continue-on-error', action='store_true', default=False,
                         help='In batch mode, continue processing remaining subjects if one subject fails.')
+    parser.add_argument('--skip-existing', action='store_true', default=False,
+                        help='In batch mode, skip subjects whose <output>/<caseID> is already complete '
+                             '(qc_summary.json and anatomical_tracts_complete.log present). Fails if that '
+                             'output was made with a different atlas family or registration mode.')
     parser.add_argument('-no_xvfb', '--no-xvfb', action='store_true', dest='no_xvfb',
                         help='Disable automatic xvfb-run wrapper when calling Slicer.')
     parser.add_argument('--outlier-std', type=float, default=2.0,
@@ -810,6 +814,38 @@ def _resolve_slicer_executable(slicer_arg):
     return slicer_candidate.resolve()
 
 
+_ACTIVE_STAGING = set()
+_ACTIVE_STAGING_LOCK = threading.Lock()
+
+
+def _completed_subject_qc(output_root, case_id, atlas_family, reg_mode):
+    """Return the qc summary of a finished subject output, or None if it must run."""
+    final_dir = Path(output_root) / case_id
+    qc_path = final_dir / 'qc_summary.json'
+    log_path = final_dir / 'AnatomicalTracts' / 'anatomical_tracts_complete.log'
+    if not (qc_path.is_file() and log_path.is_file()):
+        return None
+    qc = json.loads(qc_path.read_text())
+    stored = (qc.get('atlas_family'), qc.get('reg_mode'))
+    if stored != (atlas_family, reg_mode):
+        raise RuntimeError(
+            f"Cannot skip {final_dir}: it was made with atlas_family={stored[0]!r}, "
+            f"reg_mode={stored[1]!r}, not {atlas_family!r}, {reg_mode!r}.")
+    return qc
+
+
+def _skipped_record(idx, case_id, subj_path, output_root, qc):
+    return {
+        'index': idx,
+        'case_id': case_id,
+        'input_file': str(subj_path),
+        'output_dir': str(Path(output_root) / case_id),
+        'status': 'skipped',
+        'total_seconds': 0.0,
+        'retained_clustered_fibers': qc.get('retained_clustered_fibers'),
+    }
+
+
 class _AtlasSession:
     """Shared atlas assets and optional GPU-resident state across subjects."""
 
@@ -981,10 +1017,23 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
             raise FileExistsError(f"Output directory already exists and is non-empty: {final_dir}")
         output_root.mkdir(parents=True, exist_ok=True)
         work_dir = output_root / f'.staging_{case_id}_{os.getpid()}'
-        if work_dir.exists():
-            shutil.rmtree(work_dir)
-        work_dir.mkdir(parents=True)
+        with _ACTIVE_STAGING_LOCK:
+            # The same case in the same process (e.g. two SDK threads) must not
+            # delete a staging directory that a live run still writes to.
+            if str(work_dir) in _ACTIVE_STAGING:
+                raise RuntimeError(f"Subject {case_id!r} is already being processed into {output_root}")
+            _ACTIVE_STAGING.add(str(work_dir))
+        staging_key = str(work_dir)
+        try:
+            if work_dir.exists():
+                shutil.rmtree(work_dir)  # left behind by an earlier process with this pid
+            work_dir.mkdir(parents=True)
+        except BaseException:
+            with _ACTIVE_STAGING_LOCK:
+                _ACTIVE_STAGING.discard(staging_key)
+            raise
     else:
+        staging_key = None
         final_dir.mkdir(parents=True, exist_ok=True)
         work_dir = final_dir
         _clean_stale_outputs(work_dir)
@@ -1437,6 +1486,10 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
         if not args.no_atomic_publish and work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)
         raise
+    finally:
+        if staging_key is not None:
+            with _ACTIVE_STAGING_LOCK:
+                _ACTIVE_STAGING.discard(staging_key)
 
     return final_dir, qc_summary
 
@@ -1741,8 +1794,15 @@ class ORGParcellationPipeline:
             tract_paths=tract_paths,
         )
 
-    def run_batch(self, inputs, output_dir, *, transform=None, continue_on_error=False):
-        """Run parcellation across multiple subjects while reusing resident atlas state."""
+    def run_batch(self, inputs, output_dir, *, transform=None, continue_on_error=False,
+                  skip_existing=False):
+        """Run parcellation across multiple subjects while reusing resident atlas state.
+
+        With ``skip_existing=True``, a subject whose output is already complete
+        (``qc_summary.json`` and ``anatomical_tracts_complete.log``) is not rerun;
+        it is recorded with ``status: 'skipped'``. A complete output made with a
+        different atlas family or registration mode counts as a failure.
+        """
         self._ensure_open()
         input_paths = _normalize_batch_inputs(inputs)
         output_root = Path(output_dir).resolve()
@@ -1754,10 +1814,18 @@ class ORGParcellationPipeline:
         errors = {}
         succeeded = 0
         failed = 0
+        skipped = 0
 
         for idx, (case_id, subj_path) in enumerate(input_paths, start=1):
             subj_start = time.perf_counter()
             try:
+                if skip_existing:
+                    qc = _completed_subject_qc(output_root, case_id, self.atlas_family,
+                                               self.config.reg_mode)
+                    if qc is not None:
+                        skipped += 1
+                        records.append(_skipped_record(idx, case_id, subj_path, output_root, qc))
+                        continue
                 res = self.run(subj_path, output_root, case_id=case_id, transform=transform)
                 succeeded += 1
                 results.append(res)
@@ -1791,6 +1859,7 @@ class ORGParcellationPipeline:
                         'total_subjects': len(input_paths),
                         'succeeded_subjects': succeeded,
                         'failed_subjects': failed,
+                        'skipped_subjects': skipped,
                         'total_wall_seconds': round(time.perf_counter() - batch_start, 6),
                         'subjects': records,
                     }
@@ -1806,6 +1875,7 @@ class ORGParcellationPipeline:
             'total_subjects': len(input_paths),
             'succeeded_subjects': succeeded,
             'failed_subjects': failed,
+            'skipped_subjects': skipped,
             'total_wall_seconds': round(time.perf_counter() - batch_start, 6),
             'subjects': records,
         }
@@ -1838,11 +1908,13 @@ def parcellate_subject(input_file, output_dir, atlas_dir, *, case_id=None, trans
         return pipe.run(input_file, output_dir, case_id=case_id, transform=transform)
 
 
-def parcellate_batch(inputs, output_dir, atlas_dir, *, transform=None, continue_on_error=False, **kwargs):
+def parcellate_batch(inputs, output_dir, atlas_dir, *, transform=None, continue_on_error=False,
+                     skip_existing=False, **kwargs):
     """Convenience wrapper to parcellate a batch of subjects with resident atlas reuse."""
     with ORGParcellationPipeline(atlas_dir, keep_resident=True, **kwargs) as pipe:
         return pipe.run_batch(
-            inputs, output_dir, transform=transform, continue_on_error=continue_on_error
+            inputs, output_dir, transform=transform, continue_on_error=continue_on_error,
+            skip_existing=skip_existing,
         )
 
 
@@ -1864,10 +1936,18 @@ def _run_pipeline_with_status(args):
         records = []
         succeeded = 0
         failed = 0
+        skipped = 0
 
         for idx, (case_id, subj_path) in enumerate(input_paths, start=1):
             subj_start = time.perf_counter()
             try:
+                if getattr(args, 'skip_existing', False):
+                    qc = _completed_subject_qc(output_root, case_id, session.resolved_atlas.family,
+                                               args.reg_mode)
+                    if qc is not None:
+                        skipped += 1
+                        records.append(_skipped_record(idx, case_id, subj_path, output_root, qc))
+                        continue
                 final_dir, qc = _run_subject(case_id, subj_path, args, session, workers, slicer_path)
                 succeeded += 1
                 records.append({
@@ -1898,6 +1978,7 @@ def _run_pipeline_with_status(args):
                         'total_subjects': len(input_paths),
                         'succeeded_subjects': succeeded,
                         'failed_subjects': failed,
+                        'skipped_subjects': skipped,
                         'total_wall_seconds': round(time.perf_counter() - batch_start, 6),
                         'subjects': records,
                     }
@@ -1913,6 +1994,7 @@ def _run_pipeline_with_status(args):
             'total_subjects': len(input_paths),
             'succeeded_subjects': succeeded,
             'failed_subjects': failed,
+            'skipped_subjects': skipped,
             'total_wall_seconds': round(time.perf_counter() - batch_start, 6),
             'subjects': records,
         }
