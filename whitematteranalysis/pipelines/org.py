@@ -1510,6 +1510,72 @@ def _batch_summary(atlas_dir, atlas_family, reg_mode, total, succeeded, failed, 
     }
 
 
+def _run_batch_loop(input_paths, output_root, run_one, *, atlas_dir, atlas_family, reg_mode,
+                    continue_on_error, skip_existing):
+    """Run ``run_one(case_id, path) -> (output_dir, qc_summary, result)`` per subject.
+
+    Shared by ``ORGParcellationPipeline.run_batch`` and the ``wma org`` batch CLI.
+    Writes ``batch_qc_summary.json`` (also before re-raising when
+    ``continue_on_error`` is false) and returns
+    ``(summary, summary_path, results, errors, failed)``.
+    """
+    output_root.mkdir(parents=True, exist_ok=True)
+    batch_start = time.perf_counter()
+    records = []
+    results = []
+    errors = {}
+    succeeded = 0
+    failed = 0
+    skipped = 0
+
+    for idx, (case_id, subj_path) in enumerate(input_paths, start=1):
+        subj_start = time.perf_counter()
+        try:
+            if skip_existing:
+                qc = _completed_subject_qc(output_root, case_id, atlas_family, reg_mode)
+                if qc is not None:
+                    skipped += 1
+                    records.append(_skipped_record(idx, case_id, subj_path, output_root, qc))
+                    continue
+            out_dir, qc, res = run_one(case_id, subj_path)
+            succeeded += 1
+            results.append(res)
+            records.append({
+                'index': idx,
+                'case_id': case_id,
+                'input_file': str(subj_path),
+                'output_dir': str(out_dir),
+                'status': 'ok',
+                'total_seconds': round(time.perf_counter() - subj_start, 6),
+                'retained_clustered_fibers': qc['retained_clustered_fibers'],
+                'stage_timings_s': qc['stage_timings_s'],
+            })
+        except Exception as exc:
+            failed += 1
+            err_msg = f'{type(exc).__name__}: {exc}'
+            errors[case_id] = err_msg
+            records.append({
+                'index': idx,
+                'case_id': case_id,
+                'input_file': str(subj_path),
+                'status': 'failed',
+                'total_seconds': round(time.perf_counter() - subj_start, 6),
+                'error': err_msg,
+            })
+            if not continue_on_error:
+                _write_batch_summary(output_root, _batch_summary(
+                    atlas_dir, atlas_family, reg_mode,
+                    len(input_paths), succeeded, failed, skipped, batch_start, records))
+                raise
+        finally:
+            gc.collect()
+
+    batch_summary = _batch_summary(atlas_dir, atlas_family, reg_mode,
+                                   len(input_paths), succeeded, failed, skipped, batch_start, records)
+    summary_path = _write_batch_summary(output_root, batch_summary)
+    return batch_summary, summary_path, results, errors, failed
+
+
 def _write_batch_summary(output_root, batch_summary):
     summary_path = Path(output_root) / 'batch_qc_summary.json'
     tmp_path = None
@@ -1822,64 +1888,16 @@ class ORGParcellationPipeline:
         self._ensure_open()
         input_paths = _normalize_batch_inputs(inputs)
         output_root = Path(output_dir).resolve()
-        output_root.mkdir(parents=True, exist_ok=True)
 
-        batch_start = time.perf_counter()
-        records = []
-        results = []
-        errors = {}
-        succeeded = 0
-        failed = 0
-        skipped = 0
+        def run_one(case_id, subj_path):
+            res = self.run(subj_path, output_root, case_id=case_id, transform=transform)
+            return res.output_dir, res.qc_summary, res
 
-        for idx, (case_id, subj_path) in enumerate(input_paths, start=1):
-            subj_start = time.perf_counter()
-            try:
-                if skip_existing:
-                    qc = _completed_subject_qc(output_root, case_id, self.atlas_family,
-                                               self.config.reg_mode)
-                    if qc is not None:
-                        skipped += 1
-                        records.append(_skipped_record(idx, case_id, subj_path, output_root, qc))
-                        continue
-                res = self.run(subj_path, output_root, case_id=case_id, transform=transform)
-                succeeded += 1
-                results.append(res)
-                records.append({
-                    'index': idx,
-                    'case_id': case_id,
-                    'input_file': str(subj_path),
-                    'output_dir': str(res.output_dir),
-                    'status': 'ok',
-                    'total_seconds': round(time.perf_counter() - subj_start, 6),
-                    'retained_clustered_fibers': res.qc_summary['retained_clustered_fibers'],
-                    'stage_timings_s': res.qc_summary['stage_timings_s'],
-                })
-            except Exception as exc:
-                failed += 1
-                err_msg = f'{type(exc).__name__}: {exc}'
-                errors[case_id] = err_msg
-                records.append({
-                    'index': idx,
-                    'case_id': case_id,
-                    'input_file': str(subj_path),
-                    'status': 'failed',
-                    'total_seconds': round(time.perf_counter() - subj_start, 6),
-                    'error': err_msg,
-                })
-                if not continue_on_error:
-                    batch_summary = _batch_summary(
-                        self._session.atlas_base, self._session.resolved_atlas.family, self.config.reg_mode,
-                        len(input_paths), succeeded, failed, skipped, batch_start, records)
-                    _write_batch_summary(output_root, batch_summary)
-                    raise
-            finally:
-                gc.collect()
-
-        batch_summary = _batch_summary(
-            self._session.atlas_base, self._session.resolved_atlas.family, self.config.reg_mode,
-            len(input_paths), succeeded, failed, skipped, batch_start, records)
-        summary_path = _write_batch_summary(output_root, batch_summary)
+        batch_summary, summary_path, results, errors, _ = _run_batch_loop(
+            input_paths, output_root, run_one,
+            atlas_dir=self._session.atlas_base, atlas_family=self._session.resolved_atlas.family,
+            reg_mode=self.config.reg_mode, continue_on_error=continue_on_error,
+            skip_existing=skip_existing)
         return BatchResult(
             output_root=output_root,
             summary=batch_summary,
@@ -1931,58 +1949,15 @@ def _run_pipeline_with_status(args):
             final_dir, _ = _run_subject(case_id, subj_path, args, session, workers, slicer_path)
             return final_dir, 0
 
-        output_root.mkdir(parents=True, exist_ok=True)
-        batch_start = time.perf_counter()
-        records = []
-        succeeded = 0
-        failed = 0
-        skipped = 0
+        def run_one(case_id, subj_path):
+            final_dir, qc = _run_subject(case_id, subj_path, args, session, workers, slicer_path)
+            return final_dir, qc, None
 
-        for idx, (case_id, subj_path) in enumerate(input_paths, start=1):
-            subj_start = time.perf_counter()
-            try:
-                if getattr(args, 'skip_existing', False):
-                    qc = _completed_subject_qc(output_root, case_id, session.resolved_atlas.family,
-                                               args.reg_mode)
-                    if qc is not None:
-                        skipped += 1
-                        records.append(_skipped_record(idx, case_id, subj_path, output_root, qc))
-                        continue
-                final_dir, qc = _run_subject(case_id, subj_path, args, session, workers, slicer_path)
-                succeeded += 1
-                records.append({
-                    'index': idx,
-                    'case_id': case_id,
-                    'input_file': str(subj_path),
-                    'output_dir': str(final_dir),
-                    'status': 'ok',
-                    'total_seconds': round(time.perf_counter() - subj_start, 6),
-                    'retained_clustered_fibers': qc['retained_clustered_fibers'],
-                    'stage_timings_s': qc['stage_timings_s'],
-                })
-            except Exception as exc:
-                failed += 1
-                records.append({
-                    'index': idx,
-                    'case_id': case_id,
-                    'input_file': str(subj_path),
-                    'status': 'failed',
-                    'total_seconds': round(time.perf_counter() - subj_start, 6),
-                    'error': f'{type(exc).__name__}: {exc}',
-                })
-                if not args.continue_on_error:
-                    batch_summary = _batch_summary(
-                        session.atlas_base, session.resolved_atlas.family, args.reg_mode,
-                        len(input_paths), succeeded, failed, skipped, batch_start, records)
-                    _write_batch_summary(output_root, batch_summary)
-                    raise
-            finally:
-                gc.collect()
-
-        batch_summary = _batch_summary(
-            session.atlas_base, session.resolved_atlas.family, args.reg_mode,
-            len(input_paths), succeeded, failed, skipped, batch_start, records)
-        _write_batch_summary(output_root, batch_summary)
+        _, _, _, _, failed = _run_batch_loop(
+            input_paths, output_root, run_one,
+            atlas_dir=session.atlas_base, atlas_family=session.resolved_atlas.family,
+            reg_mode=args.reg_mode, continue_on_error=args.continue_on_error,
+            skip_existing=getattr(args, 'skip_existing', False))
         return output_root, failed
 
 
