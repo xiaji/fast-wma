@@ -262,5 +262,67 @@ class DemographicsXlsxTests(unittest.TestCase):
         self.assertEqual(dg.group_id_list, ['1', '2'])
         self.assertEqual(dg.get_demographics_by_header('Age'), ['30', ''])
 
+
+class PipelineRobustnessTests(unittest.TestCase):
+    """Level-2 fixes: ORG pipeline and atlas-cache robustness."""
+
+    def test_existing_output_fails_before_reading_input(self):
+        from pathlib import Path
+        from test_org_pipeline_cli import _build_synthetic_org_atlas
+        from whitematteranalysis.pipelines import ORGParcellationPipeline
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_synthetic_org_atlas(root / 'atlas')
+            subject = root / 'sub-01.vtp'
+            subject.write_text('not a tractogram')
+            (root / 'out' / 'sub-01').mkdir(parents=True)
+            (root / 'out' / 'sub-01' / 'old.txt').write_text('x')
+            with patch.object(wma.io, 'read_polydata', wraps=wma.io.read_polydata) as reader:
+                with ORGParcellationPipeline(root / 'atlas', gpu=False, jobs=1) as pipe:
+                    reader.reset_mock()
+                    with self.assertRaises(FileExistsError):
+                        pipe.run(subject, root / 'out')
+                self.assertNotIn(str(subject), [str(c.args[0]) for c in reader.call_args_list])
+
+    def test_session_close_empties_device_cache_without_importing_torch(self):
+        from whitematteranalysis.gpu import _memory
+        from whitematteranalysis.pipelines.org import _AtlasSession
+        session = _AtlasSession.__new__(_AtlasSession)
+        fake_dev = object()
+
+        def _reset():
+            session._prepared_gpu = {fake_dev: 'prepared'}
+            session._prepared_gpu_key = 'key'
+            session._reg_atlas_pd = session._spectral_atlas = None
+            session.ref_cache = {}
+
+        fake_torch = type('T', (), {'cuda': type('C', (), {'is_initialized': staticmethod(lambda: False)})})
+        with patch.object(_memory, 'empty_cache') as empty:
+            _reset()
+            with patch.dict(sys.modules, {'torch': fake_torch}):
+                session.close()
+            empty.assert_called_once_with(fake_dev)
+            self.assertIsNone(session._prepared_gpu)
+
+            empty.reset_mock()
+            _reset()
+            with patch.dict(sys.modules, {'torch': None}):
+                session.close()
+            empty.assert_not_called()
+
+    def test_spectral_cache_key_tracks_resampling_code(self):
+        from whitematteranalysis.gpu import atlas_cache
+        with tempfile.TemporaryDirectory() as tmp:
+            atlas_p, atlas_vtp = os.path.join(tmp, 'atlas.p'), os.path.join(tmp, 'atlas.vtp')
+            for path in (atlas_p, atlas_vtp):
+                with open(path, 'w') as fid:
+                    fid.write('x')
+            with patch.dict(os.environ, {'WMA_ATLAS_CACHE': os.path.join(tmp, 'cache')}):
+                with patch.object(atlas_cache, '_resampling_digest', return_value='a'):
+                    first = atlas_cache._spectral_cache_file(atlas_p, atlas_vtp)
+                with patch.object(atlas_cache, '_resampling_digest', return_value='b'):
+                    second = atlas_cache._spectral_cache_file(atlas_p, atlas_vtp)
+        self.assertNotEqual(first, second)
+
 if __name__ == '__main__':
     unittest.main()

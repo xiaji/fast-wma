@@ -129,6 +129,16 @@ def load_reference(filename, sigmasq, method='Mean', bilateral=True,
     return coordinates, probabilities
 
 
+@lru_cache(maxsize=None)
+def _resampling_digest():
+    """Hash of the code that resamples atlas fibers into ``nystrom_coords``."""
+    root = Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256()
+    for name in ('gpu/fiber_tensors.py', 'fibers.py'):
+        digest.update((root / name).read_bytes())
+    return digest.hexdigest()
+
+
 def _spectral_cache_file(atlas_p, atlas_vtp):
     directory = os.environ.get('WMA_ATLAS_CACHE')
     if directory and directory.lower() in ('off', '0', 'false'):
@@ -146,7 +156,7 @@ def _spectral_cache_file(atlas_p, atlas_vtp):
         'spectral_atlas_v1',
         str(p_src), p_stat.st_size, p_stat.st_mtime_ns, p_stat.st_ctime_ns,
         str(v_src), v_stat.st_size, v_stat.st_mtime_ns, v_stat.st_ctime_ns,
-        15,
+        15, _resampling_digest(),
     ]
     key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     return cache_dir / (key + '.npz')

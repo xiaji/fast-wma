@@ -127,12 +127,10 @@ def _read_first_sheet_rows(path, extension):
     """
     if extension == '.xlsx':
         import openpyxl
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-        try:
-            return [['' if v is None else v for v in row]
-                    for row in wb.worksheets[0].iter_rows(values_only=True)]
-        finally:
-            wb.close()
+        # Not read_only: read-only sheets without a dimension record can yield ragged rows.
+        wb = openpyxl.load_workbook(path, data_only=True)
+        return [['' if v is None else v for v in row]
+                for row in wb.worksheets[0].iter_rows(values_only=True)]
     sh = xlrd.open_workbook(path).sheet_by_index(0)
     return [sh.row_values(r) for r in range(sh.nrows)]
 

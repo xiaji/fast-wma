@@ -885,6 +885,7 @@ class _AtlasSession:
             self._prepared_gpu_key = None
 
     def close(self):
+        devices = list(self._prepared_gpu or ())
         self._prepared_gpu = None
         self._prepared_gpu_key = None
         self._reg_atlas_pd = None
@@ -892,6 +893,15 @@ class _AtlasSession:
         if self.ref_cache is not None:
             self.ref_cache.clear()
         gc.collect()
+        # Return the freed atlas tensors to the device. Never import torch here,
+        # so CPU-only sessions stay torch-free.
+        torch = sys.modules.get('torch')
+        if torch is not None:
+            if not devices and torch.cuda.is_initialized():
+                devices = [torch.device('cuda')]
+            from ..gpu import _memory
+            for dev in devices:
+                _memory.empty_cache(dev)
 
     def __enter__(self):
         return self
@@ -934,6 +944,12 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
     location_data = session.location_data
     tract_tasks = session.tract_tasks
 
+    output_root = Path(args.output).resolve()
+    final_dir = output_root / case_id
+    # Fail before the (possibly large) input read if the subject is already published.
+    if not args.no_atomic_publish and final_dir.exists() and any(final_dir.iterdir()):
+        raise FileExistsError(f"Output directory already exists and is non-empty: {final_dir}")
+
     t0 = time.perf_counter()
     input_pd = wma.io.read_polydata(str(input_path))
     if input_pd is None or input_pd.GetNumberOfLines() == 0:
@@ -960,8 +976,6 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
                 "3D Slicer (-s/--slicer) is required for tensor-bearing tractography "
                 "or unsupported pre-transforms.")
 
-    output_root = Path(args.output).resolve()
-    final_dir = output_root / case_id
     if not args.no_atomic_publish:
         if final_dir.exists() and any(final_dir.iterdir()):
             raise FileExistsError(f"Output directory already exists and is non-empty: {final_dir}")
