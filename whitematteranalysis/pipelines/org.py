@@ -24,6 +24,7 @@ import vtk
 from vtk.util.numpy_support import numpy_to_vtk
 
 import whitematteranalysis as wma
+from ..atlases import ATLAS_SPECS
 from ..gpu.atlas_cache import load_reference
 from .._hemisphere import (
     assess_polydata,
@@ -34,17 +35,9 @@ from .._hemisphere import (
 from .._memory import SmallPages
 
 
-HEMISPHERIC_TRACTS = (
-    "T_AF", "T_CB", "T_CPC", "T_MdLF", "T_PLIC", "T_SLF-I", "T_SLF-II", "T_SLF-III",
-    "T_EC", "T_EmC", "T_ICP", "T_ILF", "T_IOFF", "T_UF",
-    "T_Intra-CBLM-I&P", "T_Intra-CBLM-PaT", "T_CR-F", "T_CR-P", "T_CST",
-    "T_SF", "T_SO", "T_SP", "T_TF", "T_TO", "T_TP",
-    "T_Sup-F", "T_Sup-FP", "T_Sup-O", "T_Sup-OT", "T_Sup-P", "T_Sup-PO", "T_Sup-PT", "T_Sup-T",
-)
-
-COMMISSURAL_TRACTS = (
-    "T_CC1", "T_CC2", "T_CC3", "T_CC4", "T_CC5", "T_CC6", "T_CC7", "T_MCP",
-)
+# Default ORG tract lists; the atlas-family definitions live in whitematteranalysis.atlases.
+HEMISPHERIC_TRACTS = ATLAS_SPECS['org'].hemispheric_tracts
+COMMISSURAL_TRACTS = ATLAS_SPECS['org'].commissural_tracts
 
 _PRESETS = {
     'rigid_affine_fast': {
