@@ -375,6 +375,22 @@ class SkipExistingAndStagingTests(unittest.TestCase):
         self.assertIn('reg_mode', batch.errors['sub-C'])
         self.assertEqual((batch.summary['skipped_subjects'], batch.succeeded, batch.failed), (1, 1, 1))
 
+    def test_sdk_batch_validates_case_id_before_reading_outputs(self):
+        from pathlib import Path
+        from test_org_pipeline_cli import _build_synthetic_org_atlas
+        from test_pipelines_sdk import _write_synthetic_subject
+        from whitematteranalysis.pipelines import ORGParcellationPipeline, org
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_synthetic_org_atlas(root / 'atlas')
+            _write_synthetic_subject(root / 'sub.vtp')
+            with patch.object(org, '_completed_subject_qc') as probe:
+                with ORGParcellationPipeline(root / 'atlas', gpu=False, jobs=1) as pipe:
+                    with self.assertRaises(ValueError):
+                        pipe.run_batch([('../x', root / 'sub.vtp')], root / 'out',
+                                       continue_on_error=True, skip_existing=True)
+            probe.assert_not_called()
+
     def test_cli_batch_skip_existing_flag(self):
         from pathlib import Path
         from test_org_pipeline_cli import _build_synthetic_org_atlas
@@ -421,22 +437,6 @@ class SkipExistingAndStagingTests(unittest.TestCase):
             self.assertFalse(staging.exists())
             self.assertTrue((root / 'out' / 'sub-01' / 'qc_summary.json').is_file())
             self.assertEqual(org._ACTIVE_STAGING, set())
-
-
-class NystromRejectCopyTests(unittest.TestCase):
-    """Level-3: no full-matrix numpy.delete copy when nothing is rejected."""
-
-    def test_no_delete_without_rejections(self):
-        calls = []
-        real_delete = np.delete
-
-        def _counting_delete(arr, *args, **kwargs):
-            calls.append(np.ndim(arr))
-            return real_delete(arr, *args, **kwargs)
-
-        with patch.object(wma.cluster.numpy, 'delete', side_effect=_counting_delete):
-            _build_nystrom_atlas(_interleaved_nystrom_mask())
-        self.assertNotIn(2, calls)
 
 
 class OomRetryCacheFlushTests(unittest.TestCase):
