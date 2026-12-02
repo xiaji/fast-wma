@@ -1494,6 +1494,22 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
     return final_dir, qc_summary
 
 
+def _batch_summary(atlas_dir, atlas_family, reg_mode, total, succeeded, failed, skipped,
+                   batch_start, records):
+    """Return the ``batch_qc_summary.json`` payload (key order is part of the file format)."""
+    return {
+        'atlas_dir': str(atlas_dir),
+        'atlas_family': atlas_family,
+        'reg_mode': reg_mode,
+        'total_subjects': total,
+        'succeeded_subjects': succeeded,
+        'failed_subjects': failed,
+        'skipped_subjects': skipped,
+        'total_wall_seconds': round(time.perf_counter() - batch_start, 6),
+        'subjects': records,
+    }
+
+
 def _write_batch_summary(output_root, batch_summary):
     summary_path = Path(output_root) / 'batch_qc_summary.json'
     tmp_path = None
@@ -1852,33 +1868,17 @@ class ORGParcellationPipeline:
                     'error': err_msg,
                 })
                 if not continue_on_error:
-                    batch_summary = {
-                        'atlas_dir': str(self._session.atlas_base),
-                        'atlas_family': self._session.resolved_atlas.family,
-                        'reg_mode': self.config.reg_mode,
-                        'total_subjects': len(input_paths),
-                        'succeeded_subjects': succeeded,
-                        'failed_subjects': failed,
-                        'skipped_subjects': skipped,
-                        'total_wall_seconds': round(time.perf_counter() - batch_start, 6),
-                        'subjects': records,
-                    }
+                    batch_summary = _batch_summary(
+                        self._session.atlas_base, self._session.resolved_atlas.family, self.config.reg_mode,
+                        len(input_paths), succeeded, failed, skipped, batch_start, records)
                     _write_batch_summary(output_root, batch_summary)
                     raise
             finally:
                 gc.collect()
 
-        batch_summary = {
-            'atlas_dir': str(self._session.atlas_base),
-            'atlas_family': self._session.resolved_atlas.family,
-            'reg_mode': self.config.reg_mode,
-            'total_subjects': len(input_paths),
-            'succeeded_subjects': succeeded,
-            'failed_subjects': failed,
-            'skipped_subjects': skipped,
-            'total_wall_seconds': round(time.perf_counter() - batch_start, 6),
-            'subjects': records,
-        }
+        batch_summary = _batch_summary(
+            self._session.atlas_base, self._session.resolved_atlas.family, self.config.reg_mode,
+            len(input_paths), succeeded, failed, skipped, batch_start, records)
         summary_path = _write_batch_summary(output_root, batch_summary)
         return BatchResult(
             output_root=output_root,
@@ -1971,33 +1971,17 @@ def _run_pipeline_with_status(args):
                     'error': f'{type(exc).__name__}: {exc}',
                 })
                 if not args.continue_on_error:
-                    batch_summary = {
-                        'atlas_dir': str(session.atlas_base),
-                        'atlas_family': session.resolved_atlas.family,
-                        'reg_mode': args.reg_mode,
-                        'total_subjects': len(input_paths),
-                        'succeeded_subjects': succeeded,
-                        'failed_subjects': failed,
-                        'skipped_subjects': skipped,
-                        'total_wall_seconds': round(time.perf_counter() - batch_start, 6),
-                        'subjects': records,
-                    }
+                    batch_summary = _batch_summary(
+                        session.atlas_base, session.resolved_atlas.family, args.reg_mode,
+                        len(input_paths), succeeded, failed, skipped, batch_start, records)
                     _write_batch_summary(output_root, batch_summary)
                     raise
             finally:
                 gc.collect()
 
-        batch_summary = {
-            'atlas_dir': str(session.atlas_base),
-            'atlas_family': session.resolved_atlas.family,
-            'reg_mode': args.reg_mode,
-            'total_subjects': len(input_paths),
-            'succeeded_subjects': succeeded,
-            'failed_subjects': failed,
-            'skipped_subjects': skipped,
-            'total_wall_seconds': round(time.perf_counter() - batch_start, 6),
-            'subjects': records,
-        }
+        batch_summary = _batch_summary(
+            session.atlas_base, session.resolved_atlas.family, args.reg_mode,
+            len(input_paths), succeeded, failed, skipped, batch_start, records)
         _write_batch_summary(output_root, batch_summary)
         return output_root, failed
 
