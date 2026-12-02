@@ -392,21 +392,32 @@ def total_similarity_matrix_strict(X_queries, X_fixed, reflect_mask, threshold,
 
 
 def transform_fiber_array(in_array, transform, mode=(1, 1, 1, 1)):
-    """CPU fast transform_fiber_array_numpy: the same 4x4 batched
-    application used on the GPU (bit-identical to the per-point
-    vtkTransform loop, see gpu.registration)."""
+    """CPU fast transform_fiber_array_numpy: one batched
+    vtkTransform.TransformPoints call instead of the per-point loop.
 
+    Both paths run VTK's own point transform, so they stay bit-identical
+    on every platform. A NumPy multiply-add does not: VTK builds that
+    contract ``a*x + b*y + c*z + d`` into FMA (e.g. macOS arm64) differ
+    from it in the last bits.
+    """
+
+    import vtk
+    from vtk.util import numpy_support
     from ..register_two_subjects import convert_transform_to_vtk
-    matrix = convert_transform_to_vtk(transform, scaled=True, mode=list(mode)).GetMatrix()
-    M = numpy.array([[matrix.GetElement(i, j) for j in range(4)] for i in range(4)])
-    x = in_array[0]
-    y = in_array[1]
-    z = in_array[2]
-    out = numpy.empty_like(in_array)
-    out[0] = M[0, 0] * x + M[0, 1] * y + M[0, 2] * z + M[0, 3]
-    out[1] = M[1, 0] * x + M[1, 1] * y + M[1, 2] * z + M[1, 3]
-    out[2] = M[2, 0] * x + M[2, 1] * y + M[2, 2] * z + M[2, 3]
-    return out
+
+    vtktrans = convert_transform_to_vtk(transform, scaled=True, mode=list(mode))
+    shape = in_array.shape
+    # (N, 3) float64 points; keep a reference while VTK borrows the buffer.
+    points_np = numpy.ascontiguousarray(
+        numpy.asarray(in_array, dtype=numpy.float64).reshape(3, -1).T)
+    points = vtk.vtkPoints()
+    points.SetData(numpy_support.numpy_to_vtk(points_np, deep=False))
+    out_points = vtk.vtkPoints()
+    out_points.SetDataTypeToDouble()
+    vtktrans.TransformPoints(points, out_points)
+    out = numpy_support.vtk_to_numpy(out_points.GetData())
+    # Always copy: never return a view of VTK-owned memory.
+    return numpy.array(out.T, order='C').reshape(shape)
 
 
 def inner_loop_objective(fixed, moving, sigmasq, chunk_rows=None, threads=None, executor=None):

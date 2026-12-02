@@ -330,6 +330,28 @@ class CPURegistrationTests(unittest.TestCase):
                 reg.compute()
         self.assertIsNone(reg._cpu_executor)
 
+    def test_cpu_fast_transform_is_bit_identical_to_vtk_loop(self):
+        # A NumPy multiply-add differs in the last bits from VTK builds that
+        # use FMA (macOS arm64); the batched VTK transform must not.
+        from whitematteranalysis.gpu import cpu_backend
+        rng = np.random.RandomState(7)
+        scaling = RegisterTractography().transform_scaling
+        for points in (1, 15):
+            moving = rng.normal(size=(3, 23, points)) * 40.
+            before = moving.copy()
+            for mode in ([1] * 4, [1, 1, 0, 0], [0, 0, 1, 1]):
+                for _ in range(5):
+                    x = np.multiply(np.r_[rng.normal(size=6) * 5., 1. + rng.normal(size=3) * .05,
+                                          rng.normal(size=6) * .02], scaling)
+                    with self.subTest(points=points, mode=mode):
+                        actual = cpu_backend.transform_fiber_array(moving, x, mode)
+                        self.assertEqual(actual.dtype, np.float64)
+                        np.testing.assert_array_equal(
+                            actual, transform_fiber_array_numpy(moving, x, mode))
+            np.testing.assert_array_equal(moving, before)
+        empty = cpu_backend.transform_fiber_array(np.zeros((3, 0, 15)), x, [1] * 4)
+        self.assertEqual(empty.shape, (3, 0, 15))
+
     def test_cpu_optimizer_never_prepares_cuda_data(self):
         rng = np.random.RandomState(321)
         reg = RegisterTractography()
