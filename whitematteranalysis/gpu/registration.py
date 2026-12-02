@@ -147,6 +147,7 @@ def _inner_loop_objective(F, M, sigmasq, dev, chunk_rows=None, workspace=None):
     s = 0
     while s < n_moving:
         e = min(s + chunk_rows, n_moving)
+        oom = False
         try:
             q = M[s:e].to(dev)
             prob = _pairwise_probability(F, q, sigmasq)
@@ -155,6 +156,8 @@ def _inner_loop_objective(F, M, sigmasq, dev, chunk_rows=None, workspace=None):
                 raise
             if e - s == 1:
                 raise
+            oom = True
+        if oom:
             _memory.empty_cache(dev)
             chunk_rows = max(1, (e - s) // 2)
             if workspace is not None:

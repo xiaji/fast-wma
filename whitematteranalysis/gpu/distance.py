@@ -200,6 +200,7 @@ def _distance_matrix(Xn, Xm, threshold, distance_method='Hausdorff',
     s = 0
     while s < n:
         e = min(s + tr, n)
+        oom = False
         try:
             q = torch.as_tensor(Xn[s:e], dtype=dtype, device=device)
             d = _fiber_block_distances(q, f, threshold, distance_method, sigmasq, bilateral,
@@ -207,6 +208,8 @@ def _distance_matrix(Xn, Xm, threshold, distance_method='Hausdorff',
         except Exception as exc:
             if not _memory.is_gpu_oom(exc):
                 raise
+            oom = True
+        if oom:
             _memory.empty_cache(device)
             if e - s == 1:
                 _warn_cpu_fallback('_distance_matrix', s, n)
@@ -317,6 +320,7 @@ def nearest_neighbor_distances_from_fiber_array(fiber_array, k=3,
     s = 0
     while s < n:
         e = min(s + tr, n)
+        oom = False
         try:
             q = torch.as_tensor(X[s:e], dtype=dtype, device=device)
             d = _fiber_block_distances(q, f, 0, distance_method, 6400)
@@ -332,6 +336,8 @@ def nearest_neighbor_distances_from_fiber_array(fiber_array, k=3,
         except Exception as exc:
             if not _memory.is_gpu_oom(exc):
                 raise
+            oom = True
+        if oom:
             _memory.empty_cache(device)
             if e - s == 1:
                 _warn_cpu_fallback('nearest_neighbor_distances_from_fiber_array', s, n)
@@ -421,6 +427,7 @@ def similarity_row_sums_from_arrays(X_queries, X_fixed, threshold,
     start = 0
     while start < n_queries:
         end = min(start + rows, n_queries)
+        oom = False
         try:
             queries = torch.as_tensor(X_queries[start:end], dtype=dtype, device=device)
             if (distance_kernel.triton is not None and queries.is_cuda and fixed.is_cuda
@@ -444,6 +451,8 @@ def similarity_row_sums_from_arrays(X_queries, X_fixed, threshold,
         except Exception as exc:
             if not _memory.is_gpu_oom(exc):
                 raise
+            oom = True
+        if oom:
             _memory.empty_cache(device)
             if end - start == 1:
                 _warn_cpu_fallback('similarity_row_sums_from_arrays', start, n_queries)
@@ -606,6 +615,7 @@ def rectangular_similarity_tensor(input_polydata_n, input_polydata_m, threshold,
     s = 0
     while s < n:
         e = min(s + tr, n)
+        oom = False
         try:
             q = torch.as_tensor(Xn[s:e], dtype=dtype, device=device)
             d = _fiber_block_distances(q, f, threshold, distance_method, sigmasq, bilateral,
@@ -615,6 +625,8 @@ def rectangular_similarity_tensor(input_polydata_n, input_polydata_m, threshold,
                 raise
             if e - s == 1:
                 raise
+            oom = True
+        if oom:
             _memory.empty_cache(device)
             tr = max(1, (e - s) // 2)
             print(f"<{__name__}> GPU out of memory, retrying with tile size {tr}")
@@ -654,6 +666,7 @@ def _iter_rectangular_similarity_arrays(queries, fixed, threshold,
     start = 0
     while start < len(queries_t):
         end = min(start + rows, len(queries_t))
+        oom = False
         try:
             block = _similarity_tensor_block(queries_t[start:end], fixed, threshold,
                                              sigma, distance_method, bilateral, sigmasq)
@@ -662,6 +675,8 @@ def _iter_rectangular_similarity_arrays(queries, fixed, threshold,
                 raise
             if end - start == 1:
                 raise
+            oom = True
+        if oom:
             rows = max(1, (end - start) // 2)
             _memory.empty_cache(device)
             continue
@@ -726,6 +741,7 @@ def total_similarity_matrix_strict(X_queries, X_fixed, reflect_mask, threshold,
     s = 0
     while s < n:
         e = min(s + tr, n)
+        oom = False
         try:
             q = q_all[s:e].to(device=device, dtype=dtype)
             sign = torch.where(mask_gpu[s:e], -1.0, 1.0).to(dtype=dtype)
@@ -737,6 +753,8 @@ def total_similarity_matrix_strict(X_queries, X_fixed, reflect_mask, threshold,
         except Exception as exc:
             if not _memory.is_gpu_oom(exc):
                 raise
+            oom = True
+        if oom:
             _memory.empty_cache(device)
             if e - s == 1:
                 _warn_cpu_fallback('total_similarity_matrix_strict', s, n)

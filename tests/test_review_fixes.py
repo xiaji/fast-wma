@@ -438,5 +438,63 @@ class NystromRejectCopyTests(unittest.TestCase):
             _build_nystrom_atlas(_interleaved_nystrom_mask())
         self.assertNotIn(2, calls)
 
+
+class OomRetryCacheFlushTests(unittest.TestCase):
+    """Level-3: the OOM retry flushes the allocator cache after leaving the except
+    block, when the failed attempt's tensors (held by the traceback) are freed.
+    Measured on an RTX 3090: flushing inside the except left 1 GiB reserved and
+    the smaller retry still ran out of memory."""
+
+    def _oom_once(self, real):
+        state = {'raised': False}
+
+        def _call(*args, **kwargs):
+            if not state['raised']:
+                state['raised'] = True
+                raise RuntimeError('CUDA out of memory')
+            return real(*args, **kwargs)
+        return _call
+
+    def test_cache_flush_runs_outside_the_exception_handler(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest('torch is required')
+        from whitematteranalysis.gpu import _memory, distance, registration
+        flushes = []
+
+        def _record_flush(device=None):
+            flushes.append(sys.exc_info()[1])
+
+        rng = np.random.RandomState(5)
+        Xn, Xm = rng.normal(size=(6, 15, 3)), rng.normal(size=(9, 15, 3))
+        cpu = torch.device('cpu')
+        calls = [
+            ('_fiber_block_distances', lambda: distance._distance_matrix(
+                Xn, Xm, 0.0, 'Mean', tile_rows=4)),
+            ('_fiber_block_distances', lambda: distance.similarity_row_sums_from_arrays(
+                Xn, Xm, 0.0, distance_method='Mean', sigmasq=400.0, tile_rows=4)),
+            ('_fiber_block_distances', lambda: distance.total_similarity_matrix_strict(
+                Xn, Xm, np.zeros(6, dtype=bool), 0.1, 400.0, tile_rows=4)),
+            ('_similarity_tensor_block', lambda: list(distance._iter_rectangular_similarity_arrays(
+                Xn, Xm, 0.0, 20.0, distance_method='Mean', tile_rows=4, device=cpu))),
+        ]
+        with patch.object(distance, 'get_device', return_value=cpu), \
+                patch.object(_memory, 'empty_cache', side_effect=_record_flush):
+            for name, run in calls:
+                flushes.clear()
+                with patch.object(distance, name,
+                                  side_effect=self._oom_once(getattr(distance, name))):
+                    run()
+                self.assertEqual(flushes, [None], name)
+
+            flushes.clear()
+            F = torch.as_tensor(Xm, dtype=torch.float64)
+            M = torch.as_tensor(Xn, dtype=torch.float64)
+            with patch.object(registration, '_pairwise_probability',
+                              side_effect=self._oom_once(registration._pairwise_probability)):
+                registration._inner_loop_objective(F, M, 400.0, cpu, chunk_rows=4)
+            self.assertEqual(flushes, [None], '_inner_loop_objective')
+
 if __name__ == '__main__':
     unittest.main()
