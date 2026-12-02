@@ -578,8 +578,12 @@ def spectral(input_polydata, number_of_clusters=200,
     # for now modify input polydata by adding two arrays
     #output_polydata = input_polydata
     if use_nystrom:
+        # row_sum/column_sum are in (A, B) order. The embedding was scattered
+        # with embed[reorder_embedding] = ..., so map the sums to output order
+        # with the inverse permutation (a gather by reorder_embedding is wrong).
+        output_order = numpy.argsort(reorder_embedding)
         output_polydata = \
-            _format_output_polydata(output_polydata, cluster_idx, color, embed, row_sum[reorder_embedding], column_sum[reorder_embedding])
+            _format_output_polydata(output_polydata, cluster_idx, color, embed, row_sum[output_order], column_sum[output_order])
     else:
         # row and column sums are the same. no need to reorder.
         output_polydata = \
@@ -767,8 +771,11 @@ def spectral_atlas_label(input_polydata, atlas, number_of_jobs=2,
     # set up polydata with clustering output info.
     # for now modify input polydata by adding two arrays
     output_polydata = input_polydata
+    # row_sum is (atlas Nystrom row sums, subject row sums); only the subject
+    # part belongs to the fibers of output_polydata.
+    subject_row_sum = numpy.asarray(row_sum)[len(atlas.row_sum_1):]
     output_polydata = \
-        _format_output_polydata(output_polydata, cluster_idx, color, embed, row_sum, b_col_sums)
+        _format_output_polydata(output_polydata, cluster_idx, color, embed, subject_row_sum, b_col_sums)
 
     return output_polydata, cluster_idx, color, embed
 

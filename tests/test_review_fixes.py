@@ -1,0 +1,186 @@
+"""Regression tests for fixes from the 2026-12 package review."""
+import os
+import pickle
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import vtk
+from vtk.util import numpy_support
+
+import whitematteranalysis as wma
+from whitematteranalysis import cli
+
+from test_atlas_construction import _make_bundle_polydata
+
+
+def _interleaved_nystrom_mask():
+    # spectral() needs >= 100 Nystrom fibers; interleave A and B fibers so
+    # the (A, B) order differs from the input order.
+    mask = np.ones(180, dtype=bool)
+    mask[1::3] = False
+    return mask
+
+
+def _build_nystrom_atlas(nystrom_mask):
+    pd, n_fibers = _make_bundle_polydata(seed=7, fibers_per_cluster=60)
+    assert nystrom_mask.shape == (n_fibers,)
+    np.random.seed(123)
+    out_pd, _, _, _, _, atlas, reject_idx = wma.cluster.spectral(
+        pd, number_of_clusters=3, number_of_eigenvectors=3, sigma=30.0,
+        threshold=0.0, number_of_jobs=1, use_nystrom=True,
+        nystrom_mask=nystrom_mask.copy(), distance_method='MeanSquared',
+        outlier_std_threshold=np.inf, pos_def_approx=True, bilateral=False,
+        use_gpu=False)
+    assert len(reject_idx) == 0
+    return out_pd, atlas
+
+
+def _cell_array(polydata, name):
+    return numpy_support.vtk_to_numpy(polydata.GetCellData().GetArray(name))
+
+
+class GpuKmeansSeedTests(unittest.TestCase):
+    """Item 1: GPU k-means init follows numpy's global seed like scipy."""
+
+    def test_global_seed_matches_scipy_points_init_and_is_reproducible(self):
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest('torch is required')
+        import scipy.cluster.vq
+
+        data = np.random.RandomState(4).normal(size=(300, 5))
+        np.random.seed(11)
+        exp_c, exp_l = scipy.cluster.vq.kmeans2(data, 6, iter=10, minit='points')
+        runs = []
+        for _ in range(2):
+            np.random.seed(11)
+            runs.append(wma.gpu.linalg.kmeans2(
+                data, 6, n_iter=10, gpu_float32=False, device='cpu'))
+        for act_c, act_l in runs:
+            np.testing.assert_array_equal(act_l, exp_l)
+            np.testing.assert_allclose(act_c, exp_c, rtol=1e-12, atol=1e-12)
+        np.testing.assert_array_equal(runs[0][0], runs[1][0])
+
+
+class SpectralRowSumTests(unittest.TestCase):
+
+    def test_nystrom_row_sums_follow_output_fiber_order(self):
+        """Item 3: a non-contiguous Nystrom mask must not permute row sums."""
+        nystrom_mask = _interleaved_nystrom_mask()
+        out_pd, atlas = _build_nystrom_atlas(nystrom_mask)
+        total = _cell_array(out_pd, 'TotalFiberSimilarity')
+        self.assertEqual(total.shape, (180,))
+        np.testing.assert_allclose(
+            total[nystrom_mask], atlas.row_sum_1.astype(np.float32), rtol=1e-6)
+
+    def test_atlas_label_writes_subject_row_sums(self):
+        """Item 2: labelled output gets the subject row sums, not the atlas ones."""
+        nystrom_mask = _interleaved_nystrom_mask()
+        _, atlas = _build_nystrom_atlas(nystrom_mask)
+        subject, n_subject = _make_bundle_polydata(seed=8, fibers_per_cluster=10)
+
+        B = wma.cluster._rectangular_similarity_matrix(
+            subject, wma.cluster._ensure_nystrom_polydata(atlas),
+            atlas.threshold, atlas.sigma, 1,
+            distance_method=atlas.distance_method, bilateral=atlas.bilateral,
+            use_gpu=False)
+        expected = np.sum(B, axis=0) + np.dot(atlas.row_sum_matrix, B)
+        self.assertEqual(expected.shape, (n_subject,))
+
+        for cpu_fast in (False, True):
+            with self.subTest(cpu_fast=cpu_fast):
+                pd = vtk.vtkPolyData()
+                pd.DeepCopy(subject)
+                with patch.object(wma.gpu.config, 'requested', False), \
+                        patch.object(wma.gpu.config, 'cpu_fast_enabled',
+                                     return_value=cpu_fast):
+                    out_pd = wma.cluster.spectral_atlas_label(
+                        pd, atlas, number_of_jobs=1, use_gpu=False)[0]
+                total = _cell_array(out_pd, 'TotalFiberSimilarity')
+                np.testing.assert_allclose(
+                    total, expected.astype(np.float32), rtol=1e-5)
+
+
+class LateralityPickleTests(unittest.TestCase):
+    """Item 4: laterality pickles are written and read in binary mode."""
+
+    def test_write_read_round_trip(self):
+        pd, n_fibers = _make_bundle_polydata(seed=1, fibers_per_cluster=2)
+        res = wma.io.LateralityResults()
+        res.polydata = pd
+        res.laterality_index = np.linspace(-1.0, 1.0, n_fibers)
+        res.left_hem_similarity = np.arange(n_fibers, dtype=float)
+        res.right_hem_similarity = np.arange(n_fibers, dtype=float)[::-1]
+        res.hemisphere = np.array([1, -1] * (n_fibers // 2))
+        res.left_hem_distance = np.eye(3)
+        res.right_hem_distance = 2 * np.eye(3)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, 'li')
+            res.write(out_dir, savedist=True)
+            with open(os.path.join(out_dir, 'pickle_hemisphere.txt'), 'rb') as fid:
+                np.testing.assert_array_equal(pickle.load(fid), res.hemisphere)
+            back = wma.io.LateralityResults()
+            back.read(out_dir, readpd=True, readdist=True)
+        for name in ('laterality_index', 'left_hem_similarity', 'right_hem_similarity',
+                     'hemisphere', 'left_hem_distance', 'right_hem_distance'):
+            np.testing.assert_array_equal(getattr(back, name), getattr(res, name))
+        self.assertEqual(back.polydata.GetNumberOfLines(), n_fibers)
+
+
+class TractMeasurementTests(unittest.TestCase):
+    """Item 5: measurement loading works on NumPy >= 1.24 (no numpy.float)."""
+
+    def test_load_measurement_parses_float_matrix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'sub-01.txt')
+            with open(path, 'w') as fid:
+                fid.write('Name\tNum_Points\tNum_Fibers\tFA1.Mean\n')
+                fid.write('cluster_00001.vtp\t150\t10\t0.45\n')
+                fid.write('cluster_00002.vtp\t75\t5\t\n')
+            tm = wma.tract_measurement.load_measurement(path)
+        self.assertEqual(tm.case_id, 'sub-01')
+        self.assertEqual(tm.measurement_matrix.dtype, np.float64)
+        np.testing.assert_array_equal(tm.get_measurements_by_name('Num_Fibers'), [10.0, 5.0])
+        self.assertTrue(np.isnan(tm.measurement_matrix[1, 2]))
+
+
+class CliSignalExitTests(unittest.TestCase):
+    """Item 6: a wrapped script killed by a signal exits 1, not 256 - n."""
+
+    def test_negative_returncode_maps_to_runtime_failure(self):
+        def fake_run(cmd, env=None):
+            return subprocess.CompletedProcess(cmd, -9)
+
+        with patch.object(cli, 'resolve_script', return_value='/fake/wm_cluster_from_atlas.py'), \
+                patch.object(cli.subprocess, 'run', side_effect=fake_run):
+            self.assertEqual(cli.main(['cluster', 'x']), 1)
+
+        with patch.object(cli, 'resolve_script', return_value='/fake/wm_cluster_from_atlas.py'), \
+                patch.object(cli.subprocess, 'run',
+                             side_effect=lambda cmd, env=None: subprocess.CompletedProcess(cmd, 3)):
+            self.assertEqual(cli.main(['cluster', 'x']), 3)
+
+
+class PolydataExtensionCaseTests(unittest.TestCase):
+    """Item 7: .VTK/.VTP extensions are read and written like lower case."""
+
+    def test_upper_case_extensions_round_trip(self):
+        pd, n_fibers = _make_bundle_polydata(seed=2, fibers_per_cluster=3)
+        with tempfile.TemporaryDirectory() as tmp:
+            for ext in ('.VTK', '.VTP', '.Vtp'):
+                with self.subTest(ext=ext):
+                    path = os.path.join(tmp, 'tract' + ext)
+                    wma.io.write_polydata(pd, path)
+                    self.assertTrue(os.path.isfile(path))
+                    for geometry_only in (False, True):
+                        back = wma.io.read_polydata(path, geometry_only=geometry_only)
+                        self.assertIsNotNone(back)
+                        self.assertEqual(back.GetNumberOfLines(), n_fibers)
+
+
+if __name__ == '__main__':
+    unittest.main()

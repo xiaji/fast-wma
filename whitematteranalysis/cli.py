@@ -407,7 +407,15 @@ def main(argv=None):
             if root_str not in existing_pp.split(os.pathsep):
                 env['PYTHONPATH'] = f'{root_str}{os.pathsep}{existing_pp}' if existing_pp else root_str
         completed = subprocess.run([sys.executable, script_path, *rest], env=env)
-        return int(completed.returncode)
+        returncode = int(completed.returncode)
+        if returncode < 0:
+            # Killed by a signal (e.g. SIGKILL from the OOM killer). Report it
+            # and return the documented runtime-failure code instead of the
+            # negative value, which would become exit status 256 - n.
+            print(f'wma {cmd}: {script_name} was terminated by signal {-returncode}',
+                  file=sys.stderr)
+            return 1
+        return returncode
 
     print(f"wma: unknown command '{cmd}'. Run 'wma --help' to see available commands.", file=sys.stderr)
     return 2

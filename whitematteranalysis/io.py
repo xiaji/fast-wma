@@ -70,7 +70,8 @@ def read_polydata(filename, progress_callback=None, geometry_only=False):
     if VERBOSE:
         print("Reading in data from", filename, "...")
 
-    extension = os.path.splitext(filename)[1]
+    # Match extensions case-insensitively (input discovery accepts .VTK/.VTP).
+    extension = os.path.splitext(filename)[1].lower()
 
     shared_reader = geometry_only and extension == '.vtp'
     if shared_reader:
@@ -229,6 +230,7 @@ def write_polydata(polydata, filename):
         print("Writing ", filename, "...")
 
     basename, extension = os.path.splitext(filename)
+    extension = extension.lower()
 
     if   (extension == '.vtk'):
         writer = vtk.vtkPolyDataWriter()
@@ -736,10 +738,8 @@ class LateralityResults:
         
     def write(self, dirname, savedist=False):
         """Write output laterality results for one subject."""
-        print("a")
         if not os.path.isdir(dirname):
             os.mkdir(dirname)
-        print("b")
         # output polydata
         writer = vtk.vtkPolyDataWriter()
         if (vtk.vtkVersion().GetVTKMajorVersion() >= 6.0):
@@ -749,38 +749,35 @@ class LateralityResults:
         
         writer.SetFileName(os.path.join(dirname, 'tractography_with_LI.vtk'))
         writer.Write()
-        print("c")
         # output LI and other data values to text file
         # first pickle everything for later python processing
-        fid = open(os.path.join(dirname, 'pickle_laterality_index.txt'), 'w')
+        fid = open(os.path.join(dirname, 'pickle_laterality_index.txt'), 'wb')
         pickle.dump(self.laterality_index, fid)
         fid.close()
 
-        fid = open(os.path.join(dirname, 'pickle_left_hem_similarity.txt'), 'w')
+        fid = open(os.path.join(dirname, 'pickle_left_hem_similarity.txt'), 'wb')
         pickle.dump(self.left_hem_similarity, fid)
         fid.close()
-        fid = open(os.path.join(dirname, 'pickle_right_hem_similarity.txt'), 'w')
+        fid = open(os.path.join(dirname, 'pickle_right_hem_similarity.txt'), 'wb')
         pickle.dump(self.right_hem_similarity, fid)
         fid.close()
-        fid = open(os.path.join(dirname, 'pickle_hemisphere.txt'), 'w')
+        fid = open(os.path.join(dirname, 'pickle_hemisphere.txt'), 'wb')
         pickle.dump(self.hemisphere, fid)
         fid.close()
 
         if savedist:
-            fid = open(os.path.join(dirname, 'pickle_right_hem_distance.txt'), 'w')
+            fid = open(os.path.join(dirname, 'pickle_right_hem_distance.txt'), 'wb')
             pickle.dump(self.right_hem_distance, fid)
             fid.close()
-            fid = open(os.path.join(dirname, 'pickle_left_hem_distance.txt'), 'w')
+            fid = open(os.path.join(dirname, 'pickle_left_hem_distance.txt'), 'wb')
             pickle.dump(self.left_hem_distance, fid)
             fid.close()
-            print("d")
         # now output human-readable LI values
         fid = open(os.path.join(dirname, 'laterality_index_values.txt'), 'w')
         for idx in range(0, len(self.laterality_index)):
             fid.write(str(self.laterality_index[idx]))
             fid.write('\n')
         fid.close()
-        print("e")
         # generate histogram (needs matplotlib)
         li_stats = self.laterality_index[numpy.nonzero(self.laterality_index)]
         ## if USE_MATPLOTLIB and 0:
@@ -825,28 +822,28 @@ class LateralityResults:
 
         # input LI and other data values using pickle
         fname = os.path.join(dirname, 'pickle_laterality_index.txt')
-        fid = open(fname)
+        fid = open(fname, 'rb')
         self.laterality_index = pickle.load(fid)
         fid.close()
 
         fname = os.path.join(dirname, 'pickle_left_hem_similarity.txt')
-        fid = open(fname)
+        fid = open(fname, 'rb')
         self.left_hem_similarity = pickle.load(fid)
         fid.close()
         fname = os.path.join(dirname, 'pickle_right_hem_similarity.txt')
-        fid = open(fname)
+        fid = open(fname, 'rb')
         self.right_hem_similarity = pickle.load(fid)
         fid.close()
         fname = os.path.join(dirname, 'pickle_hemisphere.txt')
-        fid = open(fname)
+        fid = open(fname, 'rb')
         self.hemisphere = pickle.load(fid)
         fid.close()
 
         if readdist:
-            fid = open(os.path.join(dirname, 'pickle_right_hem_distance.txt'))
+            fid = open(os.path.join(dirname, 'pickle_right_hem_distance.txt'), 'rb')
             self.right_hem_distance = pickle.load(fid)
             fid.close()
-            fid = open(os.path.join(dirname, 'pickle_left_hem_distance.txt'))
+            fid = open(os.path.join(dirname, 'pickle_left_hem_distance.txt'), 'rb')
             self.left_hem_distance = pickle.load(fid)
             fid.close()
 

@@ -87,4 +87,5 @@ jobs:
             tests/test_atlas_validation.py \
             tests/test_cpu_atlas.py \
             tests/test_outlier_reductions.py \
+            tests/test_review_fixes.py \
             -v

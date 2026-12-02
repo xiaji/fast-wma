@@ -101,5 +101,5 @@ wma harden --pure-python -j 4 /in_dir /out_dir -t /path/to/transform.tfm
 ## 6. Verification & Development
 
 - Run tests: `pytest tests/test_packaging_and_cli.py tests/test_pipelines_sdk.py tests/test_org_pipeline_cli.py -v`
-- Full CI suite (22 modules): see `.github/workflows/ci.yml`.
+- Full CI suite (23 modules): see `.github/workflows/ci.yml`.
 - Maintain strict no-torch CPU import compatibility (`sys.modules['torch'] = None`).

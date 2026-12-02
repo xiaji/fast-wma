@@ -307,9 +307,28 @@ def atlas_label_embedding_blocks(blocks, atlas, number_fibers, gpu_float32=None,
     return embed, labels, distances, numpy.concatenate((atlas.row_sum_1, rows)), columns
 
 
+def _kmeans_init_rng(seed):
+    """Random source for k-means init, matching scipy's ``check_random_state``."""
+    if seed is None:
+        # Same object scipy.cluster.vq.kmeans2 uses when no seed is passed, so a
+        # caller's numpy.random.seed(n) controls CPU and GPU init identically.
+        return numpy.random.mtrand._rand
+    if isinstance(seed, (numpy.random.RandomState, numpy.random.Generator)):
+        return seed
+    return numpy.random.RandomState(seed)
+
+
 @SmallPages()
 def kmeans2(data, k, n_iter=10, gpu_float32=None, device=None, init_centroids=None, seed=None):
-    """GPU-accelerated K-means matching ``scipy.cluster.vq.kmeans2(..., minit='points')`` semantics."""
+    """GPU-accelerated K-means matching ``scipy.cluster.vq.kmeans2(..., minit='points')`` semantics.
+
+    Initial points are drawn like scipy's ``minit='points'``: with ``seed=None``
+    they come from NumPy's global ``RandomState``, so ``numpy.random.seed(n)``
+    makes CPU and GPU runs pick the same initial centroids. An int ``seed`` uses
+    ``numpy.random.RandomState(seed)``; a ``RandomState``/``Generator`` is used
+    as is. Centroid sums are accumulated on the host in observation order
+    (CUDA ``index_add_`` is nondeterministic), so seeded runs are reproducible.
+    """
     if torch is None:
         raise RuntimeError("torch is not available, cannot use the GPU linalg backend.")
     if int(n_iter) < 1:
@@ -336,13 +355,15 @@ def kmeans2(data, k, n_iter=10, gpu_float32=None, device=None, init_centroids=No
         if init_np.shape != (k_int, n_dims):
             raise ValueError(f"Expected init_centroids shape {(k_int, n_dims)}, got {init_np.shape}")
     else:
-        rng = numpy.random.default_rng(seed)
-        indices = rng.choice(n_samples, size=k_int, replace=False)
+        indices = _kmeans_init_rng(seed).choice(n_samples, size=k_int, replace=False)
         init_np = data_np[indices]
 
     data_g = _as_gpu(data_np, dev, target_dtype)
     centroids_g = _as_gpu(init_np, dev, target_dtype)
     labels_g = torch.empty(n_samples, dtype=torch.int64, device=dev)
+    # Host copy of the exact device values (after any float32 cast), one
+    # contiguous column per dimension for the deterministic centroid sums.
+    data_cols = numpy.ascontiguousarray(data_g.cpu().numpy().astype(numpy.float64).T)
 
     tile_rows = n_samples
     for _ in range(int(n_iter)):
@@ -361,15 +382,19 @@ def kmeans2(data, k, n_iter=10, gpu_float32=None, device=None, init_centroids=No
                 continue
             s = e
 
-        counts = torch.bincount(labels_g, minlength=k_int)
-        has_members = counts > 0
-        sums = torch.zeros((k_int, n_dims), dtype=target_dtype, device=dev)
-        sums.index_add_(0, labels_g, data_g)
+        # Deterministic centroid update: sequential float64 sums in observation
+        # order, like scipy's update_cluster_means.
+        labels_np = labels_g.cpu().numpy()
+        counts_np = numpy.bincount(labels_np, minlength=k_int)
+        has_members_np = counts_np > 0
+        sums_np = numpy.empty((k_int, n_dims), dtype=numpy.float64)
+        for j in range(n_dims):
+            sums_np[:, j] = numpy.bincount(labels_np, weights=data_cols[j], minlength=k_int)
+        means_np = sums_np[has_members_np] / counts_np[has_members_np, None]
+        has_members = torch.from_numpy(has_members_np).to(dev)
         new_centroids = centroids_g.clone()
-        new_centroids[has_members] = (
-            sums[has_members] / counts[has_members, None].to(target_dtype)
-        )
-        if not bool(has_members.all()):
+        new_centroids[has_members] = _as_gpu(means_np, dev, target_dtype)
+        if not bool(has_members_np.all()):
             warnings.warn(
                 "One of the clusters is empty. Re-run kmeans with a different initialization.",
                 UserWarning, stacklevel=2,
