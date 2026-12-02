@@ -102,7 +102,7 @@ class ClusterAtlas:
     def load(self, directory, atlas_name, verbose=False):
         if not os.path.isdir(directory):
             print("Error: Atlas directory", directory, "does not exist or is not a directory.")
-            raise "<cluster.py> I/O error"
+            raise NotADirectoryError(f"<cluster.py> Atlas directory {directory} does not exist or is not a directory.")
         
         fname_base = os.path.join(directory,atlas_name)
         fname_atlas = fname_base+'.p'
@@ -110,10 +110,10 @@ class ClusterAtlas:
         
         if not os.path.exists(fname_atlas):
             print("Error: Atlas file", fname_atlas, "does not exist.")
-            raise "<cluster.py> I/O error"
+            raise FileNotFoundError(f"<cluster.py> Atlas file {fname_atlas} does not exist.")
         if not os.path.exists(fname_polydata):
             print("Error: Atlas file", fname_polydata, "does not exist.")
-            raise "<cluster.py> I/O error"
+            raise FileNotFoundError(f"<cluster.py> Atlas file {fname_polydata} does not exist.")
 
         try:
             with open(fname_atlas, 'rb') as atlas_file:
@@ -280,6 +280,14 @@ def spectral(input_polydata, number_of_clusters=200,
     atlas.landmarks = landmarks
     atlas.distance_method = distance_method
     atlas.bilateral = bilateral
+
+    if not use_nystrom:
+        # The full-matrix branch below is incomplete (no B matrix, output
+        # polydata, rejected indices or labeling fields), so fail clearly
+        # instead of with a NameError half-way through.
+        raise ValueError(
+            'spectral(use_nystrom=False) is not supported; use the Nystrom '
+            'approximation (use_nystrom=True with a nystrom_mask).')
 
     # 1) Compute fiber similarities.
     # Nystrom version of the code uses a sample of the data.

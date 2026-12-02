@@ -118,7 +118,7 @@ def collect_doctor_info():
     core_packages = {
         name: _package_version(name)
         for name in ('numpy', 'scipy', 'vtk', 'joblib', 'nibabel', 'pandas',
-                     'matplotlib', 'statsmodels', 'threadpoolctl', 'xlrd')
+                     'matplotlib', 'statsmodels', 'threadpoolctl', 'xlrd', 'openpyxl')
     }
     h5py_ver = _package_version('h5py')
 

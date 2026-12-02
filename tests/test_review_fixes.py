@@ -2,6 +2,7 @@
 import os
 import pickle
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -181,6 +182,85 @@ class PolydataExtensionCaseTests(unittest.TestCase):
                         self.assertIsNotNone(back)
                         self.assertEqual(back.GetNumberOfLines(), n_fibers)
 
+
+
+def _short_fiber_polydata(n_fibers=6, n_pts=3):
+    """Polydata whose fibers all have fewer than 5 points."""
+    pts = vtk.vtkPoints()
+    lines = vtk.vtkCellArray()
+    for f in range(n_fibers):
+        lines.InsertNextCell(n_pts)
+        for p in range(n_pts):
+            lines.InsertCellPoint(pts.InsertNextPoint(float(f), float(p), 0.0))
+    pd = vtk.vtkPolyData()
+    pd.SetPoints(pts)
+    pd.SetLines(lines)
+    return pd
+
+
+class LegacyCrashTests(unittest.TestCase):
+    """Level-1 fixes: legacy paths that crashed on real inputs."""
+
+    def test_spectral_without_nystrom_fails_with_clear_error(self):
+        pd, _ = _make_bundle_polydata(seed=7, fibers_per_cluster=20)
+        with self.assertRaisesRegex(ValueError, r'use_nystrom=False\) is not supported'):
+            wma.cluster.spectral(pd, number_of_clusters=3, number_of_eigenvectors=3,
+                                 sigma=30.0, number_of_jobs=1, use_nystrom=False,
+                                 distance_method='MeanSquared', use_gpu=False)
+
+    def test_load_atlas_missing_files_raise_os_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(NotADirectoryError):
+                wma.cluster.load_atlas(os.path.join(tmp, 'missing'), 'atlas')
+            with self.assertRaises(FileNotFoundError):
+                wma.cluster.load_atlas(tmp, 'atlas')
+
+    def test_preprocess_all_short_fibers_keeps_none(self):
+        pd = _short_fiber_polydata()
+        out = wma.filter.preprocess(pd, 40)
+        self.assertEqual(out.GetNumberOfLines(), 0)
+        out, idx = wma.filter.preprocess(pd, 40, return_indices=True)
+        self.assertEqual(len(idx), 0)
+
+    def test_laterality_script_with_outlier_removal_writes_results(self):
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        pd, _ = _make_bundle_polydata(seed=3, fibers_per_cluster=10)
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir, out_dir = os.path.join(tmp, 'in'), os.path.join(tmp, 'out')
+            os.mkdir(in_dir)
+            wma.io.write_polydata(pd, os.path.join(in_dir, 'sub-01.vtp'))
+            env = dict(os.environ, MPLBACKEND='Agg',
+                       PYTHONPATH=os.pathsep.join(filter(None, [repo, os.environ.get('PYTHONPATH')])))
+            proc = subprocess.run(
+                [sys.executable, os.path.join(repo, 'utilities', 'wm_laterality_all.py'),
+                 in_dir, out_dir, '-rm_outlier', '-s', '20'],
+                env=env, capture_output=True, text=True, timeout=600)
+            self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+            with open(os.path.join(out_dir, 'sub-01', 'pickle_laterality_index.txt'), 'rb') as fid:
+                self.assertEqual(len(pickle.load(fid)), pd.GetNumberOfLines())
+
+
+class DemographicsXlsxTests(unittest.TestCase):
+    """Level-1 fix: .xlsx demographics load with xlrd >= 2 (via openpyxl)."""
+
+    def test_load_xlsx_demographics(self):
+        try:
+            import openpyxl
+        except ImportError:
+            self.skipTest('openpyxl is required')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'Demo.XLSX')
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            for row in (('subjectID', 'groupID', 'Age'), ('sub-01', 1, 30),
+                        ('sub-02', 2, None)):
+                ws.append(row)
+            wb.save(path)
+            dg = wma.tract_measurement.load_demographics(path)
+        self.assertEqual(dg.demographics_header, ['subjectID', 'groupID', 'Age'])
+        self.assertEqual(dg.case_id_list, ['sub-01', 'sub-02'])
+        self.assertEqual(dg.group_id_list, ['1', '2'])
+        self.assertEqual(dg.get_demographics_by_header('Age'), ['30', ''])
 
 if __name__ == '__main__':
     unittest.main()

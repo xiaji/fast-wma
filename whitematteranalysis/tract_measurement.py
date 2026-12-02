@@ -119,6 +119,24 @@ def load_measurement_in_folder(measurement_folder, hierarchy = 'Column', separat
     return measurement_list
 
 
+def _read_first_sheet_rows(path, extension):
+    """Cell values of the first sheet, one list per row.
+
+    xlrd >= 2 reads only legacy .xls files, so .xlsx goes through openpyxl.
+    Empty cells become '' as with xlrd.
+    """
+    if extension == '.xlsx':
+        import openpyxl
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            return [['' if v is None else v for v in row]
+                    for row in wb.worksheets[0].iter_rows(values_only=True)]
+        finally:
+            wb.close()
+    sh = xlrd.open_workbook(path).sheet_by_index(0)
+    return [sh.row_values(r) for r in range(sh.nrows)]
+
+
 class Demographics:
     """Group demographics."""
 
@@ -134,22 +152,22 @@ class Demographics:
             print(f"<{os.path.basename(__file__)}> Error: Input file", self.demographics_file , "does not exist.")
             raise AssertionError
 
-        if os.path.splitext(self.demographics_file)[1] != '.xls' and os.path.splitext(self.demographics_file)[1] != '.xlsx':
+        extension = os.path.splitext(self.demographics_file)[1].lower()
+        if extension not in ('.xls', '.xlsx'):
             print(f"<{os.path.basename(__file__)}> Error: Either .xls or .xlsx file format is required.")
             raise AssertionError
 
         try:
-            wb = xlrd.open_workbook(self.demographics_file)
-            sh = wb.sheet_by_index(0)
-            self.demographics_header = list(map(str, sh.row_values(0)))
-        except:
+            rows = _read_first_sheet_rows(self.demographics_file, extension)
+            self.demographics_header = list(map(str, rows[0]))
+        except Exception:
             print(f"<{os.path.basename(__file__)}> Error: Fail to load:", self.demographics_file)
             print("                       Please make sure the file has the demographics in the first sheet.")
             raise AssertionError
 
         self.demographics = list()
         for h in range(len(self.demographics_header)):
-            col = list(map(str, sh.col_values(h)[1:]))
+            col = [str(row[h]) for row in rows[1:]]
             self.demographics.append(col)
 
         self.case_id_list = self.demographics[0]

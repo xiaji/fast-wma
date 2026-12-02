@@ -67,7 +67,7 @@ def main():
         print(f"<{os.path.basename(__file__)}> Output directory", outdir, "does not exist, creating it.")
         os.makedirs(outdir)
 
-    print("f<{os.path.basename(__file__)}> Starting white matter laterality computation.")
+    print(f"<{os.path.basename(__file__)}> Starting white matter laterality computation.")
     print("")
     print("=====input directory======\n", args.inputDirectory)
     print("=====output directory=====\n", args.outputDirectory)
@@ -148,7 +148,7 @@ def main():
                     print(wm.GetNumberOfLines())
 
             outlierThreshold = 10
-            wm = wma.filter.remove_outliers(wm, outlierThreshold)
+            wm, _, _ = wma.filter.remove_outliers(wm, outlierThreshold)
 
         # downsample if requested
         # -------------------

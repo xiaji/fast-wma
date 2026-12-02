@@ -429,6 +429,12 @@ def _preprocess_indices(inpd, min_length_mm, remove_u=False,
         return numpy.empty(0, dtype=numpy.int64), 0, 0
 
     fiber_lengths, step_size = compute_lengths(inpd)
+    if not step_size:
+        # compute_lengths found no fiber with >= 5 points, so the step size
+        # (and every length) is unknown; treat it like an empty input.
+        print(f"<{os.path.basename(__file__)}> Warning: no fiber has at least 5 points; "
+              "cannot estimate the step size, so no fibers are kept.")
+        return numpy.empty(0, dtype=numpy.int64), 0, 0
     min_length_pts = round(min_length_mm / float(step_size))
     if verbose:
         print(f"<{os.path.basename(__file__)}> Minimum length", min_length_mm, \
