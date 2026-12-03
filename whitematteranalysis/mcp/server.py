@@ -319,8 +319,7 @@ async def _run_stdio(server, proto_fd):
     import anyio
     from mcp.server.stdio import stdio_server
 
-    proto_out = anyio.wrap_file(io.TextIOWrapper(os.fdopen(proto_fd, 'wb', buffering=0),
-                                                 encoding='utf-8', write_through=True))
+    proto_out = anyio.wrap_file(io.TextIOWrapper(os.fdopen(proto_fd, 'wb'), encoding='utf-8'))
     async with stdio_server(stdout=proto_out) as (read_stream, write_stream):
         await server._mcp_server.run(read_stream, write_stream,
                                      server._mcp_server.create_initialization_options())
@@ -363,10 +362,14 @@ def main(argv=None):
                               slicer=cfg.slicer, no_xvfb=cfg.no_xvfb)
     sys.stdout = sys.stderr = jobs.LogTee(real_stderr, manager)
     atexit.register(manager.shutdown)
-    try:
-        signal.signal(signal.SIGTERM, _exit_on_sigterm)
-    except ValueError:  # not the main thread (embedded use): keep the default
-        pass
+    if cfg.transport == 'streamable-http':
+        # Not for stdio: there the SDK's stdin reader blocks in a thread, so
+        # SystemExit would wait for the client's next line. The default
+        # SIGTERM action ends the process; stale staging is removed later.
+        try:
+            signal.signal(signal.SIGTERM, _exit_on_sigterm)
+        except ValueError:  # not the main thread (embedded use): keep the default
+            pass
     try:
         server = create_server(cfg, manager, policy)
         if cfg.transport == 'stdio':

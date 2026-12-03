@@ -520,11 +520,12 @@ def inspect_tractogram(policy, path, full_read=False):
     return result
 
 
-def _qc_file(path):
+def _qc_file(policy, path):
     if path.is_dir():
         for name in _QC_FILENAMES:
             if (path / name).is_file():
-                return path / name
+                # Resolve again: the file may be a symlink out of the roots.
+                return policy.resolve(path / name, 'path')
         raise FileNotFoundError(f'No qc_summary.json or batch_qc_summary.json in {path}')
     if path.name not in _QC_FILENAMES:
         raise ValueError(f'Expected qc_summary.json or batch_qc_summary.json, got {path.name}')
@@ -555,7 +556,7 @@ def read_qc(policy, path, tract_filter=None, nonempty_only=False, include_tracts
     ``include_tracts`` is false. A batch summary has no tract table, so
     its ``matched_tracts_count`` is None.
     """
-    qc_path = _qc_file(policy.resolve(path, 'path'))
+    qc_path = _qc_file(policy, policy.resolve(path, 'path'))
     with open(qc_path, 'r', encoding='utf-8') as handle:
         data = json.load(handle)
     if not isinstance(data, dict):

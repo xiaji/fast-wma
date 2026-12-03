@@ -368,8 +368,8 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
    proto_fd = os.dup(1)          # 保存真实 stdout，专供 JSON-RPC 使用
    os.dup2(2, 1)                 # fd 1 从此指向 stderr：C 代码、子进程、print 都不会进协议通道
    sys.stdout = sys.stderr       # Python 层同步指向 stderr
-   proto_out = anyio.wrap_file(io.TextIOWrapper(os.fdopen(proto_fd, "wb", buffering=0),
-                                                encoding="utf-8", write_through=True))
+   proto_out = anyio.wrap_file(io.TextIOWrapper(os.fdopen(proto_fd, "wb"), encoding="utf-8"))
+   # 带缓冲写入：SDK 每帧后 flush，原始短写不会截断帧
    async with stdio_server(stdout=proto_out) as (read_stream, write_stream):
        await mcp._mcp_server.run(read_stream, write_stream,
                                  mcp._mcp_server.create_initialization_options())
@@ -392,7 +392,7 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
 - **`stdio` 模式**：服务进程由客户端（Claude Desktop、Cursor 等）拉起，客户端退出或重启服务时进程随之结束，运行中的作业被中断，内存作业表丢失。已写盘的 `qc_summary.json` 不受影响。需要「提交后断开、稍后再查」的场景应使用 `streamable-http` 模式。
 - **中断作业的残留**：原子发布会在 `<output_dir>/.staging_<case_id>_<pid>` 下工作。`pid` 随进程变化，下次运行不会命中同名目录，因此 SDK 不会自动清理旧残留。
 - **清理策略**：
-  - 服务正常关闭（`atexit` 与 shutdown hook）时，`JobManager` 删除当前运行作业的 staging 目录，并关闭所有缓存的 pipeline。
+  - 服务正常关闭（`atexit` 与 shutdown hook）时，`JobManager` 让排队作业失败并关闭所有缓存的 pipeline；**不删除**运行中作业的 staging 目录，因为删除会与工作线程的 `os.replace()` 竞争，可能删掉刚发布的被试输出中的文件。进程退出后遗留的目录由下一次同 `case_id` 作业的残留清理删除。
   - 每个作业开始执行前，`JobManager` 扫描该作业 `output_dir` 下的 `.staging_<case_id>_<pid>` 目录：仅当 `case_id` 与本作业相同、且 `<pid>` 对应进程已不存在（`os.kill(pid, 0)` 抛出 `ProcessLookupError`）时才删除。不扫描其他目录，不删除存活进程的 staging 目录。本进程 pid 的目录由 SDK 自己处理（`_ACTIVE_STAGING`），也不删。Windows 上不做此清理，因为 `os.kill(pid, 0)` 在 Windows 上会终止目标进程。
   - 已知局限：pid 存活判断只对本机有效。若 `output_dir` 位于多台主机共享的网络文件系统，另一台主机上运行中的作业可能被误判为残留。此类部署应在启动参数中关闭自动清理（`--no-staging-cleanup`），改由运维手工清理。
 

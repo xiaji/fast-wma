@@ -132,8 +132,10 @@ refused at submit time.
 - The job table is in memory (`--max-jobs`, default 100 records). It is lost when
   the server stops. The outputs and `qc_summary.json` stay on disk; read them with
   `wma_read_qc`.
-- There is no cancel tool. On shutdown (Ctrl-C or SIGTERM) the server removes the
-  running job's staging directory and closes cached pipelines.
+- There is no cancel tool. On shutdown (end of stdio input; Ctrl-C or SIGTERM in
+  HTTP mode) the server fails queued
+  jobs and closes cached pipelines. A job cut off by the shutdown leaves its
+  `.staging_*` directory; the next job for the same case removes it.
 - Before a job starts, the server removes `.staging_<case_id>_<pid>` directories of
   the same case whose process no longer exists. This check uses process IDs, so it
   is only correct when every writer to the output directory runs on the same host
@@ -185,6 +187,6 @@ The usual `wma` variables also apply: `WMA_ATLAS_CACHE`, `TRITON_CACHE_DIR`,
 
 | Code | Meaning |
 |---|---|
-| `0` | Normal shutdown (end of stdio input, Ctrl-C or SIGTERM), or `--help` |
+| `0` | Normal shutdown (end of stdio input; Ctrl-C or SIGTERM in HTTP mode), or `--help`. In stdio mode the client stops the server by closing stdin; SIGTERM ends the process at once (exit status 143), and Ctrl-C waits for the next input line |
 | `1` | The `mcp` package is missing (the message shows the install command) |
 | `2` | Invalid option or failed startup check (for example a non-loopback HTTP server without a token) |

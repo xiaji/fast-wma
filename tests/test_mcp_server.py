@@ -13,6 +13,7 @@ import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 
 import vtk
 
@@ -392,6 +393,17 @@ class ReadQcTests(_TmpDirCase):
             self.assertEqual(res['tracts'], self.qc['tracts'])
             self.assertEqual(res['matched_tracts_count'], 3)
 
+    def test_directory_mode_rejects_symlink_out_of_roots(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        secret = Path(outside.name) / 'qc_summary.json'
+        secret.write_text(json.dumps({'secret': 'outside'}))
+        linked = self.tmp / 'sub-02'
+        linked.mkdir()
+        (linked / 'qc_summary.json').symlink_to(secret)
+        with self.assertRaises(core.PathPolicyError):
+            core.read_qc(self.policy, linked)
+
     def test_filters(self):
         res = core.read_qc(self.policy, self.subject, tract_filter='af_')
         self.assertEqual(sorted(res['tracts']), ['T_AF_left', 'T_AF_right'])
@@ -718,6 +730,28 @@ class JobManagerTests(_TmpDirCase):
         with self.assertRaises(FileExistsError):
             self._spec('real-01')
 
+    def test_dead_worker_is_restarted_and_its_job_failed(self):
+        # Kill the worker in its bookkeeping (after _execute): the job is left
+        # 'running'. The next query must fail it, free the target and restart.
+        real_finish, calls = self.mgr._finish, []
+
+        def dying_finish(job, **kw):
+            if not calls and threading.current_thread() is self.mgr._worker:
+                calls.append(job.job_id)
+                raise SystemExit('worker dies')
+            return real_finish(job, **kw)
+        self.mgr._finish = dying_finish
+        with mock.patch.object(threading, 'excepthook', lambda args: None):
+            job_id = self.mgr.submit(self._spec('sub-01'))['job_id']
+            worker = self.mgr._worker
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        status = self.mgr.status(job_id)
+        self.assertEqual((status['status'], status['error']['message']),
+                         ('failed', 'The job worker thread died'))
+        self.assertTrue(self.mgr._worker.is_alive())
+        self.assertEqual(self._run('sub-01')['status'], 'succeeded')  # target was released
+
     def test_shutdown_fails_queued_jobs_and_closes_pipelines(self):
         self._run('sub-01')
         started, release = self._blocker('sub-02')
@@ -727,7 +761,8 @@ class JobManagerTests(_TmpDirCase):
         staging = self.out / f'.staging_sub-02_{os.getpid()}'
         staging.mkdir(parents=True)
         self.mgr.shutdown()  # no join: the job is still running
-        self.assertFalse(staging.exists())
+        # Left for the worker (or later stale cleanup): rmtree here races os.replace.
+        self.assertTrue(staging.exists())
         release.set()
         self.assertEqual(self.mgr.status(queued)['status'], 'failed')
         self.assertTrue(self.mgr.wait(running, 10))

@@ -394,12 +394,11 @@ class JobManager(object):
                 if job.status == 'queued':
                     self._finish(job, error={'type': 'RuntimeError',
                                              'message': 'The MCP server shut down before the job ran'})
-            running = self._current
             self._queue.put(None)
-        if running is not None:
-            # The process is exiting; drop the half-written staging directory.
-            staging = Path(running.spec['output_root']) / f".staging_{running.spec['case_id']}_{os.getpid()}"
-            shutil.rmtree(str(staging), ignore_errors=True)
+        # The running job's staging directory is left alone: deleting it here
+        # races the worker's os.replace() into <output_dir>/<case_id> and can
+        # strip files from a just-published subject. A failed run removes its
+        # own staging; a killed one is removed by cleanup_stale_staging later.
         if self._worker is not None and timeout:
             self._worker.join(timeout)
         self._cache.close_all()
@@ -464,9 +463,10 @@ class JobManager(object):
         """Restart the worker if it died; its running job is marked failed (§5.1)."""
         if self._closed or (self._worker is not None and self._worker.is_alive()):
             return
-        if self._current is not None and not self._current.done.is_set():
-            self._finish(self._current, error={'type': 'RuntimeError',
-                                               'message': 'The job worker thread died'})
+        for job in list(self._jobs.values()):
+            if job.status == 'running' and not job.done.is_set():
+                self._finish(job, error={'type': 'RuntimeError',
+                                         'message': 'The job worker thread died'})
         self._current = None
         self._worker = threading.Thread(target=self._loop, name='wma-mcp-worker', daemon=True)
         self._worker.start()
@@ -490,8 +490,8 @@ class JobManager(object):
                 error = {'type': type(exc).__name__, 'message': str(exc)}
             finally:
                 with self._lock:
-                    self._current = None
                     self._finish(job, result=result, error=error)
+                    self._current = None
 
     def _execute(self, job):
         spec = job.spec
