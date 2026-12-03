@@ -3,7 +3,6 @@
 The tests in this module need neither the ``mcp`` SDK nor ``torch``.
 """
 
-import ast
 import io
 import json
 import os
@@ -24,7 +23,6 @@ from test_org_pipeline_cli import _build_synthetic_org_atlas
 from test_pipelines_sdk import _write_synthetic_subject
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MCP_DIR = REPO_ROOT / 'whitematteranalysis' / 'mcp'
 
 
 def _polydata(n_fibers=3, n_pts=5, tensor=False, active_vectors=False):
@@ -747,13 +745,6 @@ class DoctorTests(unittest.TestCase):
 
 
 class ImportCompatibilityTests(unittest.TestCase):
-    def test_python38_syntax(self):
-        for path in sorted(MCP_DIR.glob('*.py')):
-            # server.py too: on Python 3.8 `wma mcp` must import it to print the install hint.
-            with self.subTest(path.name):
-                ast.parse(path.read_text(encoding='utf-8'), filename=str(path),
-                          feature_version=(3, 8))
-
     def test_core_and_jobs_import_without_torch_or_mcp(self):
         code = (
             "import sys\n"

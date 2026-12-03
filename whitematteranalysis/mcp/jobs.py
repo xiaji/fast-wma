@@ -5,7 +5,7 @@ parcellation jobs in FIFO order, an output-target table rejects two live
 jobs for the same ``<output_dir>/<case_id>``, an LRU cache keeps
 ``ORGParcellationPipeline`` instances, a stdout tee feeds each job's log,
 and stale ``.staging_<case_id>_<pid>`` directories of dead processes are
-removed before a job starts. Python 3.8 syntax only (§2.2).
+removed before a job starts.
 """
 
 import collections

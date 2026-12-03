@@ -2,7 +2,7 @@
 
 Implements the read-only tools of ``doc/mcp-design.md`` §4 and the path
 policy of §6.2. Every function is synchronous and may touch the disk; the
-server runs them in a worker thread. Python 3.8 syntax only (§2.2).
+server runs them in a worker thread.
 """
 
 import fnmatch
@@ -54,7 +54,7 @@ class PathPolicy(object):
             return True
         for root in self._roots:
             try:
-                path.relative_to(root)  # Path.is_relative_to needs Python 3.9
+                path.relative_to(root)
                 return True
             except ValueError:
                 continue

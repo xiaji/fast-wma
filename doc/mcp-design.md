@@ -2,7 +2,7 @@
 
 - **状态**：MVP 方案已确认（含 8 个核心 Tool 与 CI 协议集成测试）；2026-12-02 按设计-代码核对结果修订（事件循环阻塞、`stdio` fd 级隔离、远程鉴权 fail-closed、同目标作业冲突、进程生命周期等）
 - **目标仓库**：`whitematteranalysis` (`fast-wma`)
-- **适用版本**：`>= 0.4.x`（MCP 运行时要求 Python `>= 3.10`；核心包继续保持 Python `>= 3.8` 及无 `torch` / 无 `mcp` 兼容）
+- **适用版本**：`>= 0.4.x`（整个包要求 Python `>= 3.10`，2026-12-03 起；核心模块保持无 `torch` / 无 `mcp` 可导入）
 - **SDK 行为核对基线**：`mcp==1.27.1`（FastMCP 同步工具调度、`stdio_server` 流绑定、DNS rebinding 默认值均以该版本源码为准）
 
 ---
@@ -64,7 +64,7 @@ flowchart LR
 
 > **核心解耦原则**：`core.py` 与 `jobs.py` 仅调用 `whitematteranalysis` 的公开接口，不依赖 `mcp` 第三方库，也不修改任何算法模块。这样在未安装 `mcp` 的常规 CI 环境下，核心逻辑、路径安全与作业状态机依然可以被完整测试。
 >
-> **Python 3.8 语法约束**：`core.py`、`jobs.py`、`__init__.py` 会在 Python 3.8 环境被导入与测试，禁止使用 `X | None`、`list[str]` 等 3.9+/3.10+ 注解语法（使用 `typing.Optional` / `typing.List`，或在文件首行加 `from __future__ import annotations`）。`server.py` 实际也保持 3.8 语法，并只在函数内惰性导入 `mcp`：这样 `wma mcp --help` 与启动检查在任何环境可用，Python 3.8/3.9 或未装 `mcp` 时给出安装提示（退出码 `1`）。
+> **Python 版本**：包的最低版本已于 2026-12-03 提升到 Python `3.10`（3.8/3.9 已停止维护，且 CI 只测 3.10–3.12）。`server.py` 只在函数内惰性导入 `mcp`：这样 `wma mcp --help` 与启动检查在未装 `mcp` 时也可用，并给出安装提示（退出码 `1`）。
 
 ---
 
@@ -432,7 +432,7 @@ wma mcp --transport streamable-http \
 
 ### 6.2 路径安全策略（`PathPolicy`）与启动检查
 1. 所有白名单根目录启动时经 `Path(root).expanduser().resolve()` 规范化。
-2. 所有工具入参路径（含尚未创建的输出目录或 `<output_dir>/<case_id>`）经 `expanduser().resolve()` 规范化后，校验必须落在任一白名单目录内（使用兼容 Python 3.8+ 的 `Path.relative_to()` 判定），阻断 `..` 穿越与符号链接逃逸。
+2. 所有工具入参路径（含尚未创建的输出目录或 `<output_dir>/<case_id>`）经 `expanduser().resolve()` 规范化后，校验必须落在任一白名单目录内（使用 `Path.relative_to()` 判定），阻断 `..` 穿越与符号链接逃逸。
 3. **Fail-Closed 默认安全策略**：
    - `stdio` 模式未配置 `--allowed-root` 时：允许本机当前用户权限内的路径（与本地运行 `wma` CLI 语义一致）。
    - `streamable-http` 模式监听回环地址（`127.0.0.1` / `localhost` / `::1`）时：
@@ -556,9 +556,8 @@ MVP 阶段不改动官方发布镜像，保持其体积不变；是否发布 `:m
    - 非回环 HTTP 未设 `--allowed-root`（且未传 `--allow-any-path`）时拒绝启动（退出码 `2`）；
    - 非回环 HTTP 未设 `WMA_MCP_AUTH_TOKEN` 时拒绝启动（退出码 `2`），即使已配置 `--allowed-root`；
    - `wma mcp --help` 中不存在 `--auth-token` 参数；
-   - `core.py` / `jobs.py` 在 Python 3.8 CI 任务中可导入（防止误用 3.10+ 注解语法）。
 3. **协议集成测试（CI 必跑）**：
-   - 仅在 Python `>= 3.10` 的 CI 任务中，完成无 `mcp` 降级检查后执行 `pip install -e ".[mcp]"`，运行协议级集成测试（Python 3.8/3.9 任务只跑第 1、2 类）：
+   - 在每个 CI 任务中，完成无 `mcp` 降级检查后执行 `pip install -e ".[mcp]"`，运行协议级集成测试：
      - 校验 `FastMCP` 实例已注册全部 8 个 Tool、JSON Schema 完整，且 8 个 Tool 均为协程函数、只读工具带 `readOnlyHint=True`；
      - 端到端通过 MCP 协议调用 `wma_doctor`、`wma_detect_atlas`、`wma_list_tractograms`、`wma_inspect_tractogram`、`wma_parcellate_subject`（mock）、`wma_list_jobs`、`wma_job_status`、`wma_read_qc`；
      - **事件循环不被阻塞**：一个 Mock 作业在 `async_mode=False` 下等待期间（或一个慢速 `inspect` 执行期间），并发调用 `wma_job_status` 应在 1 秒内返回；
