@@ -242,7 +242,9 @@ _LEGACY_TYPES = {
     'short': (2, 'Int16'), 'unsigned_short': (2, 'UInt16'),
     'int': (4, 'Int32'), 'unsigned_int': (4, 'UInt32'),
     'long': (8, 'Int64'), 'unsigned_long': (8, 'UInt64'),
-    'vtktypeint64': (8, 'Int64'), 'vtktypeuint64': (8, 'UInt64'), 'vtkidtype': (8, 'Int64'),
+    'vtktypeint64': (8, 'Int64'), 'vtktypeuint64': (8, 'UInt64'),
+    # vtkDataWriter writes vtkIdType values as 32-bit ints; the reader widens them.
+    'vtkidtype': (4, 'Int64'),
     'float': (4, 'Float32'), 'double': (8, 'Float64'),
     'string': 'String', 'utf8_string': 'String',
 }

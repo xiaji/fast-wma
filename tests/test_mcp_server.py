@@ -262,6 +262,17 @@ class InspectTractogramTests(_TmpDirCase):
             info.InsertNextValue('abc')
             info.InsertNextValue('x' * 300)  # needs a 2-byte length prefix
             pd.GetFieldData().AddArray(info)
+            ids = vtk.vtkIdTypeArray()  # written as 32-bit values
+            ids.SetName('ids')
+            for i in range(pd.GetNumberOfLines()):
+                ids.InsertNextValue(i)
+            pd.GetCellData().AddArray(ids)
+            rgb = vtk.vtkUnsignedCharArray()
+            rgb.SetName('rgb')
+            rgb.SetNumberOfComponents(3)
+            for _ in range(pd.GetNumberOfPoints()):
+                rgb.InsertNextTuple([1, 2, 3])
+            pd.GetPointData().AddArray(rgb)
             return pd
 
         cases = {'scalar': rich(), 'tensor': rich(tensor=True),
