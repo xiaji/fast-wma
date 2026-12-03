@@ -209,6 +209,21 @@ Results:
   58.7 s: it builds the atlas cache and compiles the Triton kernels. Keep
   `WMA_ATLAS_CACHE` and `TRITON_CACHE_DIR` across server restarts.
 
+The same check over Streamable HTTP followed the [remote GPU setup](#remote-gpu-server-over-streamable-http):
+
+- The server listened on `127.0.0.1` with a bearer token. A client on another
+  machine reached it through `ssh -L`, using mcp 1.27.1 against the 1.30.0 server.
+- Without a token, or with a wrong token, requests got `401`. A path outside the
+  allowed roots was refused.
+- Client 1 submitted the job and disconnected. A new client found it with
+  `wma_list_jobs` (still `running`), polled it to `succeeded` and read the QC.
+- All 76 tracts again match `wma org`, with the same fiber and point counts.
+- Peak GPU memory per process was 678 MiB for both the MCP server and `wma org`.
+- Job times were 14.6 s and 19.5 s over HTTP, and 18.3 s and 11.1 s with
+  `wma org`. The spread comes mostly from the registration step on the shared
+  host, and it goes both ways.
+- SIGTERM stopped the server with a clean uvicorn shutdown.
+
 ## Exit codes
 
 | Code | Meaning |
