@@ -59,11 +59,12 @@ flowchart LR
 | `whitematteranalysis/__init__.py` | 修改 | `__all__` 增加 `'mcp'`（维持按需懒加载） |
 | `pyproject.toml` | 修改 | 新增 `[project.optional-dependencies].mcp` 与 `[project.scripts].wma-mcp` |
 | `doc/mcp.md` | 新增 | 面向用户的安装、配置（`stdio` / 远程 HTTP / SSH 转发）与使用指南 |
-| `tests/test_mcp_server.py` | 新增 | 单元测试与可选协议集成测试 |
+| `tests/test_mcp_server.py` | 新增 | `core` / `jobs` 单元测试（无需 `mcp`） |
+| `tests/test_mcp_protocol.py` | 新增 | `wma mcp` CLI 与启动检查（无需 `mcp`），以及协议集成测试（需 `[mcp]`，缺失时跳过） |
 
 > **核心解耦原则**：`core.py` 与 `jobs.py` 仅调用 `whitematteranalysis` 的公开接口，不依赖 `mcp` 第三方库，也不修改任何算法模块。这样在未安装 `mcp` 的常规 CI 环境下，核心逻辑、路径安全与作业状态机依然可以被完整测试。
 >
-> **Python 3.8 语法约束**：`core.py`、`jobs.py`、`__init__.py` 会在 Python 3.8 环境被导入与测试，禁止使用 `X | None`、`list[str]` 等 3.9+/3.10+ 注解语法（使用 `typing.Optional` / `typing.List`，或在文件首行加 `from __future__ import annotations`）。只有 `server.py` 可使用 3.10+ 语法。
+> **Python 3.8 语法约束**：`core.py`、`jobs.py`、`__init__.py` 会在 Python 3.8 环境被导入与测试，禁止使用 `X | None`、`list[str]` 等 3.9+/3.10+ 注解语法（使用 `typing.Optional` / `typing.List`，或在文件首行加 `from __future__ import annotations`）。`server.py` 实际也保持 3.8 语法，并只在函数内惰性导入 `mcp`：这样 `wma mcp --help` 与启动检查在任何环境可用，Python 3.8/3.9 或未装 `mcp` 时给出安装提示（退出码 `1`）。
 
 ---
 

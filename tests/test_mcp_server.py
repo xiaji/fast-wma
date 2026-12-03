@@ -749,8 +749,7 @@ class DoctorTests(unittest.TestCase):
 class ImportCompatibilityTests(unittest.TestCase):
     def test_python38_syntax(self):
         for path in sorted(MCP_DIR.glob('*.py')):
-            if path.name == 'server.py':  # server.py may use 3.10+ syntax (§2.2)
-                continue
+            # server.py too: on Python 3.8 `wma mcp` must import it to print the install hint.
             with self.subTest(path.name):
                 ast.parse(path.read_text(encoding='utf-8'), filename=str(path),
                           feature_version=(3, 8))

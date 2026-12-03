@@ -77,7 +77,14 @@ def _package_version(module_name):
             return mod.vtkVersion.GetVTKVersion()
         except Exception:
             pass
-    return getattr(mod, '__version__', 'installed')
+    version = getattr(mod, '__version__', None)
+    if version is None:
+        try:
+            from importlib.metadata import version as _dist_version
+            version = _dist_version(module_name)
+        except Exception:
+            version = 'installed'
+    return version
 
 
 def _threadpoolctl_blas_cap_supported(version):
@@ -194,6 +201,7 @@ def collect_doctor_info():
             'triton': triton_ver,
             'torch': torch_info,
             'slicer': slicer_path,
+            'mcp': _package_version('mcp') if sys.version_info >= (3, 10) else None,
         },
         'runtime': {
             'effective_backend': effective_backend,
@@ -245,6 +253,7 @@ def format_doctor_report(info):
         lines.append('  - torch: not installed (CPU-only mode)')
     lines.append(f"  - triton: {opt['triton'] or 'not installed (PyTorch CUDA fallback)'}")
     lines.append(f"  - h5py (ITK .h5 transforms): {opt['h5py'] or 'not installed'}")
+    lines.append(f"  - mcp (wma mcp server): {opt.get('mcp') or 'not installed'}")
     lines.append(
         f"  - 3D Slicer: {opt['slicer'] or 'not found (not required for tensor-free rigid/nonrigid ORG)'}"
     )
@@ -312,6 +321,7 @@ def _print_help():
         'commands:',
         '  doctor           Inspect Python, VTK, CUDA/PyTorch, Triton, cache, and Slicer status',
         '  list             List wma subcommands and available script paths',
+        '  mcp              Run the MCP server for AI clients (needs the [mcp] extra)',
     ]
     for cmd, (script_name, desc) in COMMAND_SCRIPTS.items():
         lines.append(f'  {cmd:<16} {desc} [{script_name}]')
@@ -337,6 +347,8 @@ def collect_list_info():
         'builtins': [
             {'command': 'doctor', 'flags': ['--json'], 'description': 'Inspect runtime, GPU/Triton, VTK, and cache status'},
             {'command': 'list', 'flags': ['--json'], 'description': 'List wma subcommands and resolved script paths'},
+            {'command': 'mcp', 'flags': ['--transport', '--allowed-root', '--help'],
+             'description': 'Run the MCP server (stdio or Streamable HTTP; needs the [mcp] extra)'},
         ],
         'commands': commands,
     }
@@ -392,6 +404,10 @@ def main(argv=None):
         else:
             _print_list()
         return 0
+
+    if cmd == 'mcp':
+        from .mcp.server import main as mcp_main  # imports the mcp SDK only when it runs
+        return mcp_main(rest)
 
     if cmd in COMMAND_SCRIPTS:
         script_name, _ = COMMAND_SCRIPTS[cmd]
