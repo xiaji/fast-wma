@@ -14,12 +14,14 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 from typing import Any, Dict, Literal, Optional
 
 from . import core, jobs
 
 SERVER_NAME = 'fast-wma'
+TRANSPORTS = ('stdio', 'streamable-http')
 DEFAULT_PORT = 8765
 LOOPBACK_HOSTS = ['127.0.0.1:*', 'localhost:*', '[::1]:*']
 SYNC_POLL_S = 0.5
@@ -57,7 +59,7 @@ def build_parser():
         prog='wma mcp',
         description='Run the fast-wma MCP server (stdio or Streamable HTTP). '
                     'The HTTP bearer token is read only from WMA_MCP_AUTH_TOKEN.')
-    p.add_argument('--transport', choices=('stdio', 'streamable-http'),
+    p.add_argument('--transport', choices=TRANSPORTS,
                    default=os.environ.get('WMA_MCP_TRANSPORT', 'stdio'))
     p.add_argument('--host', default=os.environ.get('WMA_MCP_HOST', '127.0.0.1'))
     p.add_argument('--port', type=int, default=None, help=f'HTTP port (default {DEFAULT_PORT})')
@@ -100,6 +102,10 @@ def parse_config(argv):
     if cfg.allowed_origin is None:
         cfg.allowed_origin = _env_list('WMA_MCP_ALLOWED_ORIGINS', ',')
     cfg.auth_token = os.environ.get('WMA_MCP_AUTH_TOKEN', '').strip() or None
+    # argparse checks `choices` only on the command line, not on env defaults.
+    if cfg.transport not in TRANSPORTS:
+        raise StartupError(f'transport must be one of {TRANSPORTS}, got {cfg.transport!r} '
+                           '(from WMA_MCP_TRANSPORT)')
     if not 1 <= cfg.port <= 65535:
         raise StartupError(f'--port must be between 1 and 65535, got {cfg.port}')
     if cfg.max_cached_pipelines < 0:
@@ -320,6 +326,12 @@ async def _run_stdio(server, proto_fd):
                                      server._mcp_server.create_initialization_options())
 
 
+def _exit_on_sigterm(signum, frame):
+    # Turn SIGTERM into SystemExit so `finally` shuts the job manager down.
+    # uvicorn restores this handler and re-raises the signal after it stops.
+    raise SystemExit(0)
+
+
 def main(argv=None):
     """Entry point of ``wma mcp`` and ``wma-mcp``; returns the exit code."""
     try:
@@ -352,11 +364,15 @@ def main(argv=None):
     sys.stdout = sys.stderr = jobs.LogTee(real_stderr, manager)
     atexit.register(manager.shutdown)
     try:
+        signal.signal(signal.SIGTERM, _exit_on_sigterm)
+    except ValueError:  # not the main thread (embedded use): keep the default
+        pass
+    try:
         server = create_server(cfg, manager, policy)
         if cfg.transport == 'stdio':
             import anyio
             anyio.run(_run_stdio, server, proto_fd)
-        else:
+        elif cfg.transport == 'streamable-http':
             import uvicorn
             app = build_http_app(server, cfg.auth_token)
             uvicorn.Server(uvicorn.Config(app, host=cfg.host, port=cfg.port,

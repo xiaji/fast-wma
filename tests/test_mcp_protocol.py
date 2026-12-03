@@ -79,6 +79,8 @@ class StartupCheckTests(unittest.TestCase):
         self.assertEqual(self._main([], WMA_MCP_PORT='http'), 2)
         self.assertEqual(self._main(['--max-jobs', '0']), 2)
         self.assertEqual(self._main(['--transport', 'sse']), 2)
+        # An env typo must not fall through to an unchecked HTTP server.
+        self.assertEqual(self._main(['--host', '0.0.0.0'], WMA_MCP_TRANSPORT='http'), 2)
 
     def test_environment_defaults(self):
         roots = os.pathsep.join([self.root, self.root])
