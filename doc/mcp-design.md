@@ -174,8 +174,10 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
   - `full_read: bool = False`（`True` 时完整读取文件并计算 `bounds_ras`；大文件可能需要数 GB 内存与数十秒）
 - **实现**（整体经 `anyio.to_thread.run_sync` 在工作线程执行）：
   - 校验扩展名与 `PathPolicy`；
-  - **轻量模式（默认，仅 `.vtp`）**：只读取文件开头到 `<AppendedData` 标记之前的 XML 头（纯文本解析，不解码二进制数据），取得 `NumberOfPoints` / `NumberOfLines`、各 `DataArray` 的 `Name` / `NumberOfComponents` / `type`，以及 `<PointData>` / `<CellData>` 上的 `Vectors` / `Normals` / `Tensors` 活动属性；按与 `has_tensor_arrays()` 相同的规则（活动向量/法向/张量或 9 分量数值数组）判定 `has_tensor_arrays`。若文件不是 appended 格式（数据内联在 XML 中、头部无法廉价截取）或解析失败，自动回退到完整读取；
-  - **完整模式（`full_read=True` 或 legacy `.vtk`）**：调用 `whitematteranalysis.io.read_polydata(path, geometry_only=False)`，复用 `whitematteranalysis.transform.has_tensor_arrays(polydata)`，并计算 `bounds_ras`。
+  - **轻量模式（默认）**：
+    - `.vtp`：只读取文件开头到 `<AppendedData` 标记之前的 XML 头（纯文本解析，不解码二进制数据），取得 `NumberOfPoints` / `NumberOfLines`、各 `DataArray` 的 `Name` / `NumberOfComponents` / `type`，以及 `<PointData>` / `<CellData>` 上的 `Vectors` / `Normals` / `Tensors` 活动属性；按与 `has_tensor_arrays()` 相同的规则（活动向量/法向/张量或 9 分量数值数组）判定 `has_tensor_arrays`。若文件不是 appended 格式（数据内联在 XML 中、头部无法廉价截取）或解析失败，自动回退到完整读取；
+    - BINARY legacy `.vtk`：逐行读取文本段头（`POINTS`、`LINES` 及其 `OFFSETS`/`CONNECTIVITY`、`POINT_DATA`/`CELL_DATA`、`SCALARS`/`VECTORS`/`NORMALS`/`TENSORS`、`FIELD` 数组、`METADATA` 等），按计数与值类型算出每个二进制块的字节数并 `seek` 跳过，只读几 KB（fan93 上 2.37 GB 的 UKF 文件完整读取需 10.5 s、2.5 GB 内存）。字符串数组按 VTK 的长度前缀逐个跳过。ASCII 文件、未知关键字或类型、块越过文件末尾时，自动回退到完整读取；
+  - **完整模式（`full_read=True`，或轻量模式回退）**：调用 `whitematteranalysis.io.read_polydata(path, geometry_only=False)`，复用 `whitematteranalysis.transform.has_tensor_arrays(polydata)`，并计算 `bounds_ras`。
 - **语义说明**：`slicer_required_for_arrays` 只反映**数组内容**是否需要 3D Slicer。提交分割时若另带不受纯 Python 路径支持的 `transform`，仍可能需要 Slicer；该判定由 `wma_parcellate_subject` 的提交前校验负责。
 - **返回**（`bounds_ras` 仅在完整模式下非 `null`）：
   ```json
@@ -531,7 +533,7 @@ MVP 阶段不改动官方发布镜像，保持其体积不变；是否发布 `:m
 1. **核心逻辑单测（无需安装 `mcp`，所有 CI 环境必跑）**：
    - `PathPolicy`：合法路径放行、`..` 穿越拦截、符号链接逃逸拦截、相对路径规范化；
    - `list_tractograms`：非递归与递归扫描、`pattern` 过滤、`limit` 截断、跳过隐藏目录/`.staging_*` 及阻断白名单外符号链接；
-   - `inspect_tractogram`：构造小型合成 `.vtp`（分别测试纯标量 vs 含 9 分量张量数组），分别在轻量（XML 头）模式与 `full_read=True` 模式下验证 `num_fibers`、`has_tensor_arrays`、`slicer_required_for_arrays`，以及 `bounds_ras` 仅在完整模式非 `null`；两种模式对同一文件的 `has_tensor_arrays` 判定必须一致；非 appended 格式 `.vtp` 自动回退完整读取；
+   - `inspect_tractogram`：构造小型合成 `.vtp`（分别测试纯标量 vs 含 9 分量张量数组），分别在轻量（XML 头）模式与 `full_read=True` 模式下验证 `num_fibers`、`has_tensor_arrays`、`slicer_required_for_arrays`，以及 `bounds_ras` 仅在完整模式非 `null`；两种模式对同一文件的 `has_tensor_arrays` 判定必须一致；非 appended 格式 `.vtp` 自动回退完整读取；BINARY legacy `.vtk`（4.2 与 5.1 两种文件版本，含字符串字段数组）轻量模式与完整模式结果一致，ASCII `.vtk` 回退完整读取；
    - `detect_atlas`：复用合成最小图谱目录验证家族识别与缺文件报错；
    - `read_qc`：支持目录路径与文件路径、`tract_filter`、`nonempty_only`、`include_tracts=False`；
    - `JobManager`（使用 Mock Pipeline）：

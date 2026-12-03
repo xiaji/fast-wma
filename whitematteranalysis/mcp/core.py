@@ -236,6 +236,173 @@ def _parse_vtp_header(text):
     return fibers, points, groups, has_tensor
 
 
+# Legacy VTK type name -> (bytes per value, XML type name); None = cannot be sized.
+_LEGACY_TYPES = {
+    'unsigned_char': (1, 'UInt8'), 'char': (1, 'Int8'), 'signed_char': (1, 'Int8'),
+    'short': (2, 'Int16'), 'unsigned_short': (2, 'UInt16'),
+    'int': (4, 'Int32'), 'unsigned_int': (4, 'UInt32'),
+    'long': (8, 'Int64'), 'unsigned_long': (8, 'UInt64'),
+    'vtktypeint64': (8, 'Int64'), 'vtktypeuint64': (8, 'UInt64'), 'vtkidtype': (8, 'Int64'),
+    'float': (4, 'Float32'), 'double': (8, 'Float64'),
+    'string': 'String', 'utf8_string': 'String',
+}
+_LEGACY_CELLS = ('VERTICES', 'LINES', 'POLYGONS', 'TRIANGLE_STRIPS')
+_LEGACY_LINE_MAX = 4096
+
+
+def _parse_legacy_vtk_header(path, file_size):
+    """Read counts and arrays of a BINARY legacy ``.vtk`` without reading its data.
+
+    Every section header is a text line and every data block has a size
+    that follows from the counts and the value type, so the parser reads the
+    text lines and seeks over the blocks. Any keyword, type or layout it
+    does not know raises ValueError; the caller then reads the whole file.
+    """
+    from urllib.parse import unquote
+
+    groups = {'PointData': [], 'CellData': [], 'FieldData': []}
+    state = {'fibers': 0, 'points': 0, 'tensor': False}
+    with open(path, 'rb') as fh:
+        def raw_line():
+            raw = fh.readline(_LEGACY_LINE_MAX)
+            if len(raw) == _LEGACY_LINE_MAX and not raw.endswith(b'\n'):
+                raise ValueError('header line too long')
+            return raw
+
+        def line():
+            while True:
+                raw = raw_line()
+                if not raw:
+                    return None
+                text = raw.decode('ascii').strip()  # UnicodeDecodeError is a ValueError
+                if text:
+                    return text
+
+        def skip(n_bytes):
+            target = fh.tell() + n_bytes
+            if n_bytes < 0 or target > file_size:
+                raise ValueError('data block runs past the end of the file')
+            fh.seek(target)
+
+        def skip_strings(count):
+            # vtkDataWriter prefixes each binary string with its length; the top
+            # two bits of the first byte give the prefix size (11: 1, 10: 2,
+            # 01: 4, 00: 8 bytes).
+            for _ in range(count):
+                lead = fh.read(1)
+                if not lead:
+                    raise ValueError('truncated string array')
+                extra = {3: 0, 2: 1, 1: 3, 0: 7}[lead[0] >> 6]
+                rest = fh.read(extra)
+                if len(rest) != extra:
+                    raise ValueError('truncated string array')
+                skip(int.from_bytes(bytes([lead[0] & 0x3F]) + rest, 'big'))
+
+        def skip_values(type_name, count):
+            spec = _LEGACY_TYPES.get(type_name.lower())
+            if spec is None:
+                raise ValueError(f'cannot size legacy type {type_name!r}')
+            if spec == 'String':
+                skip_strings(count)
+                return 'String'
+            size, dtype = spec
+            skip(size * count)
+            return dtype
+
+        def add(group, name, components, dtype):
+            groups[group].append({'name': unquote(name), 'components': components, 'dtype': dtype})
+            if group != 'FieldData' and components == 9 and dtype != 'String':
+                state['tensor'] = True
+
+        def skip_metadata():
+            while True:
+                raw = raw_line()
+                if not raw or not raw.strip():
+                    return
+
+        first = raw_line().decode('ascii').strip()
+        if not first.startswith('# vtk DataFile Version'):
+            raise ValueError('not a legacy VTK file')
+        major = int(first.split()[-1].split('.')[0])
+        raw_line()  # title (may be empty)
+        if (line() or '').upper() != 'BINARY':
+            raise ValueError('ASCII legacy file')
+        if (line() or '').upper().split() != ['DATASET', 'POLYDATA']:
+            raise ValueError('not POLYDATA')
+
+        group = None
+        n_tuples = 0
+        while True:
+            text = line()
+            if text is None:
+                break
+            parts = text.split()
+            key = parts[0].upper()
+            if key == 'METADATA':
+                skip_metadata()
+            elif key == 'FIELD':
+                target = group or 'FieldData'
+                remaining = int(parts[2])
+                while remaining:
+                    entry = line()
+                    if entry is None:
+                        raise ValueError('truncated FIELD block')
+                    if entry.upper() == 'METADATA':
+                        skip_metadata()
+                        continue
+                    remaining -= 1
+                    if entry.upper() == 'NULL_ARRAY':
+                        continue
+                    name, comps, tuples, type_name = entry.split()
+                    dtype = skip_values(type_name, int(comps) * int(tuples))
+                    add(target, name, int(comps), dtype)
+            elif key == 'POINTS':
+                state['points'] = int(parts[1])
+                skip_values(parts[2], 3 * state['points'])
+            elif key in _LEGACY_CELLS:
+                first_count, second_count = int(parts[1]), int(parts[2])
+                if major >= 5:  # OFFSETS (cells + 1) and CONNECTIVITY blocks
+                    for label, count in (('OFFSETS', first_count), ('CONNECTIVITY', second_count)):
+                        sub = (line() or '').split()
+                        if len(sub) != 2 or sub[0].upper() != label:
+                            raise ValueError(f'expected {label} after {key}')
+                        skip_values(sub[1], count)
+                    cells = max(first_count - 1, 0)
+                else:  # cell count, then `size` int32 values
+                    skip(4 * second_count)
+                    cells = first_count
+                if key == 'LINES':
+                    state['fibers'] = cells
+            elif key in ('POINT_DATA', 'CELL_DATA'):
+                group = 'PointData' if key == 'POINT_DATA' else 'CellData'
+                n_tuples = int(parts[1])
+            elif key == 'LOOKUP_TABLE':  # a named table: size RGBA unsigned chars
+                skip(4 * int(parts[2]))
+            elif group is None:
+                raise ValueError(f'{key} before POINT_DATA / CELL_DATA')
+            elif key == 'SCALARS':
+                comps = int(parts[3]) if len(parts) > 3 else 1
+                table = (line() or '').split()
+                if not table or table[0].upper() != 'LOOKUP_TABLE':
+                    raise ValueError('SCALARS without LOOKUP_TABLE')
+                add(group, parts[1], comps, skip_values(parts[2], comps * n_tuples))
+            elif key in ('VECTORS', 'NORMALS', 'TENSORS'):
+                comps = 9 if key == 'TENSORS' else 3
+                add(group, parts[1], comps, skip_values(parts[2], comps * n_tuples))
+                state['tensor'] = True  # active vectors / normals / tensors
+            elif key == 'TEXTURE_COORDINATES':
+                comps = int(parts[2])
+                add(group, parts[1], comps, skip_values(parts[3], comps * n_tuples))
+            elif key in ('GLOBAL_IDS', 'PEDIGREE_IDS'):
+                add(group, parts[1], 1, skip_values(parts[2], n_tuples))
+            elif key == 'COLOR_SCALARS':
+                comps = int(parts[2])
+                add(group, parts[1], comps, skip_values('unsigned_char', comps * n_tuples))
+            else:
+                raise ValueError(f'unsupported legacy keyword {key!r}')
+    return state['fibers'], state['points'], groups, state['tensor']
+
+
 _VTK_UNSIGNED = ('VTK_UNSIGNED_CHAR', 'VTK_UNSIGNED_SHORT', 'VTK_UNSIGNED_INT',
                  'VTK_UNSIGNED_LONG', 'VTK_UNSIGNED_LONG_LONG')
 
@@ -272,8 +439,10 @@ def _arrays_from_vtk(vtk, data):
 def inspect_tractogram(policy, path, full_read=False):
     """Report size, counts and arrays of a tractogram (Tool 4).
 
-    ``.vtp`` files with appended data are inspected from the XML header
-    only; inline-data ``.vtp``, legacy ``.vtk`` and ``full_read=True`` read
+    Header mode reads only the file's metadata: the XML header of an
+    appended-data ``.vtp``, or the section lines of a BINARY legacy ``.vtk``
+    (seeking over the data blocks). Inline-data ``.vtp``, ASCII ``.vtk``,
+    layouts the header parsers do not know, and ``full_read=True`` read
     the whole file and also report ``bounds_ras``.
     """
     target = policy.resolve(path, 'path')
@@ -306,6 +475,11 @@ def inspect_tractogram(policy, path, full_read=False):
                 parsed = _parse_vtp_header(header)
             except (ET.ParseError, ValueError):
                 parsed = None  # fall back to a full read
+    elif suffix == '.vtk' and not full_read:
+        try:
+            parsed = _parse_legacy_vtk_header(target, result['file_size_bytes'])
+        except (ValueError, IndexError):
+            parsed = None  # ASCII or unrecognized layout: fall back to a full read
     if parsed is not None:
         fibers, points, groups, has_tensor = parsed
         result.update(

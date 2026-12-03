@@ -78,6 +78,20 @@ def _write_vtp(pd, path, mode='appended'):
     return path
 
 
+def _write_legacy_vtk(pd, path, binary=True, version=51):
+    writer = vtk.vtkPolyDataWriter()
+    writer.SetFileName(str(path))
+    writer.SetInputData(pd)
+    writer.SetFileVersion(version)
+    if binary:
+        writer.SetFileTypeToBinary()
+    else:
+        writer.SetFileTypeToASCII()
+    if not writer.Write():
+        raise RuntimeError(f'could not write {path}')
+    return path
+
+
 class _TmpDirCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -230,7 +244,7 @@ class InspectTractogramTests(_TmpDirCase):
                     self.assertEqual(full[key], head[key], key)
                 self.assertEqual(full['bounds_ras'], [0.0, 4.0, 0.0, 2.0, -6.0, 0.0])
 
-    def test_inline_vtp_and_legacy_vtk_use_a_full_read(self):
+    def test_inline_vtp_uses_a_full_read(self):
         pd = _polydata(tensor=True)
         for mode in ('ascii', 'binary'):
             with self.subTest(mode):
@@ -239,11 +253,58 @@ class InspectTractogramTests(_TmpDirCase):
                 self.assertEqual(res['inspection_mode'], 'full')
                 self.assertTrue(res['has_tensor_arrays'])
                 self.assertEqual(res['num_fibers'], 3)
-        legacy = self.tmp / 'legacy.vtk'
+
+    def test_binary_legacy_vtk_header_mode_matches_full_read(self):
+        def rich(**kw):
+            pd = _polydata(**kw)
+            info = vtk.vtkStringArray()
+            info.SetName('UKF info')  # a space is written as %20
+            info.InsertNextValue('abc')
+            info.InsertNextValue('x' * 300)  # needs a 2-byte length prefix
+            pd.GetFieldData().AddArray(info)
+            return pd
+
+        cases = {'scalar': rich(), 'tensor': rich(tensor=True),
+                 'vectors': rich(active_vectors=True)}
+        for name, pd in cases.items():
+            for version in (42, 51):
+                with self.subTest(name=name, version=version):
+                    path = _write_legacy_vtk(pd, self.tmp / f'{name}{version}.vtk', version=version)
+                    head = core.inspect_tractogram(self.policy, path)
+                    full = core.inspect_tractogram(self.policy, path, full_read=True)
+                    self.assertEqual((head['inspection_mode'], full['inspection_mode']),
+                                     ('header', 'full'))
+                    self.assertIsNone(head['bounds_ras'])
+                    self.assertEqual(head['has_tensor_arrays'], name != 'scalar')
+                    self.assertEqual(full['has_tensor_arrays'], head['has_tensor_arrays'])
+                    self.assertEqual((head['num_fibers'], head['num_points']), (3, 15))
+                    for key in ('num_fibers', 'num_points', 'field_arrays'):
+                        self.assertEqual(full[key], head[key], key)
+                    for key in ('point_arrays', 'cell_arrays'):
+                        by_name = lambda arrays: sorted(arrays, key=lambda a: a['name'])
+                        self.assertEqual(by_name(full[key]), by_name(head[key]), key)
+                    self.assertIn('UKF info', head['field_arrays'])
+
+        # wma's own legacy writer (binary) takes the header path too.
+        legacy = self.tmp / 'wma.vtk'
         wma.io.write_polydata(_polydata(), str(legacy))
         res = core.inspect_tractogram(self.policy, legacy)
-        self.assertEqual((res['inspection_mode'], res['format'], res['num_fibers']), ('full', '.vtk', 3))
+        self.assertEqual((res['inspection_mode'], res['format'], res['num_fibers']),
+                         ('header', '.vtk', 3))
+
+    def test_legacy_vtk_fallbacks(self):
+        ascii_path = _write_legacy_vtk(_polydata(tensor=True), self.tmp / 'ascii.vtk', binary=False)
+        res = core.inspect_tractogram(self.policy, ascii_path)
+        self.assertEqual(res['inspection_mode'], 'full')
+        self.assertTrue(res['has_tensor_arrays'])
         self.assertIsNotNone(res['bounds_ras'])
+        # A truncated binary file must not be reported from its header alone.
+        good = _write_legacy_vtk(_polydata(), self.tmp / 'good.vtk')
+        data = good.read_bytes()
+        cut = self.tmp / 'cut.vtk'
+        cut.write_bytes(data[:data.index(b'LINES') - 20])
+        with self.assertRaises(ValueError):
+            core._parse_legacy_vtk_header(cut, cut.stat().st_size)
 
     def test_rejects_bad_paths(self):
         (self.tmp / 'x.txt').write_text('x')
