@@ -4,18 +4,21 @@ The tests in this module need neither the ``mcp`` SDK nor ``torch``.
 """
 
 import ast
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 import unittest
 
 import vtk
 
 import whitematteranalysis as wma
-from whitematteranalysis.mcp import core
+from whitematteranalysis.mcp import core, jobs
 
 from test_org_pipeline_cli import _build_synthetic_org_atlas
 
@@ -419,6 +422,295 @@ class ReadQcTests(_TmpDirCase):
             core.read_qc(core.PathPolicy([str(empty)]), self.subject)
 
 
+class _FakePipeline(object):
+    """Stands in for ORGParcellationPipeline; behaviour is chosen per case_id."""
+
+    def __init__(self, registry, **kwargs):
+        self.kwargs = kwargs
+        self.closed = False
+        self.registry = registry
+        registry.built.append(self)
+
+    def run(self, input_file, output_dir, case_id=None, transform=None):
+        action = self.registry.actions.get(case_id)
+        if action is not None:
+            action()
+        out = Path(output_dir) / case_id
+        return types.SimpleNamespace(
+            output_dir=out, tracts_dir=out / 'AnatomicalTracts',
+            qc_summary={'case_id': case_id, 'retained_clustered_fibers': 7,
+                        'tracts': {'T_AF_left': {'fibers': 7, 'points': 70}}})
+
+    def close(self):
+        self.closed = True
+
+
+class _Registry(object):
+    def __init__(self):
+        self.built = []
+        self.actions = {}
+
+    def factory(self, **kwargs):
+        return _FakePipeline(self, **kwargs)
+
+
+class JobManagerTests(_TmpDirCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._atlas_tmp = tempfile.TemporaryDirectory()
+        cls.atlas = Path(cls._atlas_tmp.name).resolve() / 'atlas'
+        _build_synthetic_org_atlas(cls.atlas)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._atlas_tmp.cleanup()
+
+    def setUp(self):
+        super().setUp()
+        self.data = self.tmp / 'data'
+        self.out = self.tmp / 'out'
+        self.data.mkdir()
+        for cid in ('sub-01', 'sub-02', 'sub-03'):
+            (self.data / f'{cid}.vtp').write_bytes(b'x')
+        self.policy = core.PathPolicy([str(self.tmp), str(self.atlas)])
+        self.reg = _Registry()
+        self.mgr = self._manager()
+
+    def tearDown(self):
+        self.mgr.shutdown(timeout=10)
+        super().tearDown()
+
+    def _manager(self, **kw):
+        kw.setdefault('pipeline_factory', self.reg.factory)
+        return jobs.JobManager(**kw)
+
+    def _spec(self, cid='sub-01', **kw):
+        kw.setdefault('atlas_dir', str(self.atlas))
+        return jobs.prepare_request(self.policy, str(self.data / f'{cid}.vtp'), str(self.out), **kw)
+
+    def _run(self, cid='sub-01', mgr=None, **kw):
+        mgr = mgr or self.mgr
+        job_id = mgr.submit(self._spec(cid, **kw))['job_id']
+        self.assertTrue(mgr.wait(job_id, 30))
+        return mgr.status(job_id, include_tracts=True)
+
+    def _blocker(self, cid):
+        started, release = threading.Event(), threading.Event()
+
+        def action():
+            started.set()
+            release.wait(30)
+        self.reg.actions[cid] = action
+        return started, release
+
+    def test_prepare_request_checks(self):
+        spec = self._spec(case_id='case-a', reg_mode='nonrig', gpu_devices='0, 1')
+        self.assertEqual(spec['target'], str(self.out / 'case-a'))
+        self.assertEqual((spec['atlas_family'], spec['atlas_dir']), ('org', str(self.atlas)))
+        self.assertEqual(spec['gpu_devices'], '0,1')
+        bad = [dict(case_id='../x'), dict(jobs=0), dict(gpu_devices='cuda:0'),
+               dict(fiber_length=80, fiber_length_max=60), dict(keep_intermediates=3),
+               dict(reg_mode='affine'), dict(atlas_family='other'), dict(outlier_std=float('nan'))]
+        for kwargs in bad:
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                with self.assertRaises(ValueError):
+                    self._spec(**kwargs)
+        with self.assertRaises(core.PathPolicyError):
+            jobs.prepare_request(core.PathPolicy([str(self.data)]), str(self.data / 'sub-01.vtp'),
+                                 str(self.out), str(self.atlas))
+        with self.assertRaises(FileNotFoundError):
+            self._spec(transform=str(self.tmp / 'missing.tfm'))
+        (self.out / 'sub-01').mkdir(parents=True)
+        (self.out / 'sub-01' / 'qc_summary.json').write_text('{}')
+        with self.assertRaises(FileExistsError):
+            self._spec()
+
+    def test_serial_lifecycle_and_status(self):
+        started, release = self._blocker('sub-01')
+        first = self.mgr.submit(self._spec('sub-01'))
+        second = self.mgr.submit(self._spec('sub-02'))
+        self.assertEqual(first['status'], 'queued')
+        self.assertEqual(first['output_dir'], str(self.out / 'sub-01'))
+        self.assertTrue(started.wait(10))
+        running = self.mgr.status(first['job_id'])
+        waiting = self.mgr.status(second['job_id'])
+        self.assertEqual((running['status'], running['queue_position']), ('running', None))
+        self.assertEqual((waiting['status'], waiting['queue_position']), ('queued', 1))
+        self.assertIsNone(waiting['started_at'])
+        release.set()
+        self.assertTrue(self.mgr.wait(second['job_id'], 30))
+        done = self.mgr.status(second['job_id'])
+        self.assertEqual(done['status'], 'succeeded')
+        self.assertIsNone(done['error'])
+        self.assertEqual(done['result']['output_dir'], str(self.out / 'sub-02'))
+        self.assertEqual(done['result']['qc_summary_path'], str(self.out / 'sub-02' / 'qc_summary.json'))
+        self.assertNotIn('tracts', done['result']['qc_summary'])
+        full = self.mgr.status(second['job_id'], include_tracts=True)
+        self.assertIn('T_AF_left', full['result']['qc_summary']['tracts'])
+        self.assertGreaterEqual(done['elapsed_seconds'], 0)
+        # The first job started before the second one.
+        self.assertLessEqual(self.mgr.status(first['job_id'])['started_at'], done['started_at'])
+        with self.assertRaises(KeyError):
+            self.mgr.status('wma-unknown')
+        with self.assertRaises(ValueError):
+            self.mgr.status(first['job_id'], tail_log_lines=jobs.TAIL_LOG_MAX + 1)
+
+    def test_list_jobs(self):
+        ids = [self._run(cid)['job_id'] for cid in ('sub-01', 'sub-02', 'sub-03')]
+        res = self.mgr.list_jobs()
+        self.assertEqual([j['job_id'] for j in res['jobs']], ids[::-1])
+        self.assertEqual((res['total_tracked'], res['active_count'], res['queued_count']), (3, 0, 0))
+        self.assertEqual(len(self.mgr.list_jobs(limit=2)['jobs']), 2)
+        self.assertEqual(self.mgr.list_jobs(status='failed')['jobs'], [])
+        for bad in (dict(status='done'), dict(limit=0), dict(limit=jobs.LIST_JOBS_MAX + 1)):
+            with self.assertRaises(ValueError):
+                self.mgr.list_jobs(**bad)
+
+    def test_wait_timeout_does_not_cancel(self):
+        started, release = self._blocker('sub-01')
+        job_id = self.mgr.submit(self._spec())['job_id']
+        self.assertTrue(started.wait(10))
+        self.assertFalse(self.mgr.wait(job_id, 0.05))
+        self.assertEqual(self.mgr.status(job_id)['status'], 'running')
+        release.set()
+        self.assertTrue(self.mgr.wait(job_id, 30))
+        self.assertEqual(self.mgr.status(job_id)['status'], 'succeeded')
+
+    def test_same_target_conflict(self):
+        started, release = self._blocker('sub-01')
+        job_id = self.mgr.submit(self._spec())['job_id']
+        with self.assertRaises(FileExistsError) as ctx:
+            self.mgr.submit(self._spec())
+        self.assertIn(job_id, str(ctx.exception))
+        release.set()
+        self.assertTrue(self.mgr.wait(job_id, 30))
+        # The fake pipeline writes nothing, so the target is free again.
+        self.assertEqual(self._run('sub-01')['status'], 'succeeded')
+
+    def test_failures_keep_the_worker_alive(self):
+        def boom():
+            raise ValueError('bad input')
+
+        def legacy_exit():
+            sys.exit(3)
+        self.reg.actions.update({'sub-01': boom, 'sub-02': legacy_exit})
+        failed = self._run('sub-01')
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIsNone(failed['result'])
+        self.assertEqual(failed['error'], {'type': 'ValueError', 'message': 'bad input'})
+        exited = self._run('sub-02')
+        self.assertEqual(exited['error']['type'], 'SystemExit')
+        self.assertEqual(self._run('sub-03')['status'], 'succeeded')
+
+    def test_stdout_is_captured_into_the_job_log(self):
+        sink = io.StringIO()
+        tee = jobs.LogTee(sink, self.mgr)
+        old = sys.stdout
+        sys.stdout = tee
+        try:
+            self.reg.actions['sub-01'] = lambda: print('stage one\nstage two')
+            res = self._run('sub-01')
+        finally:
+            sys.stdout = old
+        self.assertEqual(res['log_tail'][-2:], ['stage one', 'stage two'])
+        self.assertIn('stage two', sink.getvalue())
+        self.assertEqual(self.mgr.status(res['job_id'], tail_log_lines=0)['log_tail'], [])
+
+    def test_pipeline_cache(self):
+        self._run('sub-01')
+        rel = os.path.relpath(str(self.atlas))
+        self._run('sub-02', atlas_dir=rel)
+        self.assertEqual(len(self.reg.built), 1)  # same atlas, other spelling: reused
+        first = self.reg.built[0]
+        self.assertEqual(first.kwargs['atlas_dir'], str(self.atlas))
+        self.assertTrue(first.kwargs['atomic_publish'])
+        self._run('sub-03', jobs=2)
+        self.assertEqual(len(self.reg.built), 2)
+        self.assertTrue(first.closed)
+        self.assertEqual(self.reg.built[1].kwargs['jobs'], 2)
+
+    def test_cache_capacity_zero_and_fatal_errors(self):
+        mgr = self._manager(max_cached_pipelines=0)
+        try:
+            self._run('sub-01', mgr=mgr)
+            self.assertTrue(self.reg.built[0].closed)
+        finally:
+            mgr.shutdown(timeout=10)
+
+        class OutOfMemoryError(RuntimeError):
+            pass
+
+        def oom():
+            raise OutOfMemoryError('CUDA out of memory')
+        self.reg.built.clear()
+        self.reg.actions['sub-02'] = oom
+        self.assertEqual(self._run('sub-02')['status'], 'failed')
+        self.assertTrue(self.reg.built[0].closed)
+        self._run('sub-03')
+        self.assertEqual(len(self.reg.built), 2)  # rebuilt after the fatal error
+
+    def test_nonrigid_env_is_restored(self):
+        seen = []
+        self.reg.actions['sub-01'] = lambda: seen.append(os.environ.get(jobs.NONRIG_ENV))
+        self.reg.actions['sub-02'] = self.reg.actions['sub-01']
+        old = os.environ.pop(jobs.NONRIG_ENV, None)
+        try:
+            self._run('sub-01', nonrigid_analytic_grad=True)
+            self.assertNotIn(jobs.NONRIG_ENV, os.environ)
+            os.environ[jobs.NONRIG_ENV] = '1'
+            self._run('sub-02', nonrigid_analytic_grad=False)
+            self.assertEqual(os.environ[jobs.NONRIG_ENV], '1')
+        finally:
+            os.environ.pop(jobs.NONRIG_ENV, None)
+            if old is not None:
+                os.environ[jobs.NONRIG_ENV] = old
+        self.assertEqual(seen, ['1', '0'])
+
+    @unittest.skipIf(os.name == 'nt', 'staging cleanup is disabled on Windows')
+    def test_stale_staging_cleanup(self):
+        proc = subprocess.Popen([sys.executable, '-c', 'pass'])
+        proc.wait()
+        dead = proc.pid
+        self.out.mkdir()
+        names = [f'.staging_sub-01_{dead}', f'.staging_sub-01_{os.getpid()}',
+                 f'.staging_sub-01_{os.getppid()}', f'.staging_sub-02_{dead}',
+                 '.staging_sub-01_x', f'.staging_sub-01_1_{dead}']
+        for name in names:
+            (self.out / name).mkdir()
+        self.assertEqual(jobs.cleanup_stale_staging(self.out, 'sub-01'),
+                         [str(self.out / names[0])])
+        left = sorted(p.name for p in self.out.iterdir())
+        self.assertEqual(left, sorted(names[1:]))
+        # A job removes the stale directories of its own case before it runs.
+        res = self._run('sub-02')
+        self.assertFalse((self.out / names[3]).exists())
+        self.assertIn(names[3], res['log_tail'][0])
+        mgr = self._manager(staging_cleanup=False)
+        try:
+            (self.out / f'.staging_sub-03_{dead}').mkdir()
+            self._run('sub-03', mgr=mgr)
+            self.assertTrue((self.out / f'.staging_sub-03_{dead}').exists())
+        finally:
+            mgr.shutdown(timeout=10)
+
+    def test_shutdown_fails_queued_jobs_and_closes_pipelines(self):
+        self._run('sub-01')
+        started, release = self._blocker('sub-02')
+        running = self.mgr.submit(self._spec('sub-02'))['job_id']
+        queued = self.mgr.submit(self._spec('sub-03'))['job_id']
+        self.assertTrue(started.wait(10))
+        staging = self.out / f'.staging_sub-02_{os.getpid()}'
+        staging.mkdir(parents=True)
+        self.mgr.shutdown()  # no join: the job is still running
+        self.assertFalse(staging.exists())
+        release.set()
+        self.assertEqual(self.mgr.status(queued)['status'], 'failed')
+        self.assertTrue(self.mgr.wait(running, 10))
+        self.assertTrue(all(p.closed for p in self.reg.built))
+        with self.assertRaises(RuntimeError):
+            self.mgr.submit(self._spec('sub-01', case_id='again'))
+
+
 class DoctorTests(unittest.TestCase):
     def test_doctor_adds_server_metadata(self):
         info = core.doctor({'allowed_roots': 2, 'max_cached_pipelines': 1})
@@ -436,12 +728,13 @@ class ImportCompatibilityTests(unittest.TestCase):
                 ast.parse(path.read_text(encoding='utf-8'), filename=str(path),
                           feature_version=(3, 8))
 
-    def test_core_imports_without_torch_or_mcp(self):
+    def test_core_and_jobs_import_without_torch_or_mcp(self):
         code = (
             "import sys\n"
             "sys.modules['torch'] = None\n"
             "sys.modules['mcp'] = None\n"
-            "from whitematteranalysis.mcp import core\n"
+            "from whitematteranalysis.mcp import core, jobs\n"
+            "jobs.JobManager(max_cached_pipelines=0).shutdown(timeout=5)\n"
             "policy = core.PathPolicy([sys.argv[1]])\n"
             "print(core.list_tractograms(policy, sys.argv[1])['total_matched'])\n"
         )

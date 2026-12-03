@@ -254,6 +254,7 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
 - **入参**：
   - `job_id: str`（必填）
   - `include_tracts: bool = False`（默认隐藏 70+ 条 tract 明细以节省上下文 token）
+  - 返回中的 `queue_position` 只对 `queued` 作业有值：`1` 表示下一个运行；其他状态为 `null`。
   - `tail_log_lines: int = 40`（上限 `200`，`0` 表示不返回日志）
 - **返回**：
   ```json
@@ -350,7 +351,7 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
 - **容量**：通过 `--max-cached-pipelines` / `WMA_MCP_MAX_CACHED_PIPELINES` 配置，默认 `1`（避免多套图谱同时驻留显存导致 OOM；多图谱高频切换场景可按需调大）。设为 `0` 时每次运行后立即关闭。
 - **释放策略**：
   - 缓存键未命中触发淘汰时，先调用旧 `ORGParcellationPipeline.close()` 释放 GPU/CPU 内存，再构造新实例；
-  - 若构造或 `run()` 抛出 `torch.cuda.OutOfMemoryError` 或致命错误，清理并关闭对应缓存实例；
+  - 若构造或 `run()` 抛出 `torch.cuda.OutOfMemoryError` 或致命错误，清理并关闭对应缓存实例。致命错误指：异常类型名为 `OutOfMemoryError`、`MemoryError`、消息含 `out of memory`，或非 `Exception` 的 `BaseException`（如 `SystemExit`）。`FileExistsError`、`ValueError` 等普通错误不淘汰缓存实例；
   - 服务关闭（`atexit` 与 MCP server shutdown hook）时关闭所有缓存实例。
 
 ### 5.3 `stdout` 协议帧隔离与日志捕获（`stdio` 关键保障）
@@ -391,7 +392,7 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
 - **中断作业的残留**：原子发布会在 `<output_dir>/.staging_<case_id>_<pid>` 下工作。`pid` 随进程变化，下次运行不会命中同名目录，因此 SDK 不会自动清理旧残留。
 - **清理策略**：
   - 服务正常关闭（`atexit` 与 shutdown hook）时，`JobManager` 删除当前运行作业的 staging 目录，并关闭所有缓存的 pipeline。
-  - 每个作业开始执行前，`JobManager` 扫描该作业 `output_dir` 下的 `.staging_<case_id>_<pid>` 目录：仅当 `case_id` 与本作业相同、且 `<pid>` 对应进程已不存在（`os.kill(pid, 0)` 抛出 `ProcessLookupError`）时才删除。不扫描其他目录，不删除存活进程的 staging 目录。
+  - 每个作业开始执行前，`JobManager` 扫描该作业 `output_dir` 下的 `.staging_<case_id>_<pid>` 目录：仅当 `case_id` 与本作业相同、且 `<pid>` 对应进程已不存在（`os.kill(pid, 0)` 抛出 `ProcessLookupError`）时才删除。不扫描其他目录，不删除存活进程的 staging 目录。本进程 pid 的目录由 SDK 自己处理（`_ACTIVE_STAGING`），也不删。Windows 上不做此清理，因为 `os.kill(pid, 0)` 在 Windows 上会终止目标进程。
   - 已知局限：pid 存活判断只对本机有效。若 `output_dir` 位于多台主机共享的网络文件系统，另一台主机上运行中的作业可能被误判为残留。此类部署应在启动参数中关闭自动清理（`--no-staging-cleanup`），改由运维手工清理。
 
 ---
