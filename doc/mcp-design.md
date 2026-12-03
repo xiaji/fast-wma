@@ -365,12 +365,17 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
 **双层防护方案**：
 1. **fd 级隔离（`stdio` 模式，在导入任何计算模块与启动传输之前完成）**：
    ```python
+   proto_in = os.dup(0)          # 保存真实 stdin，专供 JSON-RPC 使用（dup 出的 fd 不被子进程继承）
    proto_fd = os.dup(1)          # 保存真实 stdout，专供 JSON-RPC 使用
+   devnull = os.open(os.devnull, os.O_RDONLY)
+   os.dup2(devnull, 0)           # fd 0 改指 /dev/null：读 stdin 的子进程（Slicer、xvfb-run）得到 EOF，不会吞掉客户端请求
+   os.close(devnull)
    os.dup2(2, 1)                 # fd 1 从此指向 stderr：C 代码、子进程、print 都不会进协议通道
    sys.stdout = sys.stderr       # Python 层同步指向 stderr
+   proto_stdin = anyio.wrap_file(io.TextIOWrapper(os.fdopen(proto_in, "rb"), encoding="utf-8", errors="replace"))
    proto_out = anyio.wrap_file(io.TextIOWrapper(os.fdopen(proto_fd, "wb"), encoding="utf-8"))
    # 带缓冲写入：SDK 每帧后 flush，原始短写不会截断帧
-   async with stdio_server(stdout=proto_out) as (read_stream, write_stream):
+   async with stdio_server(stdin=proto_stdin, stdout=proto_out) as (read_stream, write_stream):
        await mcp._mcp_server.run(read_stream, write_stream,
                                  mcp._mcp_server.create_initialization_options())
    ```

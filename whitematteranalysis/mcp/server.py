@@ -308,19 +308,32 @@ def build_http_app(server, token):
 
 
 def _isolate_stdio():
-    """Keep fd 1 for JSON-RPC only; everything else that writes fd 1 goes to stderr (§5.3)."""
-    proto_fd = os.dup(1)
+    """Keep fds 0 and 1 for JSON-RPC only (§5.3).
+
+    Everything else that writes fd 1 goes to stderr, and anything that reads
+    fd 0 (a subprocess such as Slicer or xvfb-run, a C library) gets EOF
+    from /dev/null instead of consuming the client's requests. The dup'ed
+    protocol fds are not inheritable, so child processes never see them.
+    """
+    proto_in = os.dup(0)
+    proto_out = os.dup(1)
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
-    return proto_fd
+    return proto_in, proto_out
 
 
-async def _run_stdio(server, proto_fd):
+async def _run_stdio(server, proto_fds):
     import anyio
     from mcp.server.stdio import stdio_server
 
-    proto_out = anyio.wrap_file(io.TextIOWrapper(os.fdopen(proto_fd, 'wb'), encoding='utf-8'))
-    async with stdio_server(stdout=proto_out) as (read_stream, write_stream):
+    proto_in, proto_out = proto_fds
+    reader = anyio.wrap_file(io.TextIOWrapper(os.fdopen(proto_in, 'rb'),
+                                              encoding='utf-8', errors='replace'))
+    writer = anyio.wrap_file(io.TextIOWrapper(os.fdopen(proto_out, 'wb'), encoding='utf-8'))
+    async with stdio_server(stdin=reader, stdout=writer) as (read_stream, write_stream):
         await server._mcp_server.run(read_stream, write_stream,
                                      server._mcp_server.create_initialization_options())
 
@@ -353,7 +366,7 @@ def main(argv=None):
 
     # Before anything else can print: isolate the protocol fd (stdio), then route
     # Python-level stdout/stderr through the job log tee.
-    proto_fd = _isolate_stdio() if cfg.transport == 'stdio' else None
+    proto_fds = _isolate_stdio() if cfg.transport == 'stdio' else None
     real_stderr = sys.stderr
     policy = core.PathPolicy(cfg.allowed_root)
     manager = jobs.JobManager(max_cached_pipelines=cfg.max_cached_pipelines,
@@ -374,7 +387,7 @@ def main(argv=None):
         server = create_server(cfg, manager, policy)
         if cfg.transport == 'stdio':
             import anyio
-            anyio.run(_run_stdio, server, proto_fd)
+            anyio.run(_run_stdio, server, proto_fds)
         elif cfg.transport == 'streamable-http':
             import uvicorn
             app = build_http_app(server, cfg.auth_token)

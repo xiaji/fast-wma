@@ -46,8 +46,10 @@ The client starts the server as a subprocess. Example client configuration:
 }
 ```
 
-In stdio mode, stdout carries only protocol messages. Pipeline output (Python
-`print`, C libraries and subprocesses alike) goes to stderr and to the job log.
+In stdio mode, stdin and stdout carry only protocol messages. Pipeline output
+(Python `print`, C libraries and subprocesses alike) goes to stderr and to the job
+log, and anything that reads stdin (for example a Slicer subprocess) gets end of
+file.
 
 The server stops when the client exits, and a running job stops with it.
 

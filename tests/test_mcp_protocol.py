@@ -336,6 +336,10 @@ class ProtocolTests(unittest.TestCase):
             "        print('PY_PRINT_MARK')\n"
             "        os.write(1, b'FD1_MARK\\n')\n"
             "        subprocess.run(['echo', 'CHILD_MARK'])\n"
+            "        # A child that reads stdin must get EOF, not the client's JSON-RPC input.\n"
+            "        subprocess.run([sys.executable, '-c', 'import sys; d = sys.stdin.buffer.read();'\n"
+            "                        ' print(\"STDIN_EOF_MARK\" if d == b\"\" else \"STDIN_GOT_DATA\")'],\n"
+            "                       timeout=10, check=True)\n"
             "        o = Path(output_dir) / case_id\n"
             "        return types.SimpleNamespace(output_dir=o, tracts_dir=o, qc_summary={})\n"
             "jobs._default_pipeline_factory = Noisy\n"
@@ -390,7 +394,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(result['status'], 'succeeded', result)
         self.assertIn('PY_PRINT_MARK', result['log_tail'])
         stderr = b''.join(err_chunks).decode()
-        for mark in ('PY_PRINT_MARK', 'FD1_MARK', 'CHILD_MARK'):
+        for mark in ('PY_PRINT_MARK', 'FD1_MARK', 'CHILD_MARK', 'STDIN_EOF_MARK'):
             self.assertIn(mark, stderr)
         self.assertEqual(proc.returncode, 0, stderr)
 
