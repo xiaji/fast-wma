@@ -22,4 +22,5 @@
 - [doc/acceleration.md](doc/acceleration.md): GPU/CPU acceleration architecture and Benchmarks A–H.
 - [doc/command-line-reference.md](doc/command-line-reference.md): Complete argument reference for `bin/` CLI scripts.
 - [doc/bundles.md](doc/bundles.md): Anatomical white matter tract definitions.
+- [doc/mcp.md](doc/mcp.md): MCP server (`wma mcp`, `[mcp]` extra) with 8 tools for AI clients.
 - [NOTICE](NOTICE): Upstream provenance and contributor attribution (`SlicerDMRI/whitematteranalysis`, `NeuroDMRI/whitematteranalysis_gpu`, `xiaji`).

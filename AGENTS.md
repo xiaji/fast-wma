@@ -16,16 +16,19 @@ Key fields from `wma doctor --json`:
 - `optional.torch.cuda_available`, `optional.torch.cuda_devices[]`: GPU count, name, compute capability, VRAM (GiB)
 - `optional.triton`: installed Triton version (`null` falls back to PyTorch CUDA)
 - `optional.h5py`: non-null if ITK `.h5` transform files are supported
+- `optional.mcp`: installed `mcp` version, non-null if the `wma mcp` server can run
 - `runtime.atlas_cache`: `{enabled, path, exists, writable}`
 
 ## 2. Installation Rules
 
+- **Python `>= 3.10`** (`requires-python`; CI tests 3.10, 3.11 and 3.12).
 - **Never overwrite an existing CUDA PyTorch installation**: `torch` and `triton` are intentionally excluded from default dependencies in `pyproject.toml`.
 - Existing Conda GPU environment:
   ```shell
   pip install --no-build-isolation "git+https://github.com/xiaji/fast-wma.git@main"
   ```
 - Optional `.h5` ITK transform support: add `[h5]` extra.
+- Optional MCP server (`wma mcp` / `wma-mcp`): add `[mcp]` extra.
 - Containerized execution (no local Python setup):
   - Default GPU (driver `>= 550`, PTX 8.4): `ghcr.io/xiaji/fast-wma:latest` (`:cu124`)
   - Blackwell / driver `>= 570` (PTX 8.7): `ghcr.io/xiaji/fast-wma:cu128`
@@ -81,6 +84,21 @@ wma org --input-dir /data/subjects -o /out -a /atlas/ORG-Atlases -r rig -j 4 -gp
 wma harden --pure-python -j 4 /in_dir /out_dir -t /path/to/transform.tfm
 ```
 
+### C. MCP Server (AI clients)
+
+```shell
+# Local client over stdio (paths restricted to the allowed roots)
+wma mcp --allowed-root /data --allowed-root /out --allowed-root /atlas
+# Remote GPU host over Streamable HTTP (token only from the environment; reach it via SSH -L)
+WMA_MCP_AUTH_TOKEN=<secret> wma mcp --transport streamable-http --host 127.0.0.1 --port 8765 --allowed-root /data --allowed-root /out --allowed-root /atlas
+```
+
+- 8 tools: `wma_doctor`, `wma_detect_atlas`, `wma_list_tractograms`, `wma_inspect_tractogram`, `wma_parcellate_subject` (queues a job, returns `job_id`), `wma_job_status`, `wma_list_jobs`, `wma_read_qc`.
+- One worker runs jobs serially; the job table is in memory and lost on restart (outputs and `qc_summary.json` stay on disk). In stdio mode a running job stops when the client exits.
+- A non-loopback HTTP listener exits `2` unless `WMA_MCP_AUTH_TOKEN` and `--allowed-root` (or `--allow-any-path`) are set.
+- Stale `.staging_<case_id>_<pid>` cleanup uses PIDs: pass `--no-staging-cleanup` when the output directory is shared by several hosts or containers.
+- Full guide: [`doc/mcp.md`](doc/mcp.md).
+
 ## 4. Input / Output Contract
 
 - **Inputs**: Whole-brain tractography `.vtp` or `.vtk` in **RAS** coordinates, plus an atlas directory (`ORG-RegAtlas-*` + `ORG-800FC-*`, or East-West / NABA layout).
@@ -90,7 +108,7 @@ wma harden --pure-python -j 4 /in_dir /out_dir -t /path/to/transform.tfm
   - `<output>/<case_id>/AnatomicalTracts/anatomical_tracts_complete.log`
   - `<output>/<case_id>/qc_summary.json` — includes `case_id`, `atlas_family`, `reg_mode`, `hardening_backend`, `gpu_used`, `gpu_float32`, `input_fibers`, `filtered_fibers`, `outlier_removed_fibers`, `retained_clustered_fibers`, `anatomical_tracts_written`, `tracts` (`{name: {fibers, points}}`), `stage_timings_s`.
   - `<output>/batch_qc_summary.json` (batch mode) — includes `total_subjects`, `succeeded_subjects`, `failed_subjects`, `skipped_subjects`, `total_wall_seconds`, `subjects[]` (`status`: `ok`, `failed`, or `skipped`). `--skip-existing` / `run_batch(..., skip_existing=True)` skips a subject only when `qc_summary.json` and `AnatomicalTracts/anatomical_tracts_complete.log` both exist; a complete output from a different atlas family or `reg_mode` counts as a failure.
-- **Exit Codes**: `wma org`, `wma doctor`, `wma list`, and `wma harden` return `0` on success, `1` on runtime failure (or any failed subject in `wma org --input-dir` batch mode), and `2` on invalid CLI arguments or unknown commands. Legacy wrapped `bin/wm_*.py` commands (`wma build-atlas`, `wma cluster`, `wma register`, `wma separate`, `wma download-atlas`) may call bare `exit()` on validation errors and return `0`; verify expected outputs or prefer `wma org` / the Python SDK for automation.
+- **Exit Codes**: `wma org`, `wma doctor`, `wma list`, and `wma harden` return `0` on success, `1` on runtime failure (or any failed subject in `wma org --input-dir` batch mode), and `2` on invalid CLI arguments or unknown commands. `wma mcp` returns `0` on normal shutdown, `1` when the `mcp` package is missing, and `2` on invalid arguments or a failed startup check. Legacy wrapped `bin/wm_*.py` commands (`wma build-atlas`, `wma cluster`, `wma register`, `wma separate`, `wma download-atlas`) may call bare `exit()` on validation errors and return `0`; verify expected outputs or prefer `wma org` / the Python SDK for automation.
 
 ## 5. Performance & Resource Controls
 
@@ -103,5 +121,5 @@ wma harden --pure-python -j 4 /in_dir /out_dir -t /path/to/transform.tfm
 ## 6. Verification & Development
 
 - Run tests: `pytest tests/test_packaging_and_cli.py tests/test_pipelines_sdk.py tests/test_org_pipeline_cli.py -v`
-- Full CI suite (23 modules): see `.github/workflows/ci.yml`.
+- Full CI suite (25 modules, plus MCP protocol tests after installing `[mcp]`): see `.github/workflows/ci.yml`.
 - Maintain strict no-torch CPU import compatibility (`sys.modules['torch'] = None`).

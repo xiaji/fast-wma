@@ -216,6 +216,7 @@ This repository is structured for autonomous coding agents, workflow engines, an
 
 - **JSON Runtime & Command Discovery**: Run `wma doctor --json` (probes backend, GPU VRAM, Triton, `h5py`, and cache writability) and `wma list --json` before selecting execution flags.
 - **Deterministic Contracts**: `wma org`, `wma doctor`, `wma list`, and `wma harden` enforce exit codes (`0` success, `1` runtime/batch failure, `2` invalid CLI usage), stage subject outputs in `.staging_<case_id>_<pid>` before atomic rename, and emit machine-readable `qc_summary.json` / `batch_qc_summary.json` reports.
+- **MCP Server**: `pip install "whitematteranalysis[mcp]"`, then `wma mcp` lets AI clients (Claude, Cursor, …) inspect tractograms, queue ORG parcellations and read QC over stdio or Streamable HTTP. See [`doc/mcp.md`](doc/mcp.md).
 - **Context Files**: See [`AGENTS.md`](AGENTS.md) for the full operational contract and [`llms.txt`](llms.txt) for a compact codebase map.
 
 ---
@@ -268,6 +269,7 @@ Explicit CLI flags (`-gpu`, `-gpu_float32`, `-gpu_devices`) take precedence over
 - [Agent Integration Guide (`AGENTS.md`)](AGENTS.md) & [`llms.txt`](llms.txt)
 - [Acceleration Architecture & Benchmarks A–H](doc/acceleration.md)
 - [Command-Line Reference (`bin/` Scripts)](doc/command-line-reference.md)
+- [MCP Server for AI Clients (`wma mcp`)](doc/mcp.md)
 - [Anatomical White Matter Bundles](doc/bundles.md)
 - [Provenance & Attribution Notice (`NOTICE`)](NOTICE)
 

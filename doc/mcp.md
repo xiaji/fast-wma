@@ -1,0 +1,190 @@
+# MCP server (`wma mcp`)
+
+`wma mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server.
+AI clients (Claude Desktop, Claude Code, Cursor and others) can then inspect
+tractograms and atlases, queue ORG parcellations and read QC results through
+8 tools. The server is an optional extra: without it, the `wma` CLI and the
+Python SDK are unchanged.
+
+Design notes and the full tool contract (in Chinese) are in
+[`mcp-design.md`](mcp-design.md).
+
+## Install
+
+The server needs Python 3.10 or later (the package minimum) and the `mcp` extra:
+
+```shell
+pip install --no-build-isolation "whitematteranalysis[mcp] @ git+https://github.com/xiaji/fast-wma.git@main"
+# or, in a checkout
+pip install -e ".[mcp]"
+```
+
+Check the install. `optional.mcp` is the installed `mcp` version, or `null`:
+
+```shell
+wma doctor --json | python -c "import json,sys; print(json.load(sys.stdin)['optional']['mcp'])"
+```
+
+The server is started with `wma mcp ...` or with the `wma-mcp` script; both take
+the same options.
+
+## Start the server
+
+### Local client over stdio
+
+The client starts the server as a subprocess. Example client configuration:
+
+```json
+{
+  "mcpServers": {
+    "fast-wma": {
+      "command": "/path/to/env/bin/wma-mcp",
+      "args": ["--allowed-root", "/data", "--allowed-root", "/out", "--allowed-root", "/atlas"],
+      "env": {"WMA_ATLAS_CACHE": "/persistent/wma-cache"}
+    }
+  }
+}
+```
+
+In stdio mode, stdout carries only protocol messages. Pipeline output (Python
+`print`, C libraries and subprocesses alike) goes to stderr and to the job log.
+
+The server stops when the client exits, and a running job stops with it.
+
+### Remote GPU server over Streamable HTTP
+
+Run the server on the GPU host, bound to loopback, and reach it through SSH:
+
+```shell
+# on the GPU host
+export WMA_MCP_AUTH_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+wma mcp --transport streamable-http --host 127.0.0.1 --port 8765 \
+  --allowed-root /data --allowed-root /out --allowed-root /atlas
+
+# on your machine
+ssh -N -L 8765:127.0.0.1:8765 user@gpu-host
+```
+
+Client configuration:
+
+```json
+{
+  "mcpServers": {
+    "fast-wma-gpu": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {"Authorization": "Bearer <the token>"}
+    }
+  }
+}
+```
+
+In HTTP mode, jobs keep running when a client disconnects. Any client can find
+them again with `wma_list_jobs`.
+
+### Container
+
+The published images do not include the `mcp` extra. Build one:
+
+```shell
+docker build --target gpu --build-arg WMA_EXTRAS=h5,mcp -t fast-wma-mcp:cu124 .
+```
+
+Inside a container the server must listen on `0.0.0.0` (the container's own
+loopback is not reachable through `docker -p`). Limit exposure on the host side
+with `-p 127.0.0.1:8765:8765`. A non-loopback listener needs a token and
+allowed roots (see [Security](#security)):
+
+```shell
+docker run --rm --gpus all -p 127.0.0.1:8765:8765 \
+  -e WMA_MCP_AUTH_TOKEN -e WMA_ATLAS_CACHE=/tmp/wma-cache -e TRITON_CACHE_DIR=/tmp/wma-cache/triton \
+  -v /data:/data:ro -v /out:/out -v /atlas:/atlas:ro -v wma-cache:/tmp/wma-cache \
+  fast-wma-mcp:cu124 mcp --transport streamable-http --host 0.0.0.0 --port 8765 \
+    --allowed-root /data --allowed-root /out --allowed-root /atlas \
+    --allowed-host '127.0.0.1:*' --allowed-host 'localhost:*'
+```
+
+## Tools
+
+| Tool | Kind | What it does |
+|---|---|---|
+| `wma_doctor` | read-only | Runtime report (same as `wma doctor --json`) plus an `mcp_server` block (number of allowed roots, pipeline cache size) |
+| `wma_detect_atlas` | read-only | Checks an atlas directory; returns its family (ORG, East-West, NABA), resolved paths and expected outputs |
+| `wma_list_tractograms` | read-only | Lists `.vtk` / `.vtp` files in a directory (optionally recursive) with the inferred `case_id` |
+| `wma_inspect_tractogram` | read-only | Fiber and point counts and data arrays of one file. Legacy `.vtk` is read from its header only; `full_read=True` loads the whole file |
+| `wma_parcellate_subject` | queues work | Queues one subject's ORG parcellation into `<output_dir>/<case_id>`. Returns a `job_id`. `async_mode=False` waits up to `wait_timeout_s` (max 600 s) |
+| `wma_job_status` | read-only | Status, timings, log tail and, when finished, the QC summary of one job |
+| `wma_list_jobs` | read-only | Queued, running and recent jobs of this server process |
+| `wma_read_qc` | read-only | Reads a subject `qc_summary.json` or a `batch_qc_summary.json` (file or its directory), with tract filters |
+
+`wma_parcellate_subject` takes the same settings as `parcellate_subject()` in the
+SDK: `atlas_family`, `reg_mode`, `fiber_length`, `jobs`, `gpu`, `gpu_float32`,
+`gpu_devices`, `nonrigid_analytic_grad`, and others. It never overwrites a
+non-empty output directory: that job fails with `FileExistsError`. A second job
+for the same `<output_dir>/<case_id>` while the first is queued or running is
+refused at submit time.
+
+## Jobs
+
+- One worker thread runs parcellation jobs one at a time, in submit order. Read-only
+  tools answer at once, also while a job runs.
+- The server keeps one `ORGParcellationPipeline` per atlas and settings
+  (`--max-cached-pipelines`, default 1), so the atlas and GPU tensors load once.
+- The job table is in memory (`--max-jobs`, default 100 records). It is lost when
+  the server stops. The outputs and `qc_summary.json` stay on disk; read them with
+  `wma_read_qc`.
+- There is no cancel tool. On shutdown (Ctrl-C or SIGTERM) the server removes the
+  running job's staging directory and closes cached pipelines.
+- Before a job starts, the server removes `.staging_<case_id>_<pid>` directories of
+  the same case whose process no longer exists. This check uses process IDs, so it
+  is only correct when every writer to the output directory runs on the same host
+  and in the same PID namespace. Pass `--no-staging-cleanup` when the output
+  directory is shared by several hosts, or by several containers. On Windows the
+  cleanup is always off.
+
+## Security
+
+- **Path allow-list.** With `--allowed-root`, every path a tool receives (inputs,
+  outputs, atlas, transform) must resolve inside one of the roots; `..` and symlink
+  escapes are refused.
+- **Token.** The HTTP bearer token is read only from `WMA_MCP_AUTH_TOKEN`, never
+  from the command line. Requests without it get `401`.
+- **Startup checks.** A loopback HTTP server without a token or without allowed
+  roots starts with a warning on stderr. A non-loopback HTTP server (for example
+  `--host 0.0.0.0`) refuses to start (exit code 2) unless the token is set and
+  `--allowed-root` (or the explicit `--allow-any-path`) is given.
+- **Host and Origin checks.** A non-loopback HTTP server accepts only the `Host`
+  headers in `--allowed-host` (default: `127.0.0.1:*`, `localhost:*`, `[::1]:*`)
+  and the browser `Origin` headers in `--allowed-origin`. Desktop and CLI clients
+  send no `Origin`.
+- 3D Slicer (`--slicer`, `--no-xvfb`) is a server setting only; clients cannot
+  choose an executable.
+
+## Options
+
+| Option | Environment variable | Default |
+|---|---|---|
+| `--transport stdio\|streamable-http` | `WMA_MCP_TRANSPORT` | `stdio` |
+| `--host` | `WMA_MCP_HOST` | `127.0.0.1` |
+| `--port` | `WMA_MCP_PORT` | `8765` |
+| `--path` | `WMA_MCP_PATH` | `/mcp` |
+| `--allowed-root DIR` (repeatable) | `WMA_MCP_ALLOWED_ROOTS` (`os.pathsep`-separated) | none |
+| `--allow-any-path` | — | off |
+| — | `WMA_MCP_AUTH_TOKEN` | none |
+| `--allowed-host HOST` (repeatable) | `WMA_MCP_ALLOWED_HOSTS` (comma-separated) | loopback hosts |
+| `--allowed-origin ORIGIN` (repeatable) | `WMA_MCP_ALLOWED_ORIGINS` (comma-separated) | none |
+| `--slicer PATH` | `WMA_MCP_SLICER` | none |
+| `--no-xvfb` | — | off |
+| `--max-cached-pipelines N` | `WMA_MCP_MAX_CACHED_PIPELINES` | `1` |
+| `--max-jobs N` | `WMA_MCP_MAX_JOBS` | `100` |
+| `--no-staging-cleanup` | — | off |
+
+The usual `wma` variables also apply: `WMA_ATLAS_CACHE`, `TRITON_CACHE_DIR`,
+`WMA_GPU_DEVICES`, `WMA_GPU_MAX_VRAM_GIB`.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Normal shutdown (end of stdio input, Ctrl-C or SIGTERM), or `--help` |
+| `1` | The `mcp` package is missing (the message shows the install command) |
+| `2` | Invalid option or failed startup check (for example a non-loopback HTTP server without a token) |
