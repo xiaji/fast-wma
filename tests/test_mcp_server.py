@@ -21,6 +21,7 @@ import whitematteranalysis as wma
 from whitematteranalysis.mcp import core, jobs
 
 from test_org_pipeline_cli import _build_synthetic_org_atlas
+from test_pipelines_sdk import _write_synthetic_subject
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MCP_DIR = REPO_ROOT / 'whitematteranalysis' / 'mcp'
@@ -692,6 +693,32 @@ class JobManagerTests(_TmpDirCase):
             self.assertTrue((self.out / f'.staging_sub-03_{dead}').exists())
         finally:
             mgr.shutdown(timeout=10)
+
+    def test_real_pipeline_end_to_end(self):
+        from whitematteranalysis.pipelines import ORGParcellationPipeline
+        built = []
+
+        def factory(**kwargs):
+            built.append(kwargs)
+            return ORGParcellationPipeline(**kwargs)
+
+        for i, cid in enumerate(('real-01', 'real-02')):
+            _write_synthetic_subject(self.data / f'{cid}.vtp', seed_offset=i)
+        mgr = self._manager(pipeline_factory=factory)
+        try:
+            for cid in ('real-01', 'real-02'):
+                res = self._run(cid, mgr=mgr, gpu=False)
+                self.assertEqual(res['status'], 'succeeded', res['error'])
+                qc_path = Path(res['result']['qc_summary_path'])
+                self.assertTrue(qc_path.is_file())
+                self.assertEqual(json.loads(qc_path.read_text())['case_id'], cid)
+                self.assertGreater(len(res['result']['qc_summary']['tracts']), 0)
+        finally:
+            mgr.shutdown(timeout=30)
+        self.assertEqual(len(built), 1)
+        self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith('.')], [])
+        with self.assertRaises(FileExistsError):
+            self._spec('real-01')
 
     def test_shutdown_fails_queued_jobs_and_closes_pipelines(self):
         self._run('sub-01')
