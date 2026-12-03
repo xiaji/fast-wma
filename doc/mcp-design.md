@@ -3,7 +3,7 @@
 - **状态**：MVP 方案已确认（含 8 个核心 Tool 与 CI 协议集成测试）；2026-12-02 按设计-代码核对结果修订（事件循环阻塞、`stdio` fd 级隔离、远程鉴权 fail-closed、同目标作业冲突、进程生命周期等）
 - **目标仓库**：`whitematteranalysis` (`fast-wma`)
 - **适用版本**：`>= 0.4.x`（整个包要求 Python `>= 3.10`，2026-12-03 起；核心模块保持无 `torch` / 无 `mcp` 可导入）
-- **SDK 行为核对基线**：`mcp==1.27.1`（FastMCP 同步工具调度、`stdio_server` 流绑定、DNS rebinding 默认值均以该版本源码为准）
+- **SDK 行为核对基线**：`mcp==1.30.0`（FastMCP 同步工具调度、`stdio_server` 流绑定、DNS rebinding 默认值均以该版本源码为准；2026-12-03 在 fan93 端到端 GPU 验证与 GitHub CI 中使用该版本。下限 `1.27.1` 的源码同样核对过）
 
 ---
 
@@ -74,7 +74,7 @@ flowchart LR
 ```toml
 [project.optional-dependencies]
 mcp = [
-    "mcp>=1.27.1,<2; python_version >= '3.10'",
+    "mcp>=1.27.1,<2",
 ]
 
 [project.scripts]
@@ -86,7 +86,7 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
   ```shell
   pip install --no-build-isolation "whitematteranalysis[mcp]"
   ```
-- **版本下限依据**：本设计依赖的 FastMCP 内部行为（同步工具在事件循环线程直接执行、`stdio_server(stdin=, stdout=)` 显式流参数、`TransportSecuritySettings`）均在 `mcp==1.27.1` 上核对。上限 `<2` 防止主版本 API 变动；升级下限前需重跑 §8 第 3 类（协议集成测试）。
+- **版本下限依据**：本设计依赖的 FastMCP 内部行为（同步工具在事件循环线程直接执行、`stdio_server(stdin=, stdout=)` 显式流参数、`TransportSecuritySettings`）均在 `mcp==1.27.1` 与 `mcp==1.30.0` 上核对。上限 `<2` 防止主版本 API 变动；升级下限前需重跑 §8 第 3 类（协议集成测试）。
 - **缺失依赖友好降级**：若在未安装 `mcp` 的环境中运行 `wma mcp` 或 `wma-mcp`，向 `stderr` 输出清晰提示（要求 Python `>=3.10` 及安装命令）并以退出码 `1` 退出，不打印冗长 traceback。
 - **医生诊断集成**：`wma doctor --json` 在 `optional` 字段下新增 `"mcp": "<version>" | null`，方便客户端或运维脚本探测当前环境是否已装 MCP 支持。
 
@@ -100,7 +100,7 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
 - 输入校验失败或路径越权时抛出清晰异常（由 MCP 框架转为标准 `isError=true` 工具错误响应）。
 
 **统一执行原则（防止阻塞事件循环）**：
-- FastMCP 对普通（非 `async`）函数工具直接在事件循环线程内调用（`mcp==1.27.1` `func_metadata.py` 中 `fn_is_async` 为假时直接 `fn(...)`），任何耗时同步调用都会冻结整个服务器——包括 `wma_job_status` 与 HTTP 模式下的所有其他客户端。
+- FastMCP 对普通（非 `async`）函数工具直接在事件循环线程内调用（`mcp==1.30.0` `func_metadata.py` 中 `fn_is_async` 为假时直接 `fn(...)`），任何耗时同步调用都会冻结整个服务器——包括 `wma_job_status` 与 HTTP 模式下的所有其他客户端。
 - 因此 **8 个 Tool 一律定义为 `async def`**，其中涉及磁盘 I/O、VTK 读取、`torch`/CUDA 探测的部分，统一经 `await anyio.to_thread.run_sync(...)` 下放到工作线程执行；等待作业完成则用 `await anyio.sleep()` 轮询（见 Tool 5「同步模式语义」），不占用线程；事件循环线程只做参数校验与结果组装。
 - 下文各 Tool 的「模式：同步」指调用后直接返回结果、不入计算队列，与上述 `async def` 实现方式不冲突。
 
@@ -359,7 +359,7 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
 `whitematteranalysis` 内部及部分 VTK/数值路径会直接 `print(...)` 到 `stdout`。在 MCP `stdio` 模式下，`stdout` 是 JSON-RPC 帧通道，任何非协议文本写入都会直接导致客户端断连或解析失败。
 
 **为什么不能只替换 `sys.stdout`**：
-- `mcp==1.27.1` 的 `stdio_server()` 在被调用的那一刻才包装 `sys.stdout.buffer`，而 `FastMCP.run_stdio_async()` 调用它时不传流参数。若先把 `sys.stdout` 指向 `stderr` 再走 `mcp.run(transport="stdio")`，JSON-RPC 帧本身会被写到 `stderr`，协议直接失效。
+- `mcp==1.30.0` 的 `stdio_server()` 在被调用的那一刻才包装 `sys.stdout.buffer`，而 `FastMCP.run_stdio_async()` 调用它时不传流参数。若先把 `sys.stdout` 指向 `stderr` 再走 `mcp.run(transport="stdio")`，JSON-RPC 帧本身会被写到 `stderr`，协议直接失效。
 - Python 层的 `sys.stdout` 替换拦不住直接写文件描述符 1 的输出：VTK/C 扩展的 `printf`，以及 `subprocess.run` 启动的子进程（如 `pipelines/org.py` 中调用 3D Slicer 的固化步骤，子进程继承 fd 1）。
 
 **双层防护方案**：
@@ -447,9 +447,9 @@ wma mcp --transport streamable-http \
      - 已设置非空 `WMA_MCP_AUTH_TOKEN`（无「仅警告」选项）；
      - 已配置 `--allowed-root`，或显式传入 `--allow-any-path`。
 4. **DNS rebinding 防护**：
-   - `mcp==1.27.1` 的 FastMCP 只在 `host` 为 `127.0.0.1` / `localhost` / `::1` 时自动启用 `TransportSecuritySettings`（Host / Origin 校验）。
+   - `mcp==1.30.0` 的 FastMCP 只在 `host` 为 `127.0.0.1` / `localhost` / `::1` 时自动启用 `TransportSecuritySettings`（Host / Origin 校验）。
    - 非回环监听时，服务端必须显式构造 `TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=<--allowed-host 列表>, allowed_origins=<--allowed-origin 列表>)` 传给 FastMCP。
-   - `mcp==1.27.1` 中不带 `Origin` 头的请求直接放行；带 `Origin` 头但不在列表内的请求被拒绝。因此 `--allowed-origin` 为空时，桌面/CLI 客户端正常工作，浏览器中运行的 Web Agent 会被拒绝，需显式添加其来源。
+   - `mcp==1.30.0` 中不带 `Origin` 头的请求直接放行；带 `Origin` 头但不在列表内的请求被拒绝。因此 `--allowed-origin` 为空时，桌面/CLI 客户端正常工作，浏览器中运行的 Web Agent 会被拒绝，需显式添加其来源。
    - 非回环监听且未配置 `--allowed-host` 时，默认只允许 `127.0.0.1:*`、`localhost:*`、`[::1]:*`（覆盖 SSH 转发与 `docker -p 127.0.0.1:...` 场景），并在 `stderr` 提示如何添加主机名。
 
 ### 6.3 HTTP 鉴权

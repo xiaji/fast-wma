@@ -185,6 +185,30 @@ refused at submit time.
 The usual `wma` variables also apply: `WMA_ATLAS_CACHE`, `TRITON_CACHE_DIR`,
 `WMA_GPU_DEVICES`, `WMA_GPU_MAX_VRAM_GIB`.
 
+## Verified run
+
+On 2026-12-03 the server (commit `0b34241`) ran one real ORG parcellation end to
+end on a shared GPU host. Setup:
+
+- Python 3.11, torch 2.6.0+cu124, triton 3.2.0, mcp 1.30.0.
+- One RTX 3090 (`CUDA_VISIBLE_DEVICES=7`, `WMA_GPU_MAX_VRAM_GIB=8`).
+- Input: a 50,000-streamline UKF tractogram. Atlas: ORG. Options: `reg_mode=rig`, `jobs=4`, `gpu=True`.
+
+Results:
+
+- The run went over stdio with the MCP client SDK and called all 8 tools.
+  `wma_list_jobs` answered within 14 ms while the job ran, and a second submit
+  to the same output was refused.
+- The output matches `wma org` with the same settings: all 76 tracts have the
+  same fiber and point counts. Filtered, outlier-removed and retained fiber
+  counts are the same.
+- Peak GPU memory was 686 MiB above the idle baseline, for both the MCP job and
+  `wma org`.
+- With warm caches, a job takes about 13 s (MCP 12.7 s and 12.9 s; `wma org`
+  13.0 s and 12.5 s, in alternating runs). The first run with empty caches took
+  58.7 s: it builds the atlas cache and compiles the Triton kernels. Keep
+  `WMA_ATLAS_CACHE` and `TRITON_CACHE_DIR` across server restarts.
+
 ## Exit codes
 
 | Code | Meaning |
