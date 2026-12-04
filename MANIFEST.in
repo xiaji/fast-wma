@@ -7,5 +7,6 @@ include llms.txt
 include pyproject.toml
 include bin/*.py
 include utilities/*.py
+include scripts/*.py
 recursive-include doc *.md
 global-exclude __pycache__ *.py[cod]
