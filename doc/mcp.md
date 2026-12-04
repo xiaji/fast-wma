@@ -105,6 +105,64 @@ docker run --rm --gpus all -p 127.0.0.1:8765:8765 \
     --allowed-host '127.0.0.1:*' --allowed-host 'localhost:*'
 ```
 
+#### Apptainer (no root)
+
+On a GPU host without Docker or root access, such as an HPC node, run the same
+image with [Apptainer](https://apptainer.org). This needs unprivileged user
+namespaces. The steps below were tested on Ubuntu 22.04 with Apptainer 1.6.0 (see
+[Verified run](#verified-run)).
+
+Install without root. Use the build from the Apptainer PPA for the host's Ubuntu
+release; the GitHub release deb targets a newer Ubuntu and misses libraries on
+22.04. Check the deb's SHA256 against the PPA's `Packages` index:
+
+```shell
+P=https://ppa.launchpadcontent.net/apptainer/ppa/ubuntu
+curl -LO "$P/pool/main/a/apptainer/apptainer_1.6.0-1~jammy_amd64.deb"
+dpkg-deb -x apptainer_1.6.0-1~jammy_amd64.deb ~/apptainer
+mv ~/apptainer/etc ~/apptainer/var ~/apptainer/usr/   # relocated install reads <prefix>/etc and <prefix>/var
+export PATH="$HOME/apptainer/usr/bin:$PATH"
+apptainer version
+```
+
+Build a writable sandbox (about 7 GB) and add the `mcp` extra, as the Docker
+build does with `WMA_EXTRAS=h5,mcp`. Keep Apptainer's cache and temp files on a
+large disk:
+
+```shell
+export APPTAINER_CACHEDIR=/scratch/ap-cache APPTAINER_TMPDIR=/scratch/ap-tmp
+apptainer build --sandbox wma-sb oci:/scratch/oci-cu124   # an OCI layout dir holding one image
+# or straight from the registry (not tested here): docker://ghcr.io/xiaji/fast-wma:cu124
+
+git clone https://github.com/xiaji/fast-wma.git   # check out the commit the image was built from
+apptainer exec --cleanenv --containall --writable --bind fast-wma:/tmp/wma-src wma-sb \
+  python -m pip install --no-cache-dir '/tmp/wma-src[h5,mcp]'
+```
+
+Apptainer shares the host network and has no `-p` mapping, so listen on
+`127.0.0.1` (not `0.0.0.0`) and reach the server through `ssh -L`, as in
+[Remote GPU server](#remote-gpu-server-over-streamable-http). Pass the token in
+a mode-600 env file rather than on the command line. `--containall` gives the
+container a private `/tmp`, so bind a cache directory to keep the atlas and
+Triton caches across restarts:
+
+```shell
+umask 077
+printf 'WMA_MCP_AUTH_TOKEN=%s\n' "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" > mcp-token.env
+
+apptainer run --nv --cleanenv --containall \
+  --env CUDA_VISIBLE_DEVICES=0 --env-file mcp-token.env \
+  --bind /data:/data:ro,/out:/out,/atlas:/atlas:ro,/scratch/wma-cache:/tmp/wma-cache \
+  wma-sb mcp --transport streamable-http --host 127.0.0.1 --port 8765 \
+    --allowed-root /data --allowed-root /out --allowed-root /atlas
+
+# on your machine
+ssh -N -L 8765:127.0.0.1:8765 user@gpu-host
+```
+
+`--nv` binds the host's NVIDIA driver libraries; no other GPU setting was
+needed. SIGTERM stops the server with a clean shutdown.
+
 ## Tools
 
 | Tool | Kind | What it does |
