@@ -9,8 +9,55 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+from typing import Dict, List, Optional, TypedDict
 
 from . import __version__
+
+
+class AtlasCacheInfo(TypedDict):
+    enabled: bool
+    path: Optional[str]
+    exists: bool
+    writable: bool
+
+
+class CudaDeviceInfo(TypedDict):
+    index: int
+    name: str
+    capability: str
+    total_memory_gib: float
+
+
+class TorchInfo(TypedDict):
+    installed: bool
+    version: Optional[str]
+    cuda_build: Optional[str]
+    cuda_available: bool
+    cuda_device_count: int
+    cuda_devices: List[CudaDeviceInfo]
+    mps_available: bool
+
+
+class DoctorRuntimeInfo(TypedDict):
+    effective_backend: str
+    slicer_free_org_supported: bool
+    atlas_cache: AtlasCacheInfo
+    env: Dict[str, str]
+
+
+class DoctorInfo(TypedDict):
+    package: Dict[str, str]
+    python: Dict[str, str]
+    dependencies: Dict[str, Optional[str]]
+    threadpoolctl_blas_cap: bool
+    optional: Dict[str, object]
+    runtime: DoctorRuntimeInfo
+
+
+class ListInfo(TypedDict):
+    version: str
+    builtins: List[Dict[str, object]]
+    commands: List[Dict[str, object]]
 
 COMMAND_SCRIPTS = {
     'org': (
@@ -119,7 +166,7 @@ def _resolve_atlas_cache_info():
     }
 
 
-def collect_doctor_info():
+def collect_doctor_info() -> DoctorInfo:
     """Gather runtime, dependency, GPU/Triton, cache, and Slicer diagnostics."""
     pkg_dir = str(Path(__file__).resolve().parent)
     core_packages = {
@@ -212,7 +259,7 @@ def collect_doctor_info():
     }
 
 
-def format_doctor_report(info):
+def format_doctor_report(info: DoctorInfo) -> str:
     """Render a human-readable diagnostics report from ``collect_doctor_info``."""
     pkg = info['package']
     py = info['python']
@@ -330,7 +377,7 @@ def _print_help():
     print('\n'.join(lines))
 
 
-def collect_list_info():
+def collect_list_info() -> ListInfo:
     """Return structured metadata for all ``wma`` subcommands."""
     commands = []
     for cmd, (script_name, desc) in COMMAND_SCRIPTS.items():

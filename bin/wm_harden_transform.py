@@ -35,7 +35,7 @@ def _build_arg_parser():
     parser.add_argument('inputDirectory', help='Directory of input VTK/VTP files.')
     parser.add_argument('outputDirectory', help='Directory of transformed results.')
     parser.add_argument('Slicer', nargs='?', default=None,
-                        help="Path of 3D Slicer, or 'none'/'auto' for pure-Python linear hardening.")
+                        help="Path of 3D Slicer, or 'none'/'auto' for pure-Python hardening.")
     transforms = parser.add_mutually_exclusive_group(required=True)
     transforms.add_argument('-t', dest='transform_file', help='One transform for all input files.')
     transforms.add_argument('-ts', dest='transform_folder', help='Sorted transforms matching sorted input files.')
@@ -45,7 +45,7 @@ def _build_arg_parser():
     parser.add_argument('--split-output-directory', default=None,
                         help='Also write hemisphere subsets from each hardened file.')
     parser.add_argument('--pure-python', action='store_true', dest='pure_python',
-                        help='Apply linear ITK .tfm transforms directly in Python (tensor-free polydatas only).')
+                        help='Apply ITK affine, BSpline, or Composite (.tfm/.h5) transforms directly in Python (tensor-free polydatas only).')
     parser.add_argument('-no_xvfb', '--no-xvfb', action='store_true', dest='no_xvfb',
                         help='Disable automatic xvfb-run wrapper on headless Linux.')
     parser.add_argument('--profile', action='store_true',

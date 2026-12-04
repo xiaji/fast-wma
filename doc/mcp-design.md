@@ -324,7 +324,7 @@ wma-mcp = "whitematteranalysis.mcp.server:main"
 ## 5. 关键工程设计
 
 ### 5.1 串行计算队列（`max_workers=1`）
-通过审查 [whitematteranalysis/pipelines/org.py](file:///Volumes/WorkShop/Codes/whitematteranalysis_gpu/whitematteranalysis/pipelines/org.py) 可确认两点关键约束：
+通过审查 [whitematteranalysis/pipelines/org.py](../whitematteranalysis/pipelines/org.py) 可确认两点关键约束：
 1. `_scoped_sdk_gpu_config` 会在单次 `run()` 期间修改全局状态 `wma.gpu.config`（并在 `finally` 中恢复），**不具备多线程并发安全性**。
 2. 多个全脑配准/聚类任务并发占用同一块 GPU 极易引发显存 OOM 或线程过度订阅。
 
@@ -507,7 +507,7 @@ wma mcp --transport streamable-http \
    ```
 
 ### 7.3 容器化部署说明
-现有发布镜像**不含** `[mcp]` extra，需自行构建。[Dockerfile](file:///Volumes/WorkShop/Codes/whitematteranalysis_gpu/Dockerfile) 已有 `WMA_EXTRAS` 构建参数（默认 `h5`），并分 `cpu` / `gpu` 两个构建阶段。CPU 基础镜像为 `python:3.11-slim-bookworm`；GPU 基础镜像（`pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime`）的 Python 版本需在构建时确认 `>= 3.10`（构建后执行 `python -c "import mcp"` 验证）：
+现有发布镜像**不含** `[mcp]` extra，需自行构建。[Dockerfile](../Dockerfile) 已有 `WMA_EXTRAS` 构建参数（默认 `h5`），并分 `cpu` / `gpu` 两个构建阶段。CPU 基础镜像为 `python:3.11-slim-bookworm`；GPU 基础镜像（`pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime`）的 Python 版本需在构建时确认 `>= 3.10`（构建后执行 `python -c "import mcp"` 验证）：
 
 ```shell
 docker build --target gpu --build-arg WMA_EXTRAS=h5,mcp -t fast-wma-mcp:cu124 .
@@ -535,7 +535,7 @@ MVP 阶段不改动官方发布镜像，保持其体积不变；是否发布 `:m
 
 ## 8. 测试与验收计划
 
-新增 `tests/test_mcp_server.py`，并在 [.github/workflows/ci.yml](file:///Volumes/WorkShop/Codes/whitematteranalysis_gpu/.github/workflows/ci.yml) 中同时覆盖「无 `mcp` 降级兼容」与「安装 `[mcp]` 后的协议集成测试」：
+新增 `tests/test_mcp_server.py`，并在 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 中同时覆盖「无 `mcp` 降级兼容」与「安装 `[mcp]` 后的协议集成测试」：
 
 1. **核心逻辑单测（无需安装 `mcp`，所有 CI 环境必跑）**：
    - `PathPolicy`：合法路径放行、`..` 穿越拦截、符号链接逃逸拦截、相对路径规范化；
