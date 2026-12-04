@@ -109,9 +109,10 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: |
             latest=false
+          # Variant tag first: the version label comes from the first tag of equal priority.
           tags: |
-            type=raw,value=latest,enable=${{ matrix.is_default && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
             type=raw,value=${{ matrix.variant }},enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=latest,enable=${{ matrix.is_default && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
             type=semver,pattern={{version}},enable=${{ matrix.is_default }}
             type=semver,pattern={{version}},suffix=-${{ matrix.variant }}
             type=sha,prefix=${{ matrix.variant }}-
