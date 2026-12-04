@@ -1,8 +1,7 @@
 """Protocol-independent MCP tool logic (no ``mcp`` SDK, no ``torch`` import).
 
-Implements the read-only tools of ``doc/mcp-design.md`` §4 and the path
-policy of §6.2. Every function is synchronous and may touch the disk; the
-server runs them in a worker thread.
+Implements the read-only tools and path allow-list policy. Every function is
+synchronous and may touch the disk; the server runs them in a worker thread.
 """
 
 import fnmatch

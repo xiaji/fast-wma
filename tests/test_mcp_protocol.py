@@ -1,4 +1,4 @@
-"""MCP server CLI checks and protocol tests (doc/mcp-design.md §8, items 2 and 3).
+"""MCP server CLI checks and protocol tests.
 
 CLI and startup checks run everywhere. Protocol tests need the ``mcp``
 package (Python >= 3.10, ``pip install -e ".[mcp]"``) and skip without it.

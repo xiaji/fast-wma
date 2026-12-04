@@ -269,7 +269,6 @@ class WMACLITests(unittest.TestCase):
 
     def test_list_json_and_agent_docs_present(self):
         self.assertTrue((ROOT / 'AGENTS.md').is_file())
-        self.assertTrue((ROOT / 'llms.txt').is_file())
         self.assertFalse((ROOT / 'slicer' / 'CMakeLists.txt').exists())
         self.assertFalse((ROOT / 'slicer' / 'WhiteMatterAnalysisGPU' / 'WhiteMatterAnalysisGPU.py').exists())
 

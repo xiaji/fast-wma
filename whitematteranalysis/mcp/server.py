@@ -1,4 +1,4 @@
-"""FastMCP adapter for fast-wma: ``wma mcp`` / ``wma-mcp`` (doc/mcp-design.md §4-§6).
+"""FastMCP adapter for fast-wma: ``wma mcp`` / ``wma-mcp``.
 
 The ``mcp`` SDK (Python >= 3.10) is imported lazily, so ``--help`` and the
 startup checks work, and a missing SDK gives a clear message (exit 1),
