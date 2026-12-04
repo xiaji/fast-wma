@@ -122,5 +122,5 @@ WMA_MCP_AUTH_TOKEN=<secret> wma mcp --transport streamable-http --host 127.0.0.1
 ## 6. Verification & Development
 
 - Run tests: `pytest tests/test_packaging_and_cli.py tests/test_pipelines_sdk.py tests/test_org_pipeline_cli.py -v`
-- Full CI suite (25 modules, plus MCP protocol tests after installing `[mcp]`): see `.github/workflows/ci.yml`.
+- Full CI suite (all test modules, plus MCP protocol tests after installing `[mcp]`): see `.github/workflows/ci.yml`.
 - Maintain strict no-torch CPU import compatibility (`sys.modules['torch'] = None`).

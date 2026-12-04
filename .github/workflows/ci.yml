@@ -62,9 +62,10 @@ jobs:
           wma doctor
           python -c "import sys; sys.modules['torch'] = None; import whitematteranalysis as wma; assert hasattr(wma.pipelines, 'ORGParcellationPipeline'); print('NO_TORCH_OK')"
 
-      - name: Run unit test suite (25 modules)
+      - name: Run unit test suite
         run: |
           pytest \
+            tests/test_repo_contracts.py \
             tests/test_packaging_and_cli.py \
             tests/test_pipelines_sdk.py \
             tests/test_org_pipeline_cli.py \

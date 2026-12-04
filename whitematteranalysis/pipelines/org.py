@@ -18,6 +18,18 @@ import tempfile
 import threading
 import time
 import types
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Tuple,
+    TypedDict,
+    Union,
+)
 
 import numpy
 import vtk
@@ -36,6 +48,78 @@ from .._memory import SmallPages
 
 
 # Default ORG tract lists; the atlas-family definitions live in whitematteranalysis.atlases.
+AtlasFamily = Literal['auto', 'org', 'east-west', 'naba']
+RegMode = Literal['rig', 'nonrig']
+KeepIntermediates = Literal[0, 1, 2]
+PathLikeStr = Union[str, os.PathLike]
+
+
+class TractStats(TypedDict):
+    """Per-tract fiber and point counts recorded in ``qc_summary.json``."""
+
+    fibers: int
+    points: int
+
+
+class QCSummary(TypedDict, total=False):
+    """Schema of ``<output>/<case_id>/qc_summary.json``.
+
+    ``total=False`` because outputs written by older versions may lack keys.
+    """
+
+    case_id: str
+    input_file: str
+    atlas_dir: str
+    atlas_family: str
+    reg_mode: str
+    fiber_length_mm: float
+    fiber_length_max_mm: float
+    hardening_backend: str
+    has_tensor_arrays: bool
+    gpu_used: bool
+    gpu_float32: bool
+    input_fibers: int
+    registered_fibers: int
+    filtered_fibers: int
+    excluded_short_fibers: int
+    total_clusters: int
+    nonempty_clusters: int
+    outlier_removed_fibers: int
+    retained_clustered_fibers: int
+    anatomical_tracts_expected: int
+    anatomical_tracts_written: int
+    tracts: Dict[str, TractStats]
+    stage_timings_s: Dict[str, float]
+
+
+class BatchSubjectRecord(TypedDict, total=False):
+    """Per-subject record inside ``batch_qc_summary.json``."""
+
+    index: int
+    case_id: str
+    input_file: str
+    output_dir: str
+    status: Literal['ok', 'failed', 'skipped']
+    total_seconds: float
+    retained_clustered_fibers: Optional[int]  # None for a skipped subject with an old qc_summary
+    stage_timings_s: Dict[str, float]
+    error: str
+
+
+class BatchQCSummary(TypedDict, total=False):
+    """Schema of ``<output>/batch_qc_summary.json``."""
+
+    atlas_dir: str
+    atlas_family: str
+    reg_mode: str
+    total_subjects: int
+    succeeded_subjects: int
+    failed_subjects: int
+    skipped_subjects: int
+    total_wall_seconds: float
+    subjects: List[BatchSubjectRecord]
+
+
 HEMISPHERIC_TRACTS = ATLAS_SPECS['org'].hemispheric_tracts
 COMMISSURAL_TRACTS = ATLAS_SPECS['org'].commissural_tracts
 
@@ -1620,22 +1704,22 @@ def _scoped_sdk_gpu_config(cfg):
 class ORGConfig:
     """Configuration for ``ORGParcellationPipeline``."""
 
-    atlas_dir: object
-    atlas_family: str = 'auto'
-    reg_mode: str = 'rig'
+    atlas_dir: PathLikeStr
+    atlas_family: AtlasFamily = 'auto'
+    reg_mode: RegMode = 'rig'
     fiber_length: float = 40.0
     fiber_length_max: float = 260.0
     jobs: int = 1
-    keep_intermediates: int = 0
+    keep_intermediates: KeepIntermediates = 0
     atomic_publish: bool = True
-    slicer: object = None
+    slicer: Optional[PathLikeStr] = None
     no_xvfb: bool = False
     outlier_std: float = 2.0
     outlier_sigma: float = 20.0
-    gpu: object = None
-    gpu_float32: object = None
-    gpu_devices: object = None
-    gpu_strict: object = None
+    gpu: Optional[Union[bool, str]] = None
+    gpu_float32: Optional[bool] = None
+    gpu_devices: Optional[Union[str, Sequence[int]]] = None
+    gpu_strict: Optional[bool] = None
     verbose: bool = False
 
     def __post_init__(self):
@@ -1682,18 +1766,18 @@ class SubjectResult:
     case_id: str
     input_path: Path
     output_dir: Path
-    qc_summary: dict
+    qc_summary: QCSummary
     tracts_dir: Path
-    tract_paths: dict
+    tract_paths: Dict[str, Path]
 
-    def load_tract(self, name):
+    def load_tract(self, name: str) -> Any:
         """Load an anatomical tract ``vtkPolyData`` by name (with or without ``.vtp``)."""
         key = name if name in self.tract_paths else f'{name}.vtp'
         if key not in self.tract_paths:
             raise KeyError(f'Tract {name!r} not found in {self.tracts_dir}')
         return wma.io.read_polydata(str(self.tract_paths[key]))
 
-    def load_all_tracts(self, nonempty_only=False):
+    def load_all_tracts(self, nonempty_only: bool = False) -> Dict[str, Any]:
         """Load all output anatomical tracts as a ``{filename: vtkPolyData}`` dict."""
         loaded = {}
         tract_stats = self.qc_summary.get('tracts', {})
@@ -1709,21 +1793,21 @@ class BatchResult:
     """Aggregated outputs and status for a multi-subject batch parcellation run."""
 
     output_root: Path
-    summary: dict
-    results: list
-    errors: dict
+    summary: BatchQCSummary
+    results: List[SubjectResult]
+    errors: Dict[str, str]
     summary_path: Path
 
     @property
-    def total(self):
+    def total(self) -> int:
         return int(self.summary.get('total_subjects', len(self.results) + len(self.errors)))
 
     @property
-    def succeeded(self):
+    def succeeded(self) -> int:
         return int(self.summary.get('succeeded_subjects', len(self.results)))
 
     @property
-    def failed(self):
+    def failed(self) -> int:
         return int(self.summary.get('failed_subjects', len(self.errors)))
 
 
@@ -1777,27 +1861,27 @@ class ORGParcellationPipeline:
 
     def __init__(
         self,
-        atlas_dir=None,
+        atlas_dir: Optional[PathLikeStr] = None,
         *,
-        config=None,
-        keep_resident=True,
-        atlas_family='auto',
-        reg_mode='rig',
-        fiber_length=40.0,
-        fiber_length_max=260.0,
-        jobs=1,
-        keep_intermediates=0,
-        atomic_publish=True,
-        slicer=None,
-        no_xvfb=False,
-        outlier_std=2.0,
-        outlier_sigma=20.0,
-        gpu=None,
-        gpu_float32=None,
-        gpu_devices=None,
-        gpu_strict=None,
-        verbose=False,
-    ):
+        config: Optional[ORGConfig] = None,
+        keep_resident: bool = True,
+        atlas_family: AtlasFamily = 'auto',
+        reg_mode: RegMode = 'rig',
+        fiber_length: float = 40.0,
+        fiber_length_max: float = 260.0,
+        jobs: int = 1,
+        keep_intermediates: KeepIntermediates = 0,
+        atomic_publish: bool = True,
+        slicer: Optional[PathLikeStr] = None,
+        no_xvfb: bool = False,
+        outlier_std: float = 2.0,
+        outlier_sigma: float = 20.0,
+        gpu: Optional[Union[bool, str]] = None,
+        gpu_float32: Optional[bool] = None,
+        gpu_devices: Optional[Union[str, Sequence[int]]] = None,
+        gpu_strict: Optional[bool] = None,
+        verbose: bool = False,
+    ) -> None:
         if config is not None:
             if atlas_dir is not None:
                 raise ValueError('Specify either atlas_dir or config, not both')
@@ -1843,7 +1927,14 @@ class ORGParcellationPipeline:
         if self._closed:
             raise RuntimeError('ORGParcellationPipeline is closed')
 
-    def run(self, input_file, output_dir, *, case_id=None, transform=None):
+    def run(
+        self,
+        input_file: PathLikeStr,
+        output_dir: PathLikeStr,
+        *,
+        case_id: Optional[str] = None,
+        transform: Optional[PathLikeStr] = None,
+    ) -> SubjectResult:
         """Run parcellation on a single subject tractogram (``.vtp`` or ``.vtk``)."""
         self._ensure_open()
         input_path = Path(input_file).resolve()
@@ -1869,8 +1960,15 @@ class ORGParcellationPipeline:
             tract_paths=tract_paths,
         )
 
-    def run_batch(self, inputs, output_dir, *, transform=None, continue_on_error=False,
-                  skip_existing=False):
+    def run_batch(
+        self,
+        inputs: Union[PathLikeStr, Iterable[Union[PathLikeStr, Tuple[str, PathLikeStr]]]],
+        output_dir: PathLikeStr,
+        *,
+        transform: Optional[PathLikeStr] = None,
+        continue_on_error: bool = False,
+        skip_existing: bool = False,
+    ) -> BatchResult:
         """Run parcellation across multiple subjects while reusing resident atlas state.
 
         With ``skip_existing=True``, a subject whose output is already complete
@@ -1913,14 +2011,30 @@ class ORGParcellationPipeline:
         return False
 
 
-def parcellate_subject(input_file, output_dir, atlas_dir, *, case_id=None, transform=None, **kwargs):
+def parcellate_subject(
+    input_file: PathLikeStr,
+    output_dir: PathLikeStr,
+    atlas_dir: PathLikeStr,
+    *,
+    case_id: Optional[str] = None,
+    transform: Optional[PathLikeStr] = None,
+    **kwargs: Any,
+) -> SubjectResult:
     """Convenience wrapper to parcellate a single subject and release resources."""
     with ORGParcellationPipeline(atlas_dir, keep_resident=False, **kwargs) as pipe:
         return pipe.run(input_file, output_dir, case_id=case_id, transform=transform)
 
 
-def parcellate_batch(inputs, output_dir, atlas_dir, *, transform=None, continue_on_error=False,
-                     skip_existing=False, **kwargs):
+def parcellate_batch(
+    inputs: Union[PathLikeStr, Iterable[Union[PathLikeStr, Tuple[str, PathLikeStr]]]],
+    output_dir: PathLikeStr,
+    atlas_dir: PathLikeStr,
+    *,
+    transform: Optional[PathLikeStr] = None,
+    continue_on_error: bool = False,
+    skip_existing: bool = False,
+    **kwargs: Any,
+) -> BatchResult:
     """Convenience wrapper to parcellate a batch of subjects with resident atlas reuse."""
     with ORGParcellationPipeline(atlas_dir, keep_resident=True, **kwargs) as pipe:
         return pipe.run_batch(
