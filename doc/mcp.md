@@ -224,6 +224,37 @@ The same check over Streamable HTTP followed the [remote GPU setup](#remote-gpu-
   host, and it goes both ways.
 - SIGTERM stopped the server with a clean uvicorn shutdown.
 
+On 2026-12-04 the same HTTP check ran inside the GPU image. That host has no
+Docker and no root access, so the run used [udocker](https://github.com/indigo-dc/udocker)
+to emulate the [Container](#container) steps:
+
+- The base was the published `ghcr.io/xiaji/fast-wma:cu124`, built from the same
+  Dockerfile `gpu` stage with `WMA_EXTRAS=h5` at commit `0b34241`. Later commits
+  change only docs.
+- Inside it, the Dockerfile's install step ran with `[h5,mcp]`, then its build
+  check. The image has Python 3.11.11; the install gave mcp 1.30.0 and h5py 3.16.0.
+- udocker has no network namespace and no `-p` mapping. The server therefore
+  listened on `127.0.0.1` inside the container, with a token passed through
+  `--env-file`, and a client reached it through `ssh -L`.
+- Token refusal (`401`), path refusal, and a job found again by a new client all
+  behaved as in the run above.
+- Two MCP jobs (32.4 s with empty caches, 8.2 s warm) and a plain `wma org` in
+  the container all matched the host `wma org`: 76 tracts with the same fiber
+  and point counts.
+- Peak GPU memory per process was 686 MiB in the container and 678 MiB for the
+  host `wma org`. SIGTERM again gave a clean shutdown.
+
+Not verified: the real `docker build`, Docker's `-p 127.0.0.1:8765:8765`
+mapping, and a listener on `0.0.0.0` with `--allowed-host`.
+
+The run needed two settings that apply to udocker only, not to Docker with the
+NVIDIA Container Toolkit:
+
+- In udocker's fakechroot mode (F3), torch crashed during registration. The run
+  used proot mode (P1).
+- The container's linker cache did not list the host driver's `libcuda.so`, so
+  the run set `TRITON_LIBCUDA_PATH=/usr/lib/x86_64-linux-gnu`.
+
 ## Exit codes
 
 | Code | Meaning |
