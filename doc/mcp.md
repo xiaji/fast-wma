@@ -247,9 +247,14 @@ to emulate the [Container](#container) steps:
 Not verified: the real `docker build`, Docker's `-p 127.0.0.1:8765:8765`
 mapping, and a listener on `0.0.0.0` with `--allowed-host`.
 
-The run needed two settings that apply to udocker only, not to Docker with the
-NVIDIA Container Toolkit:
+The run needed these workarounds, which apply to udocker 1.3.17 only, not to
+Docker with the NVIDIA Container Toolkit:
 
+- `udocker pull` lost the 3.3 GB layer twice on network errors and does not
+  resume. The run downloaded the blobs with a resumable script instead.
+- The image lists the same empty layer three times, and `udocker load` stopped
+  at the second copy. The run used a locally patched udocker that reuses a
+  layer it already has.
 - In udocker's fakechroot mode (F3), torch crashed during registration. The run
   used proot mode (P1).
 - The container's linker cache did not list the host driver's `libcuda.so`, so
