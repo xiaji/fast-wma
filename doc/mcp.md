@@ -359,6 +359,21 @@ amd64 manifest `sha256:217aef3f4aec…`). It used another RTX 3090
 - Peak GPU memory of the server process was 686 MiB, and SIGTERM gave a clean
   shutdown.
 
+The same check then ran on the image from commit `c1d073d`
+(`ghcr.io/xiaji/fast-wma:cu124-c1d073d`, amd64 manifest `sha256:f7887f9a78fa…`),
+on a third RTX 3090 (`CUDA_VISIBLE_DEVICES=2`, `WMA_GPU_MAX_VRAM_GIB=8`):
+
+- The download took about 34 min: the 3.3 GB layer dropped three times and
+  resumed each time. The sandbox build took 138 s and the `[h5,mcp]` install
+  34 s, with the same versions as above.
+- The token, path and reconnect checks behaved as above.
+- Two MCP jobs (44.6 s with empty caches, 7.7 s warm) and a plain `wma org` in
+  the same container (11.9 s) gave the same output: 76 tracts with the same
+  fiber and point counts, and the same filtered, outlier-removed and retained
+  fiber counts as the `85e21a5` run.
+- Peak GPU memory of the server process was 686 MiB, and SIGTERM gave a clean
+  shutdown.
+
 ## Exit codes
 
 | Code | Meaning |
