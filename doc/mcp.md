@@ -125,20 +125,24 @@ export PATH="$HOME/apptainer/usr/bin:$PATH"
 apptainer version
 ```
 
-Build a writable sandbox (about 7 GB) and add the `mcp` extra, as the Docker
-build does with `WMA_EXTRAS=h5,mcp`. Keep Apptainer's cache and temp files on a
-large disk:
+Download the image with [`scripts/oci_fetch.py`](../scripts/oci_fetch.py), which
+resumes after a dropped connection and checks each layer's sha256. Then build a
+writable sandbox (about 7 GB) and add the `mcp` extra, as the Docker build does
+with `WMA_EXTRAS=h5,mcp`. Keep the download and Apptainer's cache and temp files
+on a large disk:
 
 ```shell
+git clone https://github.com/xiaji/fast-wma.git   # check out the commit the image was built from
+# resumable download into an OCI layout dir (public ghcr.io images; needs curl)
+python3 fast-wma/scripts/oci_fetch.py ghcr.io/xiaji/fast-wma:cu124 /scratch/oci-cu124
+
 export APPTAINER_CACHEDIR=/scratch/ap-cache APPTAINER_TMPDIR=/scratch/ap-tmp
-apptainer build --sandbox wma-sb oci:/scratch/oci-cu124   # an OCI layout dir holding one image
+apptainer build --sandbox wma-sb oci:/scratch/oci-cu124   # no :tag after the dir
 # or straight from the registry: docker://ghcr.io/xiaji/fast-wma:cu124
 # On a host with an unstable network (fan93) this failed twice, part way through
 # the 3.3 GB layer: HTTP/2 PROTOCOL_ERROR, then unexpected EOF with HTTP/1.1.
-# Apptainer does not resume a pull. There, download the image into an OCI layout
-# dir with a resumable fetch first, then build from oci:<dir>.
+# Apptainer does not resume a pull, so use scripts/oci_fetch.py there.
 
-git clone https://github.com/xiaji/fast-wma.git   # check out the commit the image was built from
 apptainer exec --cleanenv --containall --writable --bind fast-wma:/tmp/wma-src wma-sb \
   python -m pip install --no-cache-dir '/tmp/wma-src[h5,mcp]'
 ```
