@@ -260,6 +260,25 @@ Docker with the NVIDIA Container Toolkit:
 - The container's linker cache did not list the host driver's `libcuda.so`, so
   the run set `TRITON_LIBCUDA_PATH=/usr/lib/x86_64-linux-gnu`.
 
+The same image then ran under [Apptainer](https://apptainer.org) 1.6.0 (the
+`1.6.0-1~jammy` build, installed without root). This is the usual way to run
+containers on HPC clusters:
+
+- A sandbox was built from the same downloaded OCI image. The Dockerfile's
+  install step with `[h5,mcp]` and its build check then gave the same versions
+  as above.
+- The server ran with `apptainer run --nv --cleanenv --containall`, on
+  `127.0.0.1` behind `ssh -L`, with the token passed through `--env-file`.
+  Apptainer also shares the host network, so this run did not test `-p` either.
+- `--nv` was the only GPU option. None of the udocker workarounds was needed:
+  there was no `TRITON_LIBCUDA_PATH` and no patched runtime.
+- The token, path and reconnect checks behaved as above.
+- Two MCP jobs (26.6 s with empty caches, 6.9 s warm) and a plain `wma org`
+  (`apptainer run ... org`) all matched the host `wma org`: 76 tracts with the
+  same fiber and point counts.
+- Peak GPU memory of the server process was 686 MiB, and SIGTERM gave a clean
+  shutdown.
+
 ## Exit codes
 
 | Code | Meaning |
