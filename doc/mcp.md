@@ -132,7 +132,11 @@ large disk:
 ```shell
 export APPTAINER_CACHEDIR=/scratch/ap-cache APPTAINER_TMPDIR=/scratch/ap-tmp
 apptainer build --sandbox wma-sb oci:/scratch/oci-cu124   # an OCI layout dir holding one image
-# or straight from the registry (not tested here): docker://ghcr.io/xiaji/fast-wma:cu124
+# or straight from the registry: docker://ghcr.io/xiaji/fast-wma:cu124
+# On a host with an unstable network (fan93) this failed twice, part way through
+# the 3.3 GB layer: HTTP/2 PROTOCOL_ERROR, then unexpected EOF with HTTP/1.1.
+# Apptainer does not resume a pull. There, download the image into an OCI layout
+# dir with a resumable fetch first, then build from oci:<dir>.
 
 git clone https://github.com/xiaji/fast-wma.git   # check out the commit the image was built from
 apptainer exec --cleanenv --containall --writable --bind fast-wma:/tmp/wma-src wma-sb \
