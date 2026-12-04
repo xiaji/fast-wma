@@ -62,12 +62,18 @@ class Registry:
     def __init__(self, repo):
         self.repo = repo
 
-    def token(self):
-        r = curl('-f', '-m', '30', f'https://{REGISTRY}/token?scope=repository:{self.repo}:pull')
-        if r.returncode:
-            sys.exit(f'token request failed (curl exit {r.returncode}): '
-                     f'{r.stderr.decode(errors="replace").strip()}')
-        return json.loads(r.stdout)['token']
+    def token(self, tries=10):
+        # ghcr sometimes answers 403 for a while after a dropped transfer: back off and retry.
+        for attempt in range(1, tries + 1):
+            r = curl('-f', '-m', '30',
+                     f'https://{REGISTRY}/token?scope=repository:{self.repo}:pull')
+            if r.returncode == 0:
+                return json.loads(r.stdout)['token']
+            err = r.stderr.decode(errors='replace').strip()
+            log(f'token attempt {attempt}: curl exit {r.returncode}', err[:120])
+            if attempt < tries:
+                time.sleep(min(15 * attempt, 120))
+        sys.exit(f'token request failed {tries} times (curl exit {r.returncode}): {err}')
 
     def manifest(self, ref):
         accept = ', '.join(INDEX_TYPES + MANIFEST_TYPES)
