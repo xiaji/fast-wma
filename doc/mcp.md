@@ -345,6 +345,23 @@ containers on HPC clusters:
 - Peak GPU memory of the server process was 686 MiB, and SIGTERM gave a clean
   shutdown.
 
+Later on 2026-12-04 the Apptainer check ran again, on the image that the Docker
+workflow republished from commit `85e21a5` (`ghcr.io/xiaji/fast-wma:cu124-85e21a5`,
+amd64 manifest `sha256:217aef3f4aec…`). It used another RTX 3090
+(`CUDA_VISIBLE_DEVICES=1`, `WMA_GPU_MAX_VRAM_GIB=8`):
+
+- `scripts/oci_fetch.py` downloaded the 3.5 GB image in about 21 min. The 3.3 GB
+  layer dropped twice and resumed each time.
+- The sandbox build took 169 s and the `[h5,mcp]` install 40 s. The build check
+  gave WMA 0.4.1, torch 2.6.0+cu124, triton 3.2.0, mcp 1.30.0 and h5py 3.16.0.
+- The token, path and reconnect checks behaved as above.
+- Two MCP jobs (52.9 s with empty caches, 7.2 s warm) and a plain `wma org` in
+  the same container (12.3 s) gave the same output: 76 tracts with the same fiber
+  and point counts, and the same filtered (43,170), outlier-removed (16,747) and
+  retained (26,423) fiber counts.
+- Peak GPU memory of the server process was 686 MiB, and SIGTERM gave a clean
+  shutdown.
+
 ## Exit codes
 
 | Code | Meaning |
