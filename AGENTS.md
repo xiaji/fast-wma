@@ -34,6 +34,7 @@ Key fields from `wma doctor --json`:
   - Blackwell / driver `>= 570` (PTX 8.7): `ghcr.io/xiaji/fast-wma:cu128`
   - CPU-only: `ghcr.io/xiaji/fast-wma:cpu`
   - Mount caches at `/tmp/wma-cache` (atlas + Triton + matplotlib caches).
+  - No Docker or root (e.g. HPC): run the GPU image with Apptainer, `--nv --cleanenv --containall`, server on `127.0.0.1` behind `ssh -L` (see [`doc/mcp.md` Apptainer (no root)](doc/mcp.md#apptainer-no-root)).
 
 ## 3. Canonical Invocation Interfaces
 
