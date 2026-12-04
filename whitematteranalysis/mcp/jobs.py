@@ -1,9 +1,8 @@
 """Serial job queue and pipeline cache for the MCP server (no ``mcp`` SDK, no ``torch``).
 
-Implements ``doc/mcp-design.md`` §5.1-§5.5: one worker thread runs the
-parcellation jobs in FIFO order, an output-target table rejects two live
-jobs for the same ``<output_dir>/<case_id>``, an LRU cache keeps
-``ORGParcellationPipeline`` instances, a stdout tee feeds each job's log,
+One worker thread runs parcellation jobs in FIFO order, an output-target table
+rejects two live jobs for the same ``<output_dir>/<case_id>``, an LRU cache
+keeps ``ORGParcellationPipeline`` instances, a stdout tee feeds each job's log,
 and stale ``.staging_<case_id>_<pid>`` directories of dead processes are
 removed before a job starts.
 """

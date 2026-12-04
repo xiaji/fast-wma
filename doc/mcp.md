@@ -6,9 +6,6 @@ tractograms and atlases, queue ORG parcellations and read QC results through
 8 tools. The server is an optional extra: without it, the `wma` CLI and the
 Python SDK are unchanged.
 
-Design notes and the full tool contract (in Chinese) are in
-[`mcp-design.md`](mcp-design.md).
-
 ## Install
 
 The server needs Python 3.10 or later (the package minimum) and the `mcp` extra:

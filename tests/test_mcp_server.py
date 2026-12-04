@@ -1,4 +1,4 @@
-"""Tests for the MCP server support (doc/mcp-design.md §8).
+"""Tests for the MCP server support.
 
 The tests in this module need neither the ``mcp`` SDK nor ``torch``.
 """
