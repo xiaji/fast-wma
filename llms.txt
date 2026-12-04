@@ -23,4 +23,5 @@
 - [doc/command-line-reference.md](doc/command-line-reference.md): Complete argument reference for `bin/` CLI scripts.
 - [doc/bundles.md](doc/bundles.md): Anatomical white matter tract definitions.
 - [doc/mcp.md](doc/mcp.md): MCP server (`wma mcp`, `[mcp]` extra) with 8 tools for AI clients.
+- [doc/mcp.md#apptainer-no-root](doc/mcp.md#apptainer-no-root): Run the GPU image without Docker or root (e.g. HPC) with Apptainer: `--nv --cleanenv --containall`, server on `127.0.0.1` behind `ssh -L`.
 - [NOTICE](NOTICE): Upstream provenance and contributor attribution (`SlicerDMRI/whitematteranalysis`, `NeuroDMRI/whitematteranalysis_gpu`, `xiaji`).
