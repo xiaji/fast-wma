@@ -2,7 +2,8 @@ cff-version: 1.2.0
 title: "Fast-WMA (WhiteMatterAnalysis GPU)"
 message: "If you use this software or the ORG white matter atlas in your research, please cite this repository and the original WhiteMatterAnalysis / ORG atlas publications."
 type: software
-version: "0.4.1"
+version: "0.5.0"
+date-released: "2026-12-05"
 license-url: "https://github.com/xiaji/fast-wma/blob/main/License.txt"
 repository-code: "https://github.com/xiaji/fast-wma"
 keywords:
@@ -20,10 +21,12 @@ authors:
     given-names: Fan
   - family-names: O'Donnell
     given-names: Lauren J.
+  - family-names: Ji
+    given-names: Wenjun
+    alias: xiaji
   - family-names: Li
     given-names: Yijie
     alias: yishengpoxiao
-  - alias: xiaji
 preferred-citation:
   type: article
   title: "An anatomically curated fiber clustering white matter atlas for consistent white matter tract parcellation across the lifespan"
