@@ -5,7 +5,8 @@
 #   --build-arg GPU_BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
 ARG GPU_BASE_IMAGE=pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
 ARG CPU_BASE_IMAGE=python:3.11-slim-bookworm
-ARG WMA_EXTRAS=h5
+# Extras installed into the images: h5 (ITK .h5 transforms) and mcp (`wma mcp` server).
+ARG WMA_EXTRAS=h5,mcp
 
 # -----------------------------------------------------------------------------
 # Lightweight CPU-only image (Slicer-free rigid/nonrigid ORG & vectorized CPU)
@@ -48,7 +49,8 @@ RUN if [ -n "${WMA_EXTRAS}" ]; then \
     && rm -rf /tmp/wma-src
 
 RUN wma --version \
-    && python -c "import vtk, whitematteranalysis as wma; from whitematteranalysis.pipelines import ORGParcellationPipeline; print('WMA', wma.__version__, 'VTK', vtk.vtkVersion.GetVTKVersion())"
+    && python -c "import vtk, whitematteranalysis as wma; from whitematteranalysis.pipelines import ORGParcellationPipeline; print('WMA', wma.__version__, 'VTK', vtk.vtkVersion.GetVTKVersion())" \
+    && case ",${WMA_EXTRAS}," in *,mcp,*) python -c "import importlib.metadata as m, mcp.server.fastmcp; print('mcp', m.version('mcp'))" && wma mcp --help >/dev/null;; esac
 
 WORKDIR /workspace
 RUN chmod 1777 /workspace
@@ -104,7 +106,8 @@ RUN if [ -n "${WMA_EXTRAS}" ]; then \
 
 RUN gcc --version >/dev/null \
     && wma --version \
-    && python -c "import torch, triton, vtk, whitematteranalysis as wma; from whitematteranalysis.pipelines import ORGParcellationPipeline; assert torch.version.cuda, 'CUDA PyTorch build missing'; print('WMA', wma.__version__, 'torch', torch.__version__, 'triton', triton.__version__, 'VTK', vtk.vtkVersion.GetVTKVersion())"
+    && python -c "import torch, triton, vtk, whitematteranalysis as wma; from whitematteranalysis.pipelines import ORGParcellationPipeline; assert torch.version.cuda, 'CUDA PyTorch build missing'; print('WMA', wma.__version__, 'torch', torch.__version__, 'triton', triton.__version__, 'VTK', vtk.vtkVersion.GetVTKVersion())" \
+    && case ",${WMA_EXTRAS}," in *,mcp,*) python -c "import importlib.metadata as m, mcp.server.fastmcp; print('mcp', m.version('mcp'))" && wma mcp --help >/dev/null;; esac
 
 WORKDIR /workspace
 RUN chmod 1777 /workspace

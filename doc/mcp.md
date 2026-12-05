@@ -82,10 +82,13 @@ them again with `wma_list_jobs`.
 
 ### Container
 
-The published images do not include the `mcp` extra. Build one:
+The published images include the `mcp` extra: the Dockerfile's default is
+`WMA_EXTRAS=h5,mcp`. An image built before that default has only `h5`; there
+`docker run --rm ghcr.io/xiaji/fast-wma:cu124 mcp --help` exits with code 1 and
+an install hint. To build an image yourself:
 
 ```shell
-docker build --target gpu --build-arg WMA_EXTRAS=h5,mcp -t fast-wma-mcp:cu124 .
+docker build --target gpu -t fast-wma:cu124 .   # WMA_EXTRAS=h5,mcp by default
 ```
 
 Inside a container the server must listen on `0.0.0.0` (the container's own
@@ -97,7 +100,7 @@ allowed roots (see [Security](#security)):
 docker run --rm --gpus all -p 127.0.0.1:8765:8765 \
   -e WMA_MCP_AUTH_TOKEN -e WMA_ATLAS_CACHE=/tmp/wma-cache -e TRITON_CACHE_DIR=/tmp/wma-cache/triton \
   -v /data:/data:ro -v /out:/out -v /atlas:/atlas:ro -v wma-cache:/tmp/wma-cache \
-  fast-wma-mcp:cu124 mcp --transport streamable-http --host 0.0.0.0 --port 8765 \
+  ghcr.io/xiaji/fast-wma:cu124 mcp --transport streamable-http --host 0.0.0.0 --port 8765 \
     --allowed-root /data --allowed-root /out --allowed-root /atlas \
     --allowed-host '127.0.0.1:*' --allowed-host 'localhost:*'
 ```
@@ -124,9 +127,9 @@ apptainer version
 
 Download the image with [`scripts/oci_fetch.py`](../scripts/oci_fetch.py), which
 resumes after a dropped connection and checks each layer's sha256. Then build a
-writable sandbox (about 7 GB) and add the `mcp` extra, as the Docker build does
-with `WMA_EXTRAS=h5,mcp`. Keep the download and Apptainer's cache and temp files
-on a large disk:
+sandbox (about 7 GB). An image without the `mcp` extra (see [Container](#container))
+needs it added to the sandbox, as the last command below does. Keep the download
+and Apptainer's cache and temp files on a large disk:
 
 ```shell
 git clone https://github.com/xiaji/fast-wma.git   # check out the commit the image was built from
@@ -140,6 +143,7 @@ apptainer build --sandbox wma-sb oci:/scratch/oci-cu124   # no :tag after the di
 # the 3.3 GB layer: HTTP/2 PROTOCOL_ERROR, then unexpected EOF with HTTP/1.1.
 # Apptainer does not resume a pull, so use scripts/oci_fetch.py there.
 
+# only for an image without the mcp extra
 apptainer exec --cleanenv --containall --writable --bind fast-wma:/tmp/wma-src wma-sb \
   python -m pip install --no-cache-dir '/tmp/wma-src[h5,mcp]'
 ```
@@ -381,3 +385,23 @@ on a third RTX 3090 (`CUDA_VISIBLE_DEVICES=2`, `WMA_GPU_MAX_VRAM_GIB=8`):
 | `0` | Normal shutdown (end of stdio input; Ctrl-C or SIGTERM in HTTP mode), or `--help`. In stdio mode the client stops the server by closing stdin; SIGTERM ends the process at once (exit status 143), and Ctrl-C waits for the next input line |
 | `1` | The `mcp` package is missing (the message shows the install command) |
 | `2` | Invalid option or failed startup check (for example a non-loopback HTTP server without a token) |
+
+## Not done yet
+
+The server runs one subject per job. Open items, in planned order:
+
+- `wma_cancel_job` for queued jobs, and `wma_clear_pipeline_cache` to free GPU
+  memory on a shared GPU.
+- Read-only tools: `wma_list_atlas_tracts` (tract names per atlas family),
+  `wma_inspect_transform` (type of an ITK `.tfm`/`.h5` file and whether pure-Python
+  hardening supports it) and `wma_compare_qc` (compare several `qc_summary.json`).
+- Progress notifications for the job stages: registration, clustering, outlier
+  removal, output.
+- `wma_parcellate_batch` (wraps `ORGParcellationPipeline.run_batch()`) and
+  `wma_harden_transform` (wraps `wma harden --pure-python`).
+- A job table that survives a restart, and per-run overrides in
+  `ORGParcellationPipeline.run()` (`jobs`, `verbose`, `keep_intermediates`), so that
+  the pipeline cache key needs only the atlas.
+- Not tested: the GPU image under Docker with the NVIDIA Container Toolkit. The GPU
+  image ran under udocker and Apptainer; the Docker check in CI uses the CPU image.
+- Not planned: OAuth or multi-user access, and Slurm or Kubernetes scheduling.
