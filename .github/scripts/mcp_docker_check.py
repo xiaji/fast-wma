@@ -6,7 +6,8 @@ The token goes to the container through a mode-600 --env-file, never on a comman
 
 A. The documented setup (doc/mcp.md, Container): -p 127.0.0.1:8765:8765, server on
    0.0.0.0 inside the container, --allowed-host '127.0.0.1:*' 'localhost:*'.
-   401 without and with a wrong token; initialize and the tools; wma_doctor;
+   401 without and with a wrong token; initialize and the tools; wma_doctor (with
+   the image's job store);
    wma_list_tractograms inside the root; a path outside the roots refused; a wrong
    Host header (421) and a browser Origin (403) refused; `docker stop` (SIGTERM to
    PID 1) ends with exit code 0 and a clean uvicorn shutdown.
@@ -123,6 +124,9 @@ def part_a(image, token, env_file, data_dir):
     srv = rep['doctor'].get('mcp_server') or {}
     expect(srv.get('transport') == 'streamable-http' and srv.get('allowed_roots') == 1,
            f'A: wma_doctor mcp_server block {srv}')
+    store = srv.get('job_store') or {}
+    expect(store.get('path') == '/tmp/wma-cache/mcp-jobs.json' and store.get('persistent') is True,
+           f'A: job store from the image ENV is persistent: {store}')
     names = [f.get('filename') for f in rep['listing'].get('files', [])]
     expect(names == ['sub-01.vtk'], f'A: wma_list_tractograms /data -> {names}')
     err = rep['outside'].get('__error__', 'NOT REFUSED')

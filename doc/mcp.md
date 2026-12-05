@@ -172,10 +172,10 @@ ssh -N -L 8765:127.0.0.1:8765 user@gpu-host
 `--nv` binds the host's NVIDIA driver libraries; no other GPU setting was
 needed. SIGTERM stops the server with a clean shutdown.
 
-The default job store is in the container's home directory, so it is lost with
-the container. To keep the job table across restarts, put it on a bound
-directory, for example `--env WMA_MCP_JOB_STORE=/tmp/wma-cache/mcp-jobs.json`
-with the cache bind above (Docker: `-e` and the `/tmp/wma-cache` volume).
+The images set `WMA_MCP_JOB_STORE=/tmp/wma-cache/mcp-jobs.json`, so the job
+table is kept across restarts when `/tmp/wma-cache` is bound (as above) or is a
+Docker volume. Without that, it is lost with the container. `wma_doctor` shows
+`mcp_server.job_store.persistent`.
 
 ## Tools
 
@@ -365,7 +365,7 @@ are checked against the allowed roots and fixed at submit time.
 | `--no-xvfb` | — | off |
 | `--max-cached-pipelines N` | `WMA_MCP_MAX_CACHED_PIPELINES` | `1` |
 | `--max-jobs N` | `WMA_MCP_MAX_JOBS` | `100` |
-| `--job-store PATH` | `WMA_MCP_JOB_STORE` | `$XDG_STATE_HOME/wma/mcp-jobs.json`, else `~/.local/state/wma/mcp-jobs.json` |
+| `--job-store PATH` | `WMA_MCP_JOB_STORE` | `$XDG_STATE_HOME/wma/mcp-jobs.json`, else `~/.local/state/wma/mcp-jobs.json` (images: `/tmp/wma-cache/mcp-jobs.json`) |
 | `--no-job-store` | `WMA_MCP_JOB_STORE=off` | off (the store is used) |
 | `--no-staging-cleanup` | — | off |
 

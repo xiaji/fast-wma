@@ -24,6 +24,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     WMA_ATLAS_CACHE=/tmp/wma-cache/atlas \
+    WMA_MCP_JOB_STORE=/tmp/wma-cache/mcp-jobs.json \
     MPLCONFIGDIR=/tmp/wma-cache/mpl
 
 # Minimal shared libraries required by headless PyPI VTK wheels on slim Linux.
@@ -78,6 +79,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     WMA_ATLAS_CACHE=/tmp/wma-cache/atlas \
     TRITON_CACHE_DIR=/tmp/wma-cache/triton \
+    WMA_MCP_JOB_STORE=/tmp/wma-cache/mcp-jobs.json \
     MPLCONFIGDIR=/tmp/wma-cache/mpl
 
 # Minimal C toolchain for Triton JIT compilation plus headless VTK shared libs.
