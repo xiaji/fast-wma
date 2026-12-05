@@ -206,7 +206,8 @@ class ProtocolTests(unittest.TestCase):
         import inspect
         srv = self._server()
         tools = {t.name: t for t in anyio.run(srv.list_tools)}
-        self.assertEqual(sorted(tools), sorted(READ_ONLY_TOOLS + ('wma_parcellate_subject',)))
+        self.assertEqual(sorted(tools), sorted(READ_ONLY_TOOLS + (
+            'wma_parcellate_subject', 'wma_cancel_job', 'wma_clear_pipeline_cache')))
         for name, tool in tools.items():
             with self.subTest(name):
                 self.assertTrue(inspect.iscoroutinefunction(srv._tool_manager.get_tool(name).fn))
@@ -220,6 +221,12 @@ class ProtocolTests(unittest.TestCase):
                          ['atlas_dir', 'input_file', 'output_dir'])
         self.assertNotIn('atomic_publish', submit.inputSchema['properties'])
         self.assertNotIn('slicer', submit.inputSchema['properties'])
+        cancel, clear = tools['wma_cancel_job'], tools['wma_clear_pipeline_cache']
+        self.assertEqual(cancel.inputSchema['required'], ['job_id'])
+        self.assertTrue(cancel.annotations.destructiveHint)
+        self.assertFalse(clear.annotations.destructiveHint)
+        self.assertTrue(cancel.annotations.idempotentHint and clear.annotations.idempotentHint)
+        self.assertIn('cancelled', tools['wma_list_jobs'].inputSchema['properties']['status']['enum'])
 
     def test_all_tools_end_to_end(self):
         out = self.root / 'out-e2e'
@@ -240,6 +247,8 @@ class ProtocolTests(unittest.TestCase):
                                            job_id=r['submit']['job_id'], include_tracts=True)
             r['qc'] = await self._call(session, 'wma_read_qc', path=str(self.root / 'qc' / 'sub-00'),
                                        nonempty_only=True)
+            r['cancel'] = await self._call(session, 'wma_cancel_job', job_id=r['submit']['job_id'])
+            r['clear'] = await self._call(session, 'wma_clear_pipeline_cache')
             outside = await session.call_tool('wma_list_tractograms', {'directory': '/'})
             r['outside_error'] = outside.isError
             return r
@@ -254,6 +263,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(r['jobs']['jobs'][0]['job_id'], r['submit']['job_id'])
         self.assertIn('T_AF_left', r['status']['result']['qc_summary']['tracts'])
         self.assertEqual(list(r['qc']['tracts']), ['T_AF_left'])
+        self.assertEqual((r['cancel']['cancelled'], r['cancel']['status']), (False, 'succeeded'))
+        self.assertEqual(r['clear']['closed_pipelines'], 1)
         self.assertTrue(r['outside_error'])
 
     def test_event_loop_stays_responsive_while_waiting(self):

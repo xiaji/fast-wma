@@ -32,7 +32,9 @@ _INSTRUCTIONS = (
     'Tools for white matter tractography parcellation with fast-wma. Paths are '
     'server-side and must lie inside the allowed roots. Typical flow: wma_doctor, '
     'wma_detect_atlas, wma_list_tractograms, wma_inspect_tractogram, then '
-    'wma_parcellate_subject (async) and wma_job_status / wma_read_qc.')
+    'wma_parcellate_subject (async) and wma_job_status / wma_read_qc. '
+    'wma_cancel_job cancels a queued job; wma_clear_pipeline_cache frees the GPU '
+    'memory of cached pipelines.')
 
 
 class StartupError(Exception):
@@ -166,7 +168,7 @@ def transport_security(cfg):
 
 
 def create_server(cfg, manager, policy):
-    """Build the FastMCP instance with the eight tools (§4)."""
+    """Build the FastMCP instance with its ten tools (§4, plus cancel and cache clear)."""
     import anyio
     from mcp.server.fastmcp import FastMCP
     from mcp.types import ToolAnnotations
@@ -177,6 +179,11 @@ def create_server(cfg, manager, policy):
     read_only = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
     submit_hint = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                   idempotentHint=False, openWorldHint=False)
+    # Cancelling drops a queued request; clearing the cache loses no data.
+    cancel_hint = ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+                                  idempotentHint=True, openWorldHint=False)
+    clear_hint = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                 idempotentHint=True, openWorldHint=False)
     server_info = {
         'transport': cfg.transport,
         'allowed_roots': len(policy.allowed_roots),
@@ -253,10 +260,22 @@ def create_server(cfg, manager, policy):
         return manager.status(job_id, include_tracts=include_tracts,
                               tail_log_lines=tail_log_lines)
 
-    async def wma_list_jobs(status: Literal['all', 'queued', 'running', 'succeeded', 'failed'] = 'all',
+    async def wma_list_jobs(status: Literal['all', 'queued', 'running', 'succeeded', 'failed',
+                                            'cancelled'] = 'all',
                             limit: int = 20) -> Dict[str, Any]:
         """List queued, running and recent jobs of this server process, newest first."""
         return manager.list_jobs(status=status, limit=limit)
+
+    async def wma_cancel_job(job_id: str) -> Dict[str, Any]:
+        """Cancel a queued job: it will not run, and its output target is free again.
+        A running or finished job is left as it is (cancelled=false, with the reason)."""
+        return manager.cancel(job_id)
+
+    async def wma_clear_pipeline_cache() -> Dict[str, Any]:
+        """Close the cached pipelines to free their GPU memory (atlas tensors) on a shared
+        GPU. A running job keeps its pipeline until it ends; then that pipeline is closed
+        too. The next job loads its atlas again."""
+        return await in_thread(manager.clear_pipeline_cache)
 
     async def wma_read_qc(path: str, tract_filter: Optional[str] = None,
                           nonempty_only: bool = False,
@@ -270,6 +289,8 @@ def create_server(cfg, manager, policy):
                wma_job_status, wma_list_jobs, wma_read_qc):
         server.add_tool(fn, annotations=read_only)
     server.add_tool(wma_parcellate_subject, annotations=submit_hint)
+    server.add_tool(wma_cancel_job, annotations=cancel_hint)
+    server.add_tool(wma_clear_pipeline_cache, annotations=clear_hint)
     return server
 
 

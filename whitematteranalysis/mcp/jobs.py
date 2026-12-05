@@ -1,10 +1,11 @@
 """Serial job queue and pipeline cache for the MCP server (no ``mcp`` SDK, no ``torch``).
 
 One worker thread runs parcellation jobs in FIFO order, an output-target table
-rejects two live jobs for the same ``<output_dir>/<case_id>``, an LRU cache
-keeps ``ORGParcellationPipeline`` instances, a stdout tee feeds each job's log,
-and stale ``.staging_<case_id>_<pid>`` directories of dead processes are
-removed before a job starts.
+rejects two live jobs for the same ``<output_dir>/<case_id>``, a queued job can
+be cancelled, an LRU cache keeps ``ORGParcellationPipeline`` instances (and can
+be cleared to free GPU memory), a stdout tee feeds each job's log, and stale
+``.staging_<case_id>_<pid>`` directories of dead processes are removed before a
+job starts.
 """
 
 import collections
@@ -23,7 +24,7 @@ from .core import TRACTOGRAPHY_SUFFIXES
 
 ATLAS_FAMILIES = ('auto', 'org', 'east-west', 'naba')
 REG_MODES = ('rig', 'nonrig')
-JOB_STATUSES = ('queued', 'running', 'succeeded', 'failed')
+JOB_STATUSES = ('queued', 'running', 'succeeded', 'failed', 'cancelled')
 WAIT_TIMEOUT_MAX_S = 600.0
 TAIL_LOG_MAX = 200
 LIST_JOBS_MAX = 100
@@ -165,6 +166,9 @@ class PipelineCache(object):
         # from another thread never closes the pipeline in use.
         self._lock = threading.Lock()
         self._closed = False
+        # clear() bumps this; a pipeline taken out under an older generation is
+        # closed after its run instead of going back into the cache.
+        self._generation = 0
 
     def __len__(self):
         return len(self._items)
@@ -180,6 +184,7 @@ class PipelineCache(object):
         """Run one subject with a cached (or new) pipeline and return its result."""
         key = pipeline_key(spec)
         with self._lock:
+            generation = self._generation
             pipe = self._items.pop(key, None)
             stale = []
             if pipe is None:
@@ -200,19 +205,30 @@ class PipelineCache(object):
             raise
         finally:
             with self._lock:
-                keep = keep and not self._closed
+                keep = keep and not self._closed and generation == self._generation
                 if keep:
                     self._items[key] = pipe
             if not keep:
                 self._close(pipe)
 
-    def close_all(self):
+    def clear(self):
+        """Close the cached pipelines and return how many were closed.
+
+        A pipeline in use by a running job is closed when that run ends. The
+        cache stays open: the next job builds a new pipeline.
+        """
         with self._lock:
-            self._closed = True
+            self._generation += 1
             pipes = list(self._items.values())
             self._items.clear()
         for pipe in pipes:
             self._close(pipe)
+        return len(pipes)
+
+    def close_all(self):
+        with self._lock:
+            self._closed = True
+        self.clear()
 
     @staticmethod
     def _close(pipe):
@@ -377,6 +393,40 @@ class JobManager(object):
                 'jobs': [self._summary(j) for j in jobs[:limit]],
             }
 
+    def cancel(self, job_id):
+        """Cancel a queued job. A running or finished job is left as it is."""
+        with self._lock:
+            self._ensure_worker()
+            job = self._get(job_id)
+            previous = job.status
+            if previous == 'queued':
+                job.log.append('[wma-mcp] cancelled while queued')
+                self._finish(job, status='cancelled')
+                message = 'The queued job was cancelled; its output target is free again.'
+            elif previous == 'running':
+                message = ('The job is running and cannot be cancelled; only queued jobs '
+                           'can. It runs to the end, or until the server stops.')
+            else:
+                message = f'The job already ended ({previous}).'
+            return {
+                'job_id': job.job_id,
+                'cancelled': previous == 'queued',
+                'previous_status': previous,
+                'status': job.status,
+                'message': message,
+            }
+
+    def clear_pipeline_cache(self):
+        """Close the cached pipelines to free their GPU and host memory."""
+        with self._lock:
+            current = self._current
+        closed = self._cache.clear()
+        return {
+            'closed_pipelines': closed,
+            'running_job_id': current.job_id if current is not None else None,
+            'running_job_pipeline_closed_after_run': current is not None,
+        }
+
     def append_log(self, text):
         """Add captured output to the running job's log (used by LogTee)."""
         job = self._current
@@ -447,10 +497,10 @@ class JobManager(object):
             del self._jobs[job_id]
             excess -= 1
 
-    def _finish(self, job, result=None, error=None):
+    def _finish(self, job, result=None, error=None, status=None):
         job.result = result
         job.error = error
-        job.status = 'failed' if error else 'succeeded'
+        job.status = status or ('failed' if error else 'succeeded')
         job.finished_at = _now()
         if job._t_start is not None:
             job._t_end = time.monotonic()
@@ -476,7 +526,7 @@ class JobManager(object):
             if job is None:
                 return
             with self._lock:
-                if job.done.is_set():  # failed at shutdown while queued
+                if job.done.is_set():  # cancelled, or failed at shutdown, while queued
                     continue
                 job.status = 'running'
                 job.started_at = _now()

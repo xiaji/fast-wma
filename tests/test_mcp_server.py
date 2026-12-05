@@ -577,6 +577,78 @@ class JobManagerTests(_TmpDirCase):
             with self.assertRaises(ValueError):
                 self.mgr.list_jobs(**bad)
 
+    def test_cancel_only_queued_jobs(self):
+        started, release = self._blocker('sub-01')
+        ran = []
+        self.reg.actions['sub-02'] = lambda: ran.append('sub-02')
+        running = self.mgr.submit(self._spec('sub-01'))['job_id']
+        queued = self.mgr.submit(self._spec('sub-02'))['job_id']
+        last = self.mgr.submit(self._spec('sub-03'))['job_id']
+        self.assertTrue(started.wait(10))
+        self.assertEqual(self.mgr.status(last)['queue_position'], 2)
+
+        res = self.mgr.cancel(queued)
+        self.assertEqual((res['cancelled'], res['previous_status'], res['status']),
+                         (True, 'queued', 'cancelled'))
+        status = self.mgr.status(queued)
+        self.assertEqual((status['status'], status['error'], status['result']),
+                         ('cancelled', None, None))
+        self.assertIsNotNone(status['finished_at'])
+        self.assertIsNone(status['started_at'])
+        self.assertTrue(self.mgr.is_done(queued))
+        self.assertEqual(self.mgr.status(last)['queue_position'], 1)
+        # A second cancel changes nothing; a running job is not cancelled.
+        again = self.mgr.cancel(queued)
+        self.assertEqual((again['cancelled'], again['status']), (False, 'cancelled'))
+        busy = self.mgr.cancel(running)
+        self.assertEqual((busy['cancelled'], busy['status']), (False, 'running'))
+        self.assertIn('only queued jobs', busy['message'])
+        # The cancelled job's output target is free for a new job.
+        resubmitted = self.mgr.submit(self._spec('sub-02'))['job_id']
+        self.assertEqual([j['job_id'] for j in self.mgr.list_jobs(status='cancelled')['jobs']],
+                         [queued])
+
+        release.set()
+        for job_id in (running, last, resubmitted):
+            self.assertTrue(self.mgr.wait(job_id, 30))
+            self.assertEqual(self.mgr.status(job_id)['status'], 'succeeded')
+        self.assertEqual(ran, ['sub-02'])  # only the resubmitted job ran
+        self.assertEqual(self.mgr.status(queued)['status'], 'cancelled')
+        done = self.mgr.cancel(running)
+        self.assertEqual((done['cancelled'], done['status']), (False, 'succeeded'))
+        with self.assertRaises(KeyError):
+            self.mgr.cancel('wma-unknown')
+
+    def test_clear_pipeline_cache(self):
+        self._run('sub-01')
+        first = self.reg.built[0]
+        res = self.mgr.clear_pipeline_cache()
+        self.assertEqual(res, {'closed_pipelines': 1, 'running_job_id': None,
+                               'running_job_pipeline_closed_after_run': False})
+        self.assertTrue(first.closed)
+        self.assertEqual(self.mgr.clear_pipeline_cache()['closed_pipelines'], 0)
+        self._run('sub-02')
+        self.assertEqual(len(self.reg.built), 2)  # rebuilt after the clear
+        second = self.reg.built[1]
+        self.assertFalse(second.closed)
+
+        # A pipeline in use is closed when its job ends, not put back in the cache.
+        started, release = self._blocker('sub-03')
+        job_id = self.mgr.submit(self._spec('sub-03'))['job_id']
+        self.assertTrue(started.wait(10))
+        res = self.mgr.clear_pipeline_cache()
+        self.assertEqual(res, {'closed_pipelines': 0, 'running_job_id': job_id,
+                               'running_job_pipeline_closed_after_run': True})
+        self.assertFalse(second.closed)
+        release.set()
+        self.assertTrue(self.mgr.wait(job_id, 30))
+        self.assertEqual(self.mgr.status(job_id)['status'], 'succeeded')
+        self.assertTrue(second.closed)
+        self.assertEqual(len(self.mgr._cache), 0)
+        self._run('sub-01', case_id='again')
+        self.assertEqual(len(self.reg.built), 3)
+        self.assertEqual(len(self.mgr._cache), 1)  # the cache still works
+
     def test_wait_timeout_does_not_cancel(self):
         started, release = self._blocker('sub-01')
         job_id = self.mgr.submit(self._spec())['job_id']

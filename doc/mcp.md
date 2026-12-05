@@ -3,7 +3,7 @@
 `wma mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server.
 AI clients (Claude Desktop, Claude Code, Cursor and others) can then inspect
 tractograms and atlases, queue ORG parcellations and read QC results through
-8 tools. The server is an optional extra: without it, the `wma` CLI and the
+10 tools. The server is an optional extra: without it, the `wma` CLI and the
 Python SDK are unchanged.
 
 ## Install
@@ -184,6 +184,8 @@ needed. SIGTERM stops the server with a clean shutdown.
 | `wma_job_status` | read-only | Status, timings, log tail and, when finished, the QC summary of one job |
 | `wma_list_jobs` | read-only | Queued, running and recent jobs of this server process |
 | `wma_read_qc` | read-only | Reads a subject `qc_summary.json` or a `batch_qc_summary.json` (file or its directory), with tract filters |
+| `wma_cancel_job` | changes a job | Cancels a queued job: it does not run, and its output target is free again. A running or finished job is left as it is; the reply has `cancelled: false` and the reason |
+| `wma_clear_pipeline_cache` | frees memory | Closes the cached pipelines to free their GPU memory on a shared GPU. A running job keeps its pipeline until it ends; then that pipeline is closed too. The next job loads its atlas again |
 
 `wma_parcellate_subject` takes the same settings as `parcellate_subject()` in the
 SDK: `atlas_family`, `reg_mode`, `fiber_length`, `jobs`, `gpu`, `gpu_float32`,
@@ -198,12 +200,13 @@ refused at submit time.
   tools answer at once, also while a job runs.
 - The server keeps one `ORGParcellationPipeline` per atlas and settings
   (`--max-cached-pipelines`, default 1), so the atlas and GPU tensors load once.
+  `wma_clear_pipeline_cache` closes them when another user needs the GPU memory.
 - The job table is in memory (`--max-jobs`, default 100 records). It is lost when
   the server stops. The outputs and `qc_summary.json` stay on disk; read them with
   `wma_read_qc`.
-- There is no cancel tool. On shutdown (end of stdio input; Ctrl-C or SIGTERM in
-  HTTP mode) the server fails queued
-  jobs and closes cached pipelines. A job cut off by the shutdown leaves its
+- `wma_cancel_job` cancels a queued job (status `cancelled`). A running job cannot
+  be stopped: it runs to the end. On shutdown (end of stdio input; Ctrl-C or
+  SIGTERM in HTTP mode) the server fails queued jobs and closes cached pipelines. A job cut off by the shutdown leaves its
   `.staging_*` directory; the next job for the same case removes it.
 - Before a job starts, the server removes `.staging_<case_id>_<pid>` directories of
   the same case whose process no longer exists. This check uses process IDs, so it
@@ -423,8 +426,6 @@ commit `644dde2` (`ghcr.io/xiaji/fast-wma:cu124-644dde2`, amd64 manifest
 
 The server runs one subject per job. Open items, in planned order:
 
-- `wma_cancel_job` for queued jobs, and `wma_clear_pipeline_cache` to free GPU
-  memory on a shared GPU.
 - Read-only tools: `wma_list_atlas_tracts` (tract names per atlas family),
   `wma_inspect_transform` (type of an ITK `.tfm`/`.h5` file and whether pure-Python
   hardening supports it) and `wma_compare_qc` (compare several `qc_summary.json`).
@@ -437,4 +438,5 @@ The server runs one subject per job. Open items, in planned order:
   the pipeline cache key needs only the atlas.
 - Not tested: the GPU image under Docker with the NVIDIA Container Toolkit. The GPU
   image ran under udocker and Apptainer; the Docker check in CI uses the CPU image.
+- Cancelling a running job. The pipeline has no stop point between its stages.
 - Not planned: OAuth or multi-user access, and Slurm or Kubernetes scheduling.
