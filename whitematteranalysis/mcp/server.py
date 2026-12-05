@@ -18,7 +18,7 @@ import signal
 import sys
 from typing import Any, Dict, List, Literal, Optional
 
-from . import core, jobs
+from . import core, job_store, jobs
 
 SERVER_NAME = 'fast-wma'
 TRANSPORTS = ('stdio', 'streamable-http')
@@ -60,6 +60,24 @@ def _env_int(name, default):
         raise StartupError(f'{name} must be an integer, got {raw!r}')
 
 
+def _job_store_path(cfg):
+    """The job-store path, or None for no store (--no-job-store or ``off``)."""
+    if cfg.no_job_store:
+        return None
+    raw = cfg.job_store if cfg.job_store is not None else os.environ.get('WMA_MCP_JOB_STORE', '')
+    raw = raw.strip()
+    if raw.lower() in job_store.DISABLED_VALUES:
+        return None
+    if raw:
+        return raw
+    try:
+        return str(job_store.default_store_path())
+    except (RuntimeError, KeyError, OSError) as exc:  # no home directory
+        print(f'wma mcp: warning: no default job store ({exc}); jobs are kept in memory only',
+              file=sys.stderr)
+        return None
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog='wma mcp',
@@ -86,7 +104,13 @@ def build_parser():
     p.add_argument('--max-cached-pipelines', type=int, default=None,
                    help='Resident ORGParcellationPipeline instances (default 1; 0 = none)')
     p.add_argument('--max-jobs', type=int, default=None,
-                   help='Job records kept in memory (default 100)')
+                   help='Job records kept (default 100)')
+    p.add_argument('--job-store', default=None, metavar='PATH',
+                   help='File that keeps the job table across restarts (env WMA_MCP_JOB_STORE; '
+                        'default $XDG_STATE_HOME/wma/mcp-jobs.json or '
+                        '~/.local/state/wma/mcp-jobs.json)')
+    p.add_argument('--no-job-store', action='store_true',
+                   help='Keep the job table in memory only (same as WMA_MCP_JOB_STORE=off)')
     p.add_argument('--no-staging-cleanup', action='store_true',
                    help='Do not remove stale .staging_* directories of dead processes '
                         '(use when output_dir is on a filesystem shared by several hosts)')
@@ -101,6 +125,7 @@ def parse_config(argv):
         cfg.max_cached_pipelines = _env_int('WMA_MCP_MAX_CACHED_PIPELINES', 1)
     if cfg.max_jobs is None:
         cfg.max_jobs = _env_int('WMA_MCP_MAX_JOBS', 100)
+    cfg.job_store = _job_store_path(cfg)
     if cfg.allowed_root is None:
         cfg.allowed_root = _env_list('WMA_MCP_ALLOWED_ROOTS', os.pathsep)
     if cfg.allowed_host is None:
@@ -194,6 +219,7 @@ def create_server(cfg, manager, policy):
         'allowed_roots': len(policy.allowed_roots),
         'max_cached_pipelines': manager.max_cached_pipelines,
         'staging_cleanup': manager.staging_cleanup,
+        'job_store': dict(manager.store_info),
     }
 
     jobs_mod = jobs  # wma_parcellate_subject has a `jobs` parameter
@@ -503,7 +529,8 @@ def main(argv=None):
     manager = jobs.JobManager(max_cached_pipelines=cfg.max_cached_pipelines,
                               max_jobs=cfg.max_jobs,
                               staging_cleanup=not cfg.no_staging_cleanup,
-                              slicer=cfg.slicer, no_xvfb=cfg.no_xvfb)
+                              slicer=cfg.slicer, no_xvfb=cfg.no_xvfb,
+                              job_store=cfg.job_store)
     sys.stdout = sys.stderr = jobs.LogTee(real_stderr, manager)
     atexit.register(manager.shutdown)
     if cfg.transport == 'streamable-http':

@@ -4,7 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dc_replace
 import gc
 import glob
 import json
@@ -464,11 +464,24 @@ def _dispatch_cluster_workers(atlas_cluster_paths, backend, workers, worker_fn):
             worker_fn(c_idx, ca_path)
 
 
+def _store_reference(ref_cache, key, loaded):
+    """Keep ``loaded`` under ``key`` (first writer wins). A run with another outlier
+    sigma drops the reference sets of the previous sigma, so a resident pipeline
+    holds one set per device, not one per sigma it has seen."""
+    for stale in [k for k in ref_cache if k[1] != key[1]]:
+        del ref_cache[stale]
+    return ref_cache.setdefault(key, loaded)
+
+
 def _load_cluster_reference(ca_path, sigmasq, distance_method, atlas_bilateral,
                             backend, device=None, ref_cache=None, ref_lock=None):
     if ref_cache is not None:
         f32 = bool(wma.gpu.float32_enabled()) if backend == 'gpu' else False
-        key = (ca_path, float(sigmasq), str(distance_method), bool(atlas_bilateral), str(backend), f32)
+        # The device the tensors live on, resolved as load_reference does: one
+        # pipeline can run with different jobs (cluster-to-device mapping) or devices.
+        dev = str(device if device is not None else wma.gpu.get_device()) if backend == 'gpu' else None
+        key = (ca_path, float(sigmasq), str(distance_method), bool(atlas_bilateral), str(backend),
+               f32, dev)
         if ref_lock is not None:
             with ref_lock:
                 cached = ref_cache.get(key)
@@ -480,10 +493,8 @@ def _load_cluster_reference(ca_path, sigmasq, distance_method, atlas_bilateral,
             ca_path, sigmasq, distance_method, atlas_bilateral, backend, device=device)
         if ref_lock is not None:
             with ref_lock:
-                ref_cache.setdefault(key, loaded)
-                return ref_cache[key]
-        ref_cache[key] = loaded
-        return loaded
+                return _store_reference(ref_cache, key, loaded)
+        return _store_reference(ref_cache, key, loaded)
     return load_reference(
         ca_path, sigmasq, distance_method, atlas_bilateral, backend, device=device)
 
@@ -1956,6 +1967,16 @@ class ORGParcellationPipeline:
         if self._closed:
             raise RuntimeError('ORGParcellationPipeline is closed')
 
+    def _run_config(self, overrides):
+        """Return ``(config, workers)`` for one run: ``self.config`` with the
+        non-None ``overrides`` replaced. ``self.config`` itself is not changed."""
+        changes = {name: value for name, value in overrides.items() if value is not None}
+        if not changes:
+            return self.config, self._workers
+        cfg = _dc_replace(self.config, **changes)  # runs ORGConfig's checks again
+        workers = _effective_workers(cfg.jobs) if 'jobs' in changes else self._workers
+        return cfg, workers
+
     def run(
         self,
         input_file: PathLikeStr,
@@ -1964,14 +1985,33 @@ class ORGParcellationPipeline:
         case_id: Optional[str] = None,
         transform: Optional[PathLikeStr] = None,
         progress: Optional[Callable[[str], None]] = None,
+        jobs: Optional[int] = None,
+        verbose: Optional[bool] = None,
+        keep_intermediates: Optional[KeepIntermediates] = None,
+        reg_mode: Optional[RegMode] = None,
+        fiber_length: Optional[float] = None,
+        fiber_length_max: Optional[float] = None,
+        outlier_std: Optional[float] = None,
+        outlier_sigma: Optional[float] = None,
     ) -> SubjectResult:
         """Run parcellation on a single subject tractogram (``.vtp`` or ``.vtk``).
 
         ``progress``, if given, is called with each name in ``PIPELINE_STAGES``
         as that stage starts, on the calling thread. An exception it raises is
         printed and ignored.
+
+        ``jobs``, ``verbose``, ``keep_intermediates``, ``reg_mode``,
+        ``fiber_length``, ``fiber_length_max``, ``outlier_std`` and
+        ``outlier_sigma`` override the pipeline's setting for this run only
+        (``None`` keeps it). The resident atlas is reused either way; a run
+        with another ``outlier_sigma`` than the last reloads the outlier references.
+        GPU settings are fixed per pipeline.
         """
         self._ensure_open()
+        cfg, workers = self._run_config(dict(
+            jobs=jobs, verbose=verbose, keep_intermediates=keep_intermediates,
+            reg_mode=reg_mode, fiber_length=fiber_length, fiber_length_max=fiber_length_max,
+            outlier_std=outlier_std, outlier_sigma=outlier_sigma))
         input_path = Path(input_file).resolve()
         if not input_path.is_file():
             raise FileNotFoundError(f'Input tractography file does not exist: {input_path}')
@@ -1979,10 +2019,10 @@ class ORGParcellationPipeline:
             str(case_id) if case_id is not None else os.path.splitext(input_path.name)[0],
             output_dir,
         )
-        ns = self.config._to_namespace(output_dir=output_dir, transform=transform)
-        with _scoped_sdk_gpu_config(self.config):
+        ns = cfg._to_namespace(output_dir=output_dir, transform=transform)
+        with _scoped_sdk_gpu_config(cfg):
             final_dir, qc = _run_subject(
-                resolved_case_id, input_path, ns, self._session, self._workers, self._slicer_path,
+                resolved_case_id, input_path, ns, self._session, workers, self._slicer_path,
                 progress=progress,
             )
         tracts_dir = final_dir / 'AnatomicalTracts'
@@ -2005,6 +2045,14 @@ class ORGParcellationPipeline:
         continue_on_error: bool = False,
         skip_existing: bool = False,
         progress: Optional[Callable[[str, str], None]] = None,
+        jobs: Optional[int] = None,
+        verbose: Optional[bool] = None,
+        keep_intermediates: Optional[KeepIntermediates] = None,
+        reg_mode: Optional[RegMode] = None,
+        fiber_length: Optional[float] = None,
+        fiber_length_max: Optional[float] = None,
+        outlier_std: Optional[float] = None,
+        outlier_sigma: Optional[float] = None,
     ) -> BatchResult:
         """Run parcellation across multiple subjects while reusing resident atlas state.
 
@@ -2014,9 +2062,15 @@ class ORGParcellationPipeline:
         different atlas family or registration mode counts as a failure.
 
         ``progress``, if given, is called as ``progress(case_id, stage)`` at the
-        start of each stage of each subject that runs (see ``run()``).
+        start of each stage of each subject that runs (see ``run()``). The
+        setting overrides apply to every subject of this batch (see ``run()``).
         """
         self._ensure_open()
+        overrides = dict(
+            jobs=jobs, verbose=verbose, keep_intermediates=keep_intermediates,
+            reg_mode=reg_mode, fiber_length=fiber_length, fiber_length_max=fiber_length_max,
+            outlier_std=outlier_std, outlier_sigma=outlier_sigma)
+        cfg, _ = self._run_config(overrides)  # checks the overrides before any subject runs
         input_paths = _normalize_batch_inputs(inputs)
         output_root = Path(output_dir).resolve()
 
@@ -2026,13 +2080,13 @@ class ORGParcellationPipeline:
                 def subject_progress(stage):
                     progress(case_id, stage)
             res = self.run(subj_path, output_root, case_id=case_id, transform=transform,
-                           progress=subject_progress)
+                           progress=subject_progress, **overrides)
             return res.output_dir, res.qc_summary, res
 
         batch_summary, summary_path, results, errors, _ = _run_batch_loop(
             input_paths, output_root, run_one,
             atlas_dir=self._session.atlas_base, atlas_family=self._session.resolved_atlas.family,
-            reg_mode=self.config.reg_mode, continue_on_error=continue_on_error,
+            reg_mode=cfg.reg_mode, continue_on_error=continue_on_error,
             skip_existing=skip_existing)
         return BatchResult(
             output_root=output_root,

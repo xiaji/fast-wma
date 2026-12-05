@@ -172,6 +172,11 @@ ssh -N -L 8765:127.0.0.1:8765 user@gpu-host
 `--nv` binds the host's NVIDIA driver libraries; no other GPU setting was
 needed. SIGTERM stops the server with a clean shutdown.
 
+The images set `WMA_MCP_JOB_STORE=/tmp/wma-cache/mcp-jobs.json`, so the job
+table is kept across restarts when `/tmp/wma-cache` is bound (as above) or is a
+Docker volume. Without that, it is lost with the container. `wma_doctor` shows
+`mcp_server.job_store.persistent`.
+
 ## Tools
 
 | Tool | Kind | What it does |
@@ -280,14 +285,38 @@ are checked against the allowed roots and fixed at submit time.
   for stages 2–6 (`whitematteranalysis.pipelines.org.PIPELINE_STAGES`). An exception
   in `fn` is printed and does not stop the run. `run_batch(..., progress=fn)` calls
   `fn(case_id, stage)` for each subject that runs.
-- The server keeps one `ORGParcellationPipeline` per atlas and settings
-  (`--max-cached-pipelines`, default 1), so the atlas and GPU tensors load once.
-  Subject and batch jobs share it. A pipeline whose run ran out of memory is closed,
+- The server keeps one `ORGParcellationPipeline` per atlas and GPU settings
+  (`atlas_dir`, `atlas_family`, `gpu`, `gpu_float32`, `gpu_devices`;
+  `--max-cached-pipelines`, default 1), so the atlas and GPU tensors load once.
+  Subject and batch jobs share it. The other settings (`reg_mode`, `jobs`,
+  `fiber_length`, `fiber_length_max`, `outlier_std`, `outlier_sigma`,
+  `keep_intermediates`, `verbose`) apply to one run only, so a change of them
+  reuses the cached pipeline. A run with another `outlier_sigma` than the last
+  reloads the outlier reference data of the atlas clusters. A pipeline whose run ran out of memory is closed,
   not kept. This also applies to a batch subject that `continue_on_error` skipped
   past.
   `wma_clear_pipeline_cache` closes them when another user needs the GPU memory.
-- The job table is in memory (`--max-jobs`, default 100 records). It is lost when
-  the server stops. The outputs and `qc_summary.json` stay on disk; read them with
+- The job table (`--max-jobs`, default 100 records) is kept across restarts in a
+  JSON file: `--job-store`, by default `$XDG_STATE_HOME/wma/mcp-jobs.json` or
+  `~/.local/state/wma/mcp-jobs.json`. The server writes it (mode 600, atomic
+  replace) when a job is submitted, starts, changes stage and ends. It keeps the
+  last 200 log lines of each job.
+  - After a restart, finished jobs come back as they ended, with the same
+    `job_id`. A job that was queued or running when the server stopped comes back
+    `failed`, with the error "The server stopped before the job finished". It
+    keeps the last stage it entered. Nothing runs again by itself: submit the job
+    again. A subject that was running may have left a `.staging_*` directory; the
+    next job for the same case removes it.
+  - One server owns a store. It locks `<store>.lock` before it reads the file. A
+    second server on the same store, or a file system without locks, runs without
+    persistence and prints a warning. `wma_doctor` shows the state in
+    `mcp_server.job_store` (`path`, `persistent`, `reason`, `restored_jobs`,
+    `marked_failed`).
+  - An unreadable file is moved to `<store>.corrupt-<time>` and the server starts
+    with an empty table. A file of another store version is left alone, and the
+    server runs without persistence. A failed write is printed; the job goes on.
+  - `--no-job-store` (or `WMA_MCP_JOB_STORE=off`) keeps the table in memory only.
+  The outputs and `qc_summary.json` stay on disk either way; read them with
   `wma_read_qc`, or compare several subjects with `wma_compare_qc`.
 - `wma_cancel_job` cancels a queued job of any kind (status `cancelled`). A running
   job cannot be stopped: it runs to the end. A batch stops only between subjects, and
@@ -336,6 +365,8 @@ are checked against the allowed roots and fixed at submit time.
 | `--no-xvfb` | — | off |
 | `--max-cached-pipelines N` | `WMA_MCP_MAX_CACHED_PIPELINES` | `1` |
 | `--max-jobs N` | `WMA_MCP_MAX_JOBS` | `100` |
+| `--job-store PATH` | `WMA_MCP_JOB_STORE` | `$XDG_STATE_HOME/wma/mcp-jobs.json`, else `~/.local/state/wma/mcp-jobs.json` (images: `/tmp/wma-cache/mcp-jobs.json`) |
+| `--no-job-store` | `WMA_MCP_JOB_STORE=off` | off (the store is used) |
 | `--no-staging-cleanup` | — | off |
 
 The usual `wma` variables also apply: `WMA_ATLAS_CACHE`, `TRITON_CACHE_DIR`,
@@ -532,9 +563,6 @@ Open items, in planned order:
   transforms and tensor data that pure Python cannot handle, and with a
   per-subject transform directory (`-ts`). Splitting by hemisphere
   (`--split-output-directory`) is not offered either.
-- A job table that survives a restart, and per-run overrides in
-  `ORGParcellationPipeline.run()` (`jobs`, `verbose`, `keep_intermediates`), so that
-  the pipeline cache key needs only the atlas.
 - Not tested: the GPU image under Docker with the NVIDIA Container Toolkit. The GPU
   image ran under udocker and Apptainer; the Docker check in CI uses the CPU image.
 - Cancelling a running job. The pipeline has no stop point between its stages.

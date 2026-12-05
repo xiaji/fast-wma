@@ -146,6 +146,137 @@ class PipelinesSDKTests(unittest.TestCase):
             self.assertEqual(seen, [(cid, stage) for cid in ('sub-A', 'sub-B')
                                     for stage in PIPELINE_STAGES])
 
+    def test_run_overrides_match_a_pipeline_built_with_them_and_do_not_stick(self):
+        import dataclasses
+        import numpy
+        from whitematteranalysis.pipelines import org as org_mod
+
+        def outputs(res):
+            qc = {k: v for k, v in res.qc_summary.items()
+                  if k not in ('stage_timings_s', 'input_file')}
+            files = sorted(str(p.relative_to(res.output_dir)) for p in res.output_dir.rglob('*'))
+            coords = {}
+            for name, pd in sorted(res.load_all_tracts().items()):
+                fa = wma.fibers.FiberArray()
+                fa.convert_from_polydata(pd, points_per_fiber=15)
+                coords[name] = numpy.stack([fa.fiber_array_r, fa.fiber_array_a, fa.fiber_array_s])
+            return qc, files, coords
+
+        settings = dict(jobs=2, verbose=True, keep_intermediates=1, fiber_length=10.0,
+                        outlier_std=1.5, outlier_sigma=5.0)
+        with tempfile.TemporaryDirectory(prefix='wma_sdk_overrides_') as tmp:
+            root = Path(tmp)
+            atlas_dir = root / 'atlas'
+            _build_synthetic_org_atlas(atlas_dir)
+            subj = root / 'sub-A.vtp'
+            _write_synthetic_subject(subj, seed_offset=1)
+            sigmas = []
+            real_load = org_mod.load_reference
+
+            def counting_load(path, sigmasq, *args, **kwargs):
+                sigmas.append(sigmasq)
+                return real_load(path, sigmasq, *args, **kwargs)
+
+            with patch.object(org_mod, 'load_reference', side_effect=counting_load):
+                with ORGParcellationPipeline(atlas_dir, gpu=False, jobs=1, keep_resident=True) as pipe:
+                    before = dataclasses.asdict(pipe.config)
+                    over1 = pipe.run(subj, root / 'over1', **settings)
+                    plain = pipe.run(subj, root / 'plain')
+                    over2 = pipe.run(subj, root / 'over2', **settings)
+                    self.assertEqual(dataclasses.asdict(pipe.config), before)
+                    self.assertEqual(pipe._workers, 1)
+                    with self.assertRaises(ValueError):
+                        pipe.run(subj, root / 'bad', reg_mode='affine')
+                    with self.assertRaises(ValueError):
+                        pipe.run(subj, root / 'bad', keep_intermediates=3)
+                n_clusters = len(sigmas) // 3
+                # One reference set per sigma change: 25, then 400, then 25 again.
+                self.assertEqual(sigmas, [25.0] * n_clusters + [400.0] * n_clusters
+                                 + [25.0] * n_clusters)
+                with ORGParcellationPipeline(atlas_dir, gpu=False, **settings) as fresh_over:
+                    ref_over = fresh_over.run(subj, root / 'fresh_over')
+                with ORGParcellationPipeline(atlas_dir, gpu=False, jobs=1) as fresh_plain:
+                    ref_plain = fresh_plain.run(subj, root / 'fresh_plain')
+
+            for got, ref in ((over1, ref_over), (over2, ref_over), (plain, ref_plain)):
+                g_qc, g_files, g_coords = outputs(got)
+                r_qc, r_files, r_coords = outputs(ref)
+                self.assertEqual(g_qc, r_qc)
+                self.assertEqual(g_files, r_files)
+                self.assertEqual(sorted(g_coords), sorted(r_coords))
+                for name in g_coords:
+                    numpy.testing.assert_array_equal(g_coords[name], r_coords[name])
+            self.assertEqual(over1.qc_summary['fiber_length_mm'], 10.0)
+            self.assertIn('FiberClustering', outputs(over1)[1])
+            self.assertNotIn('FiberClustering', outputs(plain)[1])
+
+    def test_run_overrides_reach_the_run_and_run_batch_uses_them(self):
+        from whitematteranalysis.pipelines import org as org_mod
+        with tempfile.TemporaryDirectory(prefix='wma_sdk_override_ns_') as tmp:
+            root = Path(tmp)
+            atlas_dir = root / 'atlas'
+            _build_synthetic_org_atlas(atlas_dir)
+            inputs = []
+            for cid in ('sub-A', 'sub-B'):
+                _write_synthetic_subject(root / f'{cid}.vtp')
+                inputs.append((cid, root / f'{cid}.vtp'))
+            seen = []
+
+            def fake_run_subject(case_id, input_path, ns, session, workers, slicer, progress=None):
+                seen.append((case_id, ns, workers))
+                out = Path(ns.output) / case_id
+                (out / 'AnatomicalTracts').mkdir(parents=True)
+                qc = {'retained_clustered_fibers': 1, 'stage_timings_s': {}}
+                (out / 'qc_summary.json').write_text(json.dumps(qc))
+                return out, qc
+
+            settings = dict(jobs=3, verbose=True, keep_intermediates=2, reg_mode='nonrig',
+                            fiber_length=11.0, fiber_length_max=99.0, outlier_std=1.25,
+                            outlier_sigma=7.0)
+            with patch.object(org_mod, '_run_subject', side_effect=fake_run_subject):
+                with ORGParcellationPipeline(atlas_dir, gpu=False, jobs=1) as pipe:
+                    pipe.run(inputs[0][1], root / 'one', **settings)
+                    batch = pipe.run_batch(inputs, root / 'batch', **settings)
+                    pipe.run(inputs[0][1], root / 'plain')
+                    with self.assertRaises(ValueError):  # checked before any subject runs
+                        pipe.run_batch(inputs, root / 'bad', reg_mode='affine')
+            self.assertEqual(batch.succeeded, 2)
+            summary = json.loads((root / 'batch' / 'batch_qc_summary.json').read_text())
+            self.assertEqual(summary['reg_mode'], 'nonrig')
+            self.assertEqual(len(seen), 4)
+            for _, ns, workers in seen[:3]:
+                self.assertEqual(workers, 3)
+                for name, value in settings.items():
+                    self.assertEqual(getattr(ns, name), value, name)
+            _, ns, workers = seen[3]
+            self.assertEqual((workers, ns.jobs, ns.verbose, ns.keep_intermediates, ns.reg_mode,
+                              ns.fiber_length, ns.outlier_sigma),
+                             (1, 1, False, 0, 'rig', 40.0, 20.0))
+
+    def test_reference_cache_keys_on_device_and_keeps_one_sigma(self):
+        from whitematteranalysis.pipelines import org as org_mod
+        loads = []
+
+        def fake_load(path, sigmasq, method, bilateral, backend, device=None):
+            loads.append((path, sigmasq, str(device)))
+            return object()
+
+        cache = {}
+        with patch.object(org_mod, 'load_reference', side_effect=fake_load), \
+                patch.object(wma.gpu, 'get_device', return_value='cuda:0'):
+            load = lambda dev, sigmasq=400.0: org_mod._load_cluster_reference(
+                'c1.vtp', sigmasq, 'Mean', True, 'gpu', device=dev, ref_cache=cache)
+            default = load(None)
+            self.assertIs(load('cuda:0'), default)  # None resolves to the current device
+            on_1 = load('cuda:1')
+            self.assertIsNot(on_1, default)
+            self.assertEqual(len(loads), 2)
+            self.assertEqual(len(cache), 2)
+            load('cuda:0', sigmasq=25.0)  # another sigma drops the old sets
+            self.assertEqual({k[1] for k in cache}, {25.0})
+            self.assertIsNot(load('cuda:0'), default)
+            self.assertEqual(len(loads), 4)
+
     def test_pipeline_reuses_resident_atlas_and_enforces_closed_state(self):
         with tempfile.TemporaryDirectory(prefix='wma_sdk_reuse_') as tmp:
             root = Path(tmp)
@@ -375,7 +506,9 @@ class PipelinesSDKTests(unittest.TestCase):
                         ref_loads.append(val)
                         return val
 
-                    with patch.object(org_mod, 'load_reference', side_effect=_fake_load_ref):
+                    # The cache key resolves the device; CI has no torch.
+                    with patch.object(org_mod, 'load_reference', side_effect=_fake_load_ref), \
+                            patch.object(wma.gpu, 'get_device', return_value=fake_dev):
                         wma.gpu.set_float32(False)
                         r1 = org_mod._load_cluster_reference(
                             'c1.vtp', 400.0, 'Mean', True, 'gpu', ref_cache=ref_cache

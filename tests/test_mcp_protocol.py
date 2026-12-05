@@ -34,6 +34,7 @@ READ_ONLY_TOOLS = ('wma_doctor', 'wma_detect_atlas', 'wma_list_tractograms',
 
 def _clean_env(**extra):
     env = {k: v for k, v in os.environ.items() if not k.startswith('WMA_MCP_')}
+    env['WMA_MCP_JOB_STORE'] = 'off'
     env.update(extra)
     return patch.dict(os.environ, env, clear=True)
 
@@ -42,6 +43,7 @@ def _subprocess_env():
     extra = os.environ.get('PYTHONPATH')
     env = {k: v for k, v in os.environ.items() if not k.startswith('WMA_MCP_')}
     env['PYTHONPATH'] = os.pathsep.join([str(REPO_ROOT)] + ([extra] if extra else []))
+    env['WMA_MCP_JOB_STORE'] = 'off'  # a test server never writes to the real home
     return env
 
 
@@ -91,6 +93,18 @@ class StartupCheckTests(unittest.TestCase):
         self.assertEqual((cfg.allowed_root, cfg.port), ([self.root, self.root], 9000))
         self.assertEqual((cfg.allowed_host, cfg.auth_token), (['a:1', 'b:2'], 'tok'))
 
+    def test_job_store_path(self):
+        def store(argv=(), **env):
+            with _clean_env(**env):
+                return server.parse_config(list(argv)).job_store
+        state = str(Path(self.root) / 'state')
+        self.assertEqual(store(WMA_MCP_JOB_STORE='', XDG_STATE_HOME=state),
+                         str(Path(state) / 'wma' / 'mcp-jobs.json'))
+        self.assertEqual(store(WMA_MCP_JOB_STORE=' /srv/jobs.json '), '/srv/jobs.json')
+        self.assertEqual(store(['--job-store', '/a.json'], WMA_MCP_JOB_STORE='/b.json'), '/a.json')
+        self.assertIsNone(store(WMA_MCP_JOB_STORE='off'))
+        self.assertIsNone(store(['--no-job-store'], WMA_MCP_JOB_STORE='/b.json'))
+
     def test_help_has_no_token_flag(self):
         out = server.build_parser().format_help()
         self.assertIn('--allowed-root', out)
@@ -138,7 +152,8 @@ class _Fake(object):
     def __init__(self, **kwargs):
         self.kwargs = kwargs
 
-    def run(self, input_file, output_dir, case_id=None, transform=None, progress=None):
+    def run(self, input_file, output_dir, case_id=None, transform=None, progress=None,
+            **settings):
         action = self.actions.get(case_id)
         if action is not None:
             action()
@@ -151,11 +166,11 @@ class _Fake(object):
             qc_summary={'case_id': case_id, 'tracts': {'T_AF_left': {'fibers': 1, 'points': 9}}})
 
     def run_batch(self, inputs, output_dir, transform=None, continue_on_error=False,
-                  skip_existing=False, progress=None):
+                  skip_existing=False, progress=None, **settings):
         inputs = list(inputs)
         for cid, path in inputs:
             self.run(path, output_dir, case_id=cid, transform=transform,
-                     progress=lambda stage, cid=cid: progress(cid, stage))
+                     progress=lambda stage, cid=cid: progress(cid, stage), **settings)
         summary = {'total_subjects': len(inputs), 'succeeded_subjects': len(inputs),
                    'failed_subjects': 0, 'skipped_subjects': 0, 'total_wall_seconds': 0.1,
                    'subjects': [{'case_id': cid, 'status': 'ok'} for cid, _ in inputs]}
@@ -290,6 +305,7 @@ class ProtocolTests(unittest.TestCase):
 
         r = self._session(scenario)
         self.assertEqual(r['doctor']['mcp_server']['allowed_roots'], 1)
+        self.assertEqual(r['doctor']['mcp_server']['job_store']['persistent'], False)
         self.assertEqual((r['atlas']['atlas_family'], r['atlas']['expected_tract_files']), ('org', 3))
         self.assertEqual(r['list']['total_matched'], 3)
         self.assertEqual((r['inspect']['inspection_mode'], r['inspect']['num_fibers']), ('header', 3))
@@ -448,7 +464,7 @@ class ProtocolTests(unittest.TestCase):
             "    def __init__(self, **kw): pass\n"
             "    def close(self): pass\n"
             "    def run(self, input_file, output_dir, case_id=None, transform=None,\n"
-            "            progress=None):\n"
+            "            progress=None, **settings):\n"
             "        print('PY_PRINT_MARK')\n"
             "        os.write(1, b'FD1_MARK\\n')\n"
             "        subprocess.run(['echo', 'CHILD_MARK'])\n"
