@@ -82,10 +82,13 @@ them again with `wma_list_jobs`.
 
 ### Container
 
-The published images do not include the `mcp` extra. Build one:
+The published images include the `mcp` extra: the Dockerfile's default is
+`WMA_EXTRAS=h5,mcp`. An image built before that default has only `h5`; there
+`docker run --rm ghcr.io/xiaji/fast-wma:cu124 mcp --help` exits with code 1 and
+an install hint. To build an image yourself:
 
 ```shell
-docker build --target gpu --build-arg WMA_EXTRAS=h5,mcp -t fast-wma-mcp:cu124 .
+docker build --target gpu -t fast-wma:cu124 .   # WMA_EXTRAS=h5,mcp by default
 ```
 
 Inside a container the server must listen on `0.0.0.0` (the container's own
@@ -97,7 +100,7 @@ allowed roots (see [Security](#security)):
 docker run --rm --gpus all -p 127.0.0.1:8765:8765 \
   -e WMA_MCP_AUTH_TOKEN -e WMA_ATLAS_CACHE=/tmp/wma-cache -e TRITON_CACHE_DIR=/tmp/wma-cache/triton \
   -v /data:/data:ro -v /out:/out -v /atlas:/atlas:ro -v wma-cache:/tmp/wma-cache \
-  fast-wma-mcp:cu124 mcp --transport streamable-http --host 0.0.0.0 --port 8765 \
+  ghcr.io/xiaji/fast-wma:cu124 mcp --transport streamable-http --host 0.0.0.0 --port 8765 \
     --allowed-root /data --allowed-root /out --allowed-root /atlas \
     --allowed-host '127.0.0.1:*' --allowed-host 'localhost:*'
 ```
@@ -124,9 +127,9 @@ apptainer version
 
 Download the image with [`scripts/oci_fetch.py`](../scripts/oci_fetch.py), which
 resumes after a dropped connection and checks each layer's sha256. Then build a
-writable sandbox (about 7 GB) and add the `mcp` extra, as the Docker build does
-with `WMA_EXTRAS=h5,mcp`. Keep the download and Apptainer's cache and temp files
-on a large disk:
+sandbox (about 7 GB). An image without the `mcp` extra (see [Container](#container))
+needs it added to the sandbox, as the last command below does. Keep the download
+and Apptainer's cache and temp files on a large disk:
 
 ```shell
 git clone https://github.com/xiaji/fast-wma.git   # check out the commit the image was built from
@@ -140,6 +143,7 @@ apptainer build --sandbox wma-sb oci:/scratch/oci-cu124   # no :tag after the di
 # the 3.3 GB layer: HTTP/2 PROTOCOL_ERROR, then unexpected EOF with HTTP/1.1.
 # Apptainer does not resume a pull, so use scripts/oci_fetch.py there.
 
+# only for an image without the mcp extra
 apptainer exec --cleanenv --containall --writable --bind fast-wma:/tmp/wma-src wma-sb \
   python -m pip install --no-cache-dir '/tmp/wma-src[h5,mcp]'
 ```
@@ -307,8 +311,23 @@ to emulate the [Container](#container) steps:
 - Peak GPU memory per process was 686 MiB in the container and 678 MiB for the
   host `wma org`. SIGTERM again gave a clean shutdown.
 
-Not verified: the real `docker build`, Docker's `-p 127.0.0.1:8765:8765`
-mapping, and a listener on `0.0.0.0` with `--allowed-host`.
+Docker itself (no GPU): the workflow
+[`mcp-docker.yml`](../.github/workflows/mcp-docker.yml) builds the `cpu` image
+and runs [`mcp_docker_check.py`](../.github/scripts/mcp_docker_check.py) on each
+change. Its first run (2026-12-05, PR #3, GitHub `ubuntu-latest`, mcp 1.30.0)
+passed all 15 checks:
+
+- `-p 127.0.0.1:8765:8765`, server on `0.0.0.0` with
+  `--allowed-host '127.0.0.1:*' --allowed-host 'localhost:*'`: 401 without a
+  token and with a wrong token; the 8 tools; `wma_doctor`; a listing inside
+  `/data`; `/etc/hostname` refused as outside the allowed roots; a wrong `Host`
+  header gave 421 and a browser `Origin` gave 403; `docker stop` gave exit code 0
+  after 0.5 s with a clean uvicorn shutdown.
+- `-p 0.0.0.0:8766:8765` with only `--allowed-host <host-ip>:8766`: a client on
+  `<host-ip>:8766` listed the tools, and `Host: 127.0.0.1:8766` gave 421.
+- `--host 0.0.0.0` without a token exited with code 2.
+- The `mcp` extra adds 13.2 MB (uncompressed) to the `cpu` image: 424.1 MB with
+  `WMA_EXTRAS=h5`, 437.3 MB with `h5,mcp`.
 
 The run needed these workarounds, which apply to udocker 1.3.17 only, not to
 Docker with the NVIDIA Container Toolkit:
@@ -381,3 +400,23 @@ on a third RTX 3090 (`CUDA_VISIBLE_DEVICES=2`, `WMA_GPU_MAX_VRAM_GIB=8`):
 | `0` | Normal shutdown (end of stdio input; Ctrl-C or SIGTERM in HTTP mode), or `--help`. In stdio mode the client stops the server by closing stdin; SIGTERM ends the process at once (exit status 143), and Ctrl-C waits for the next input line |
 | `1` | The `mcp` package is missing (the message shows the install command) |
 | `2` | Invalid option or failed startup check (for example a non-loopback HTTP server without a token) |
+
+## Not done yet
+
+The server runs one subject per job. Open items, in planned order:
+
+- `wma_cancel_job` for queued jobs, and `wma_clear_pipeline_cache` to free GPU
+  memory on a shared GPU.
+- Read-only tools: `wma_list_atlas_tracts` (tract names per atlas family),
+  `wma_inspect_transform` (type of an ITK `.tfm`/`.h5` file and whether pure-Python
+  hardening supports it) and `wma_compare_qc` (compare several `qc_summary.json`).
+- Progress notifications for the job stages: registration, clustering, outlier
+  removal, output.
+- `wma_parcellate_batch` (wraps `ORGParcellationPipeline.run_batch()`) and
+  `wma_harden_transform` (wraps `wma harden --pure-python`).
+- A job table that survives a restart, and per-run overrides in
+  `ORGParcellationPipeline.run()` (`jobs`, `verbose`, `keep_intermediates`), so that
+  the pipeline cache key needs only the atlas.
+- Not tested: the GPU image under Docker with the NVIDIA Container Toolkit. The GPU
+  image ran under udocker and Apptainer; the Docker check in CI uses the CPU image.
+- Not planned: OAuth or multi-user access, and Slurm or Kubernetes scheduling.
