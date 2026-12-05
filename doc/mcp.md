@@ -180,8 +180,8 @@ needed. SIGTERM stops the server with a clean shutdown.
 | `wma_detect_atlas` | read-only | Checks an atlas directory; returns its family (ORG, East-West, NABA), resolved paths and expected outputs |
 | `wma_list_tractograms` | read-only | Lists `.vtk` / `.vtp` files in a directory (optionally recursive) with the inferred `case_id` |
 | `wma_inspect_tractogram` | read-only | Fiber and point counts and data arrays of one file. Legacy `.vtk` is read from its header only; `full_read=True` loads the whole file |
-| `wma_parcellate_subject` | queues work | Queues one subject's ORG parcellation into `<output_dir>/<case_id>`. Returns a `job_id`. `async_mode=False` waits up to `wait_timeout_s` (max 600 s) |
-| `wma_job_status` | read-only | Status, timings, log tail and, when finished, the QC summary of one job |
+| `wma_parcellate_subject` | queues work | Queues one subject's ORG parcellation into `<output_dir>/<case_id>`. Returns a `job_id`. `async_mode=False` waits up to `wait_timeout_s` (max 600 s) and sends a progress notification per stage |
+| `wma_job_status` | read-only | Status, current stage (`stage`, `stage_index` of `stage_count`, `stage_elapsed_s`), per-stage times, log tail and, when finished, the QC summary of one job |
 | `wma_list_jobs` | read-only | Queued, running and recent jobs of this server process |
 | `wma_read_qc` | read-only | Reads a subject `qc_summary.json` or a `batch_qc_summary.json` (file or its directory), with tract filters |
 | `wma_list_atlas_tracts` | read-only | Lists the tract files a parcellation writes (`T_AF_left.vtp` and so on), per hemisphere folder. Each name is also the tract key in `qc_summary.json`. Without `atlas_dir`, the names come from the built-in list of the family (ORG 74, East-West 76, NABA 78). With `atlas_dir`, they come from the atlas itself, with extra `T_*.mrml` tracts and cluster counts |
@@ -201,6 +201,32 @@ refused at submit time.
 
 - One worker thread runs parcellation jobs one at a time, in submit order. Read-only
   tools answer at once, also while a job runs.
+- A job goes through 6 stages. `wma_job_status` and `wma_list_jobs` show the current
+  one; `wma_job_status` also has `stage_history` with the start time and seconds of
+  each stage. The stages, and the `stage_timings_s` keys of `qc_summary.json` they
+  cover:
+
+  | # | Stage | Covers |
+  |---|---|---|
+  | 1 | `prepare` | Stale staging cleanup, pipeline build and atlas load (fast when the pipeline is cached) |
+  | 2 | `load_input` | `load_input`, plus a 3D Slicer pre-hardening of a `transform` that pure Python cannot read |
+  | 3 | `registration` | `registration`, `forward_transform` |
+  | 4 | `clustering` | `length_filter`, `clustering` |
+  | 5 | `outlier_removal` | `outlier_and_hemisphere`, `hardening_and_separation` |
+  | 6 | `output` | `tract_assembly`, then `qc_summary.json` and the publish |
+
+  A running job shows the stage it is in. A finished job shows the last stage it
+  entered, so a failed job shows where it failed. A queued or cancelled job has no
+  stage.
+- Progress notifications: with `async_mode=False`, `wma_parcellate_subject` sends one
+  MCP progress notification per stage (`progress` 1–6, `total` 6, `message` the
+  stage name), if the client sent a progress token with the call. The server checks
+  every 0.5 s and sends any stage it missed, in order. With the default
+  `async_mode=True` the call returns at once, and MCP has no request left to attach
+  progress to: poll `wma_job_status`.
+- In the Python SDK, `ORGParcellationPipeline.run(..., progress=fn)` calls `fn(stage)`
+  for stages 2–6 (`whitematteranalysis.pipelines.org.PIPELINE_STAGES`). An exception
+  in `fn` is printed and does not stop the run.
 - The server keeps one `ORGParcellationPipeline` per atlas and settings
   (`--max-cached-pipelines`, default 1), so the atlas and GPU tensors load once.
   `wma_clear_pipeline_cache` closes them when another user needs the GPU memory.
@@ -442,8 +468,8 @@ echoes them; they are starting values, not validated limits:
 
 The server runs one subject per job. Open items, in planned order:
 
-- Progress notifications for the job stages: registration, clustering, outlier
-  removal, output.
+- Progress notifications for jobs submitted with `async_mode=True`. MCP ties a
+  progress notification to an open request, so these jobs can only be polled.
 - `wma_parcellate_batch` (wraps `ORGParcellationPipeline.run_batch()`) and
   `wma_harden_transform` (wraps `wma harden --pure-python`).
 - A job table that survives a restart, and per-run overrides in

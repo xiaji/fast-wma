@@ -20,6 +20,7 @@ import time
 import types
 from typing import (
     Any,
+    Callable,
     Dict,
     Iterable,
     List,
@@ -1026,6 +1027,27 @@ class _AtlasSession:
         return False
 
 
+# Stages a run reports to its ``progress`` callback, in order. Each maps to
+# ``stage_timings_s`` keys:
+#   load_input      -> load_input (plus a Slicer pre-hardening of a -t transform)
+#   registration    -> registration, forward_transform
+#   clustering      -> length_filter, clustering
+#   outlier_removal -> outlier_and_hemisphere, hardening_and_separation
+#   output          -> tract_assembly (then qc_summary.json and the publish)
+PIPELINE_STAGES = ('load_input', 'registration', 'clustering', 'outlier_removal', 'output')
+
+
+def _report_stage(progress, stage):
+    """Call ``progress(stage)``; a failing callback must not fail the run."""
+    if progress is None:
+        return
+    try:
+        progress(stage)
+    except Exception as exc:
+        print(f'[wma] progress callback failed at stage {stage}: '
+              f'{type(exc).__name__}: {exc}', file=sys.stderr)
+
+
 def _validate_case_id(case_id, output_root=None):
     cid = str(case_id)
     if not cid or cid.strip() != cid or cid in ('.', '..'):
@@ -1045,7 +1067,7 @@ def _validate_case_id(case_id, output_root=None):
     return cid
 
 
-def _run_subject(case_id, input_path, args, session, workers, slicer_path):
+def _run_subject(case_id, input_path, args, session, workers, slicer_path, progress=None):
     t_start = time.perf_counter()
     timings = {}
     output_root = Path(args.output).resolve()
@@ -1065,6 +1087,7 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
     if not args.no_atomic_publish and final_dir.exists() and any(final_dir.iterdir()):
         raise FileExistsError(f"Output directory already exists and is non-empty: {final_dir}")
 
+    _report_stage(progress, 'load_input')
     t0 = time.perf_counter()
     input_pd = wma.io.read_polydata(str(input_path))
     if input_pd is None or input_pd.GetNumberOfLines() == 0:
@@ -1139,6 +1162,7 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
                     input_pd = wma.io.read_polydata(str(pre_out / input_path.name))
 
             # Registration stage
+            _report_stage(progress, 'registration')
             t0 = time.perf_counter()
             atlas_reg_pd = session.get_reg_atlas()
             atlas_id = os.path.splitext(reg_atlas_path.name)[0]
@@ -1219,6 +1243,7 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
                 timings['forward_transform'] = time.perf_counter() - t0
 
             # Classification-stage minimum-length preprocessing (default 40 mm, matching wm_cluster_from_atlas.py)
+            _report_stage(progress, 'clustering')
             t0 = time.perf_counter()
             registered_fibers = int(reg_pd.GetNumberOfLines())
             filtered_reg_pd = wma.filter.preprocess(
@@ -1290,6 +1315,7 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
             timings['clustering'] = time.perf_counter() - t0
 
             # Threaded / multi-GPU outlier removal & hemisphere assessment
+            _report_stage(progress, 'outlier_removal')
             t0 = time.perf_counter()
             indexed_assembly = None
             if use_indexed:
@@ -1466,6 +1492,7 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
                 timings['hardening_and_separation'] = time.perf_counter() - t0
 
             # Parallel anatomical tract assembly
+            _report_stage(progress, 'output')
             t0 = time.perf_counter()
             tracts_dir = work_dir / 'AnatomicalTracts'
             tracts_dir.mkdir(parents=True, exist_ok=True)
@@ -1936,8 +1963,14 @@ class ORGParcellationPipeline:
         *,
         case_id: Optional[str] = None,
         transform: Optional[PathLikeStr] = None,
+        progress: Optional[Callable[[str], None]] = None,
     ) -> SubjectResult:
-        """Run parcellation on a single subject tractogram (``.vtp`` or ``.vtk``)."""
+        """Run parcellation on a single subject tractogram (``.vtp`` or ``.vtk``).
+
+        ``progress``, if given, is called with each name in ``PIPELINE_STAGES``
+        as that stage starts, on the calling thread. An exception it raises is
+        printed and ignored.
+        """
         self._ensure_open()
         input_path = Path(input_file).resolve()
         if not input_path.is_file():
@@ -1949,7 +1982,8 @@ class ORGParcellationPipeline:
         ns = self.config._to_namespace(output_dir=output_dir, transform=transform)
         with _scoped_sdk_gpu_config(self.config):
             final_dir, qc = _run_subject(
-                resolved_case_id, input_path, ns, self._session, self._workers, self._slicer_path
+                resolved_case_id, input_path, ns, self._session, self._workers, self._slicer_path,
+                progress=progress,
             )
         tracts_dir = final_dir / 'AnatomicalTracts'
         tract_paths = {name: tracts_dir / name for name in qc.get('tracts', {})}

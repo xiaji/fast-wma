@@ -102,6 +102,32 @@ class PipelinesSDKTests(unittest.TestCase):
             for pd_tract in all_nonempty.values():
                 self.assertGreater(pd_tract.GetNumberOfLines(), 0)
 
+    def test_progress_callback_reports_stages_and_never_fails_the_run(self):
+        from whitematteranalysis.pipelines.org import PIPELINE_STAGES
+        with tempfile.TemporaryDirectory(prefix='wma_sdk_progress_') as tmp:
+            root = Path(tmp)
+            atlas_dir = root / 'atlas'
+            _build_synthetic_org_atlas(atlas_dir)
+            subj = root / 'sub-A.vtp'
+            _write_synthetic_subject(subj, seed_offset=1)
+            seen = []
+
+            def broken(stage):
+                raise RuntimeError(f'callback broke at {stage}')
+
+            with ORGParcellationPipeline(atlas_dir, gpu=False, jobs=1, keep_resident=True) as pipe:
+                plain = pipe.run(subj, root / 'out_plain')
+                tracked = pipe.run(subj, root / 'out_tracked', progress=seen.append)
+                with patch('sys.stderr') as err:
+                    broken_res = pipe.run(subj, root / 'out_broken', progress=broken)
+
+            self.assertEqual(tuple(seen), PIPELINE_STAGES)
+            self.assertGreater(err.write.call_count, 0)  # the failure is printed
+            for res in (tracked, broken_res):
+                self.assertEqual(res.qc_summary['tracts'], plain.qc_summary['tracts'])
+                self.assertEqual(res.qc_summary['retained_clustered_fibers'],
+                                 plain.qc_summary['retained_clustered_fibers'])
+
     def test_pipeline_reuses_resident_atlas_and_enforces_closed_state(self):
         with tempfile.TemporaryDirectory(prefix='wma_sdk_reuse_') as tmp:
             root = Path(tmp)
@@ -216,7 +242,8 @@ class PipelinesSDKTests(unittest.TestCase):
 
                 observed = {}
 
-                def _fake_run_subject(case_id, input_path, args, session, workers, slicer_path):
+                def _fake_run_subject(case_id, input_path, args, session, workers, slicer_path,
+                                      progress=None):
                     observed['requested'] = wma.gpu.config.requested
                     observed['float32'] = wma.gpu.config.float32
                     observed['strict'] = wma.gpu.config.strict

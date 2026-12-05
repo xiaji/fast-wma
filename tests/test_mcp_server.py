@@ -19,6 +19,7 @@ import vtk
 
 import whitematteranalysis as wma
 from whitematteranalysis.mcp import core, jobs
+from whitematteranalysis.pipelines.org import PIPELINE_STAGES
 
 from test_org_pipeline_cli import _build_synthetic_org_atlas
 from test_pipelines_sdk import _write_synthetic_subject
@@ -686,10 +687,16 @@ class _FakePipeline(object):
         self.registry = registry
         registry.built.append(self)
 
-    def run(self, input_file, output_dir, case_id=None, transform=None):
+    def run(self, input_file, output_dir, case_id=None, transform=None, progress=None):
         action = self.registry.actions.get(case_id)
         if action is not None:
             action()
+        hooks = self.registry.stage_hooks.get(case_id, {})
+        for stage in PIPELINE_STAGES:
+            if progress is not None:
+                progress(stage)
+            if stage in hooks:
+                hooks[stage]()
         out = Path(output_dir) / case_id
         return types.SimpleNamespace(
             output_dir=out, tracts_dir=out / 'AnatomicalTracts',
@@ -704,6 +711,7 @@ class _Registry(object):
     def __init__(self):
         self.built = []
         self.actions = {}
+        self.stage_hooks = {}  # {case_id: {stage: fn}}, fn runs inside that stage
 
     def factory(self, **kwargs):
         return _FakePipeline(self, **kwargs)
@@ -820,6 +828,50 @@ class JobManagerTests(_TmpDirCase):
         for bad in (dict(status='done'), dict(limit=0), dict(limit=jobs.LIST_JOBS_MAX + 1)):
             with self.assertRaises(ValueError):
                 self.mgr.list_jobs(**bad)
+
+    def test_stage_progress_while_running_and_after(self):
+        started, release = threading.Event(), threading.Event()
+
+        def in_clustering():
+            started.set()
+            release.wait(30)
+        self.reg.stage_hooks['sub-01'] = {'clustering': in_clustering}
+        job_id = self.mgr.submit(self._spec('sub-01'))['job_id']
+        queued = self.mgr.submit(self._spec('sub-02'))['job_id']
+        self.assertTrue(started.wait(30))
+        st = self.mgr.status(job_id)
+        self.assertEqual((st['status'], st['stage'], st['stage_index'], st['stage_count']),
+                         ('running', 'clustering', 4, 6))
+        self.assertEqual([h['stage'] for h in st['stage_history']],
+                         ['prepare', 'load_input', 'registration', 'clustering'])
+        self.assertTrue(all(h['seconds'] is not None for h in st['stage_history'][:3]))
+        self.assertIsNone(st['stage_history'][3]['seconds'])
+        self.assertIsInstance(st['stage_elapsed_s'], float)
+        self.assertIn('[wma-mcp] stage 4/6: clustering', st['log_tail'])
+        listed = {j['job_id']: j for j in self.mgr.list_jobs()['jobs']}
+        self.assertEqual(listed[job_id]['stage'], 'clustering')
+        q = self.mgr.status(queued)
+        self.assertEqual((q['stage'], q['stage_index'], q['stage_history']), (None, None, []))
+        self.mgr.cancel(queued)
+        self.assertIsNone(self.mgr.status(queued)['stage'])
+        release.set()
+        self.assertTrue(self.mgr.wait(job_id, 30))
+        st = self.mgr.status(job_id)
+        self.assertEqual((st['status'], st['stage'], st['stage_index']), ('succeeded', 'output', 6))
+        self.assertEqual(self.mgr.stage_names(job_id), list(jobs.job_stages()))
+        self.assertTrue(all(h['seconds'] is not None for h in st['stage_history']))
+        self.assertIsNone(st['stage_elapsed_s'])
+
+    def test_failed_job_keeps_its_stage(self):
+        def boom():
+            raise RuntimeError('outlier step broke')
+        self.reg.stage_hooks['sub-01'] = {'outlier_removal': boom}
+        st = self._run('sub-01')
+        self.assertEqual((st['status'], st['stage'], st['stage_index']),
+                         ('failed', 'outlier_removal', 5))
+        self.assertEqual(st['stage_history'][-1]['stage'], 'outlier_removal')
+        self.assertIsNotNone(st['stage_history'][-1]['seconds'])
+        self.assertEqual(st['error']['message'], 'outlier step broke')
 
     def test_cancel_only_queued_jobs(self):
         started, release = self._blocker('sub-01')
@@ -939,7 +991,8 @@ class JobManagerTests(_TmpDirCase):
             res = self._run('sub-01')
         finally:
             sys.stdout = old
-        self.assertEqual(res['log_tail'][-2:], ['stage one', 'stage two'])
+        printed = [line for line in res['log_tail'] if not line.startswith('[wma-mcp] stage ')]
+        self.assertEqual(printed[-2:], ['stage one', 'stage two'])
         self.assertIn('stage two', sink.getvalue())
         self.assertEqual(self.mgr.status(res['job_id'], tail_log_lines=0)['log_tail'], [])
 
@@ -1011,7 +1064,7 @@ class JobManagerTests(_TmpDirCase):
         # A job removes the stale directories of its own case before it runs.
         res = self._run('sub-02')
         self.assertFalse((self.out / names[3]).exists())
-        self.assertIn(names[3], res['log_tail'][0])
+        self.assertTrue(any(names[3] in line for line in res['log_tail']), res['log_tail'])
         mgr = self._manager(staging_cleanup=False)
         try:
             (self.out / f'.staging_sub-03_{dead}').mkdir()

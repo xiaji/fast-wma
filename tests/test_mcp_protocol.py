@@ -138,10 +138,13 @@ class _Fake(object):
     def __init__(self, **kwargs):
         self.kwargs = kwargs
 
-    def run(self, input_file, output_dir, case_id=None, transform=None):
+    def run(self, input_file, output_dir, case_id=None, transform=None, progress=None):
         action = self.actions.get(case_id)
         if action is not None:
             action()
+        for stage in ('load_input', 'registration', 'clustering', 'outlier_removal', 'output'):
+            if progress is not None:
+                progress(stage)
         out = Path(output_dir) / case_id
         return types.SimpleNamespace(
             output_dir=out, tracts_dir=out / 'AnatomicalTracts',
@@ -222,6 +225,7 @@ class ProtocolTests(unittest.TestCase):
                          ['atlas_dir', 'input_file', 'output_dir'])
         self.assertNotIn('atomic_publish', submit.inputSchema['properties'])
         self.assertNotIn('slicer', submit.inputSchema['properties'])
+        self.assertNotIn('ctx', submit.inputSchema['properties'])
         cancel, clear = tools['wma_cancel_job'], tools['wma_clear_pipeline_cache']
         self.assertEqual(cancel.inputSchema['required'], ['job_id'])
         self.assertTrue(cancel.annotations.destructiveHint)
@@ -285,6 +289,28 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual((r['compare']['subjects'], r['compare']['tract_fibers']),
                          (1, {'T_AF_left': [3]}))
         self.assertTrue(r['outside_error'])
+
+    def test_sync_submit_sends_one_progress_notification_per_stage(self):
+        out = self.root / 'out-progress'
+        seen = []
+
+        async def on_progress(progress, total, message):
+            seen.append((progress, total, message))
+
+        async def scenario(session):
+            res = await session.call_tool('wma_parcellate_subject', {
+                'input_file': str(self.data / 'sub-02.vtp'), 'output_dir': str(out),
+                'atlas_dir': str(self.atlas), 'async_mode': False, 'wait_timeout_s': 20},
+                progress_callback=on_progress)
+            return json.loads(res.content[0].text)
+
+        status = self._session(scenario)
+        self.assertEqual((status['status'], status['stage'], status['stage_index']),
+                         ('succeeded', 'output', 6))
+        # The fake finishes before the first poll: all stages are replayed, in order.
+        self.assertEqual(seen, [(i, 6, name) for i, name in enumerate(
+            ('prepare', 'load_input', 'registration', 'clustering', 'outlier_removal',
+             'output'), start=1)])
 
     def test_event_loop_stays_responsive_while_waiting(self):
         import anyio
@@ -362,7 +388,8 @@ class ProtocolTests(unittest.TestCase):
             "class Noisy(object):\n"
             "    def __init__(self, **kw): pass\n"
             "    def close(self): pass\n"
-            "    def run(self, input_file, output_dir, case_id=None, transform=None):\n"
+            "    def run(self, input_file, output_dir, case_id=None, transform=None,\n"
+            "            progress=None):\n"
             "        print('PY_PRINT_MARK')\n"
             "        os.write(1, b'FD1_MARK\\n')\n"
             "        subprocess.run(['echo', 'CHILD_MARK'])\n"
