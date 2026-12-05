@@ -393,6 +393,24 @@ on a third RTX 3090 (`CUDA_VISIBLE_DEVICES=2`, `WMA_GPU_MAX_VRAM_GIB=8`):
 - Peak GPU memory of the server process was 686 MiB, and SIGTERM gave a clean
   shutdown.
 
+On 2026-12-05 the check ran on the first image that ships the `mcp` extra, from
+commit `644dde2` (`ghcr.io/xiaji/fast-wma:cu124-644dde2`, amd64 manifest
+`sha256:759293ebf1f0…`), on a fourth RTX 3090 (`CUDA_VISIBLE_DEVICES=5`,
+`WMA_GPU_MAX_VRAM_GIB=8`):
+
+- The download took about 24 min: the 3.3 GB layer dropped twice and resumed
+  each time. The sandbox build took 149 s.
+- There was no install step, and the sandbox was not writable. The image's own
+  packages gave WMA 0.4.1, torch 2.6.0+cu124, triton 3.2.0, mcp 1.30.0 and
+  h5py 3.16.0, and `wma mcp --help` exited with code 0.
+- The token, path and reconnect checks behaved as above.
+- Two MCP jobs (55.1 s with empty caches, 6.7 s warm) and a plain `wma org` in
+  the same container (16.3 s) gave the same output: 76 tracts with the same
+  fiber and point counts, and the same filtered, outlier-removed and retained
+  fiber counts as the `85e21a5` run.
+- Peak GPU memory of the server process was 686 MiB, and SIGTERM gave a clean
+  shutdown.
+
 ## Exit codes
 
 | Code | Meaning |
