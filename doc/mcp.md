@@ -311,8 +311,23 @@ to emulate the [Container](#container) steps:
 - Peak GPU memory per process was 686 MiB in the container and 678 MiB for the
   host `wma org`. SIGTERM again gave a clean shutdown.
 
-Not verified: the real `docker build`, Docker's `-p 127.0.0.1:8765:8765`
-mapping, and a listener on `0.0.0.0` with `--allowed-host`.
+Docker itself (no GPU): the workflow
+[`mcp-docker.yml`](../.github/workflows/mcp-docker.yml) builds the `cpu` image
+and runs [`mcp_docker_check.py`](../.github/scripts/mcp_docker_check.py) on each
+change. Its first run (2026-12-05, PR #3, GitHub `ubuntu-latest`, mcp 1.30.0)
+passed all 15 checks:
+
+- `-p 127.0.0.1:8765:8765`, server on `0.0.0.0` with
+  `--allowed-host '127.0.0.1:*' --allowed-host 'localhost:*'`: 401 without a
+  token and with a wrong token; the 8 tools; `wma_doctor`; a listing inside
+  `/data`; `/etc/hostname` refused as outside the allowed roots; a wrong `Host`
+  header gave 421 and a browser `Origin` gave 403; `docker stop` gave exit code 0
+  after 0.5 s with a clean uvicorn shutdown.
+- `-p 0.0.0.0:8766:8765` with only `--allowed-host <host-ip>:8766`: a client on
+  `<host-ip>:8766` listed the tools, and `Host: 127.0.0.1:8766` gave 421.
+- `--host 0.0.0.0` without a token exited with code 2.
+- The `mcp` extra adds 13.2 MB (uncompressed) to the `cpu` image: 424.1 MB with
+  `WMA_EXTRAS=h5`, 437.3 MB with `h5,mcp`.
 
 The run needed these workarounds, which apply to udocker 1.3.17 only, not to
 Docker with the NVIDIA Container Toolkit:
