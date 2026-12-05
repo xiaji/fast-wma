@@ -1,19 +1,123 @@
 # Fast-WMA
 
-Headless, GPU-accelerated WhiteMatterAnalysis (`whitematteranalysis`) for diffusion MRI streamline tractography registration, spectral fiber clustering, outlier removal, and white matter atlas parcellation.
+[![CI](https://github.com/xiaji/fast-wma/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaji/fast-wma/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
+[![CUDA 12.4 | 12.8](https://img.shields.io/badge/CUDA-12.4%20%7C%2012.8-76B900.svg)](Dockerfile)
+[![Container](https://img.shields.io/badge/GHCR-Docker%20%7C%20Apptainer-2496ED.svg)](.github/workflows/docker-publish.yml)
+[![License: 3D Slicer](https://img.shields.io/badge/license-3D%20Slicer%20(BSD--style)-blue.svg)](License.txt)
 
-## Install & Usage
+**Headless, GPU-accelerated WhiteMatterAnalysis (WMA) for diffusion MRI streamline tractography registration, spectral fiber clustering, outlier removal, and Slicer-free white matter parcellation (ORG, East-West, and NABA atlases).**
+
+> [!NOTE]
+> **Upstream Provenance**: Built upon **[SlicerDMRI/whitematteranalysis](https://github.com/SlicerDMRI/whitematteranalysis)** by Lauren J. O'Donnell, Fan Zhang, Isaiah Norton, et al. (Brigham and Women's Hospital, [3D Slicer License v1.0](License.txt)) and initial GPU/CPU acceleration from **[NeuroDMRI/whitematteranalysis_gpu](https://github.com/NeuroDMRI/whitematteranalysis_gpu)** by Yijie Li. See [NOTICE](NOTICE) for full attribution.
+
+## Overview
+
+- **Headless & Slicer-Free**: Runs rigid, affine, and 3D cubic B-spline nonrigid parcellation end to end in a single Python process via pure-Python/VTK transform hardening—no GUI, Xvfb, or 3D Slicer required for standard geometry/scalar `.vtk` and `.vtp` tractograms in RAS coordinates. (3D Slicer `-s` is only needed when point/cell data contains active vectors, normals, tensors, or 9-component arrays, or for unsupported `-t` pre-transforms.)
+- **CUDA/Triton & Vectorized CPU Backends**: Custom Triton kernels for pairwise streamline distances, spectral embedding, split-C nearest centroids, `O(N + R^3)` nonrigid B-spline analytic gradients, and batched `kmeans2`, with multi-GPU dispatch and a multi-threaded CPU fallback when CUDA is absent.
+- **Zero-Intermediate Execution & Caching**: In-memory tract assembly (`--keep-intermediates 0`) avoids writing 800 intermediate cluster VTP files, paired with `.npz` atlas caches and resident multi-subject GPU state reuse.
+- **Verified Numerical Fidelity**: Defaults to `float64` (`0.000e+00` max coordinate difference on 5,000-fiber parity checks; exact fiber-count parity on 340k whole-brain tractograms), with opt-in `-gpu_float32` for higher throughput.
+
+## Benchmarks
+
+Measured on dual NVIDIA RTX 3090 GPUs (PyTorch `2.8.0+cu128`, Triton `3.4.0`, `ORG-RegAtlas-100HCP` + `ORG-800FC-100HCP`). Warm `float64` zero-intermediate output matches the full-intermediate baseline (`37,323` fibers across `76` `T_*.vtp` tracts on `sub-13086`; `0.000e+00` max coordinate delta on 5,000-fiber parity checks).
+
+| Workload | Baseline | Fast-WMA | Speedup |
+| --- | ---: | ---: | ---: |
+| Whole-brain ORG (`sub-13086`, 341k fibers, `-r rig`, `float64` warm) | 125.2 s | **29.8 s** | **4.2x** |
+| Whole-brain ORG (`sub-13086`, 341k fibers, `-r rig`, `float32` warm) | 125.2 s | **25.1 s** | **5.0x** |
+| Persistent 2-subject batch (326k + 341k fibers, `-r rig`, `float64`) | — | **55.3 s** (21.2 s on 2nd subj) | Resident GPU reuse |
+| Slicer-free nonrigid ORG (5k fibers, `-r nonrig`, `keep=0` vs `2`) | 186.7 s | **54.3 s** | **3.4x** (`0.000e+00` diff) |
+
+## Quick Start
+
+### Install
+
+Pure-Python packaging ([pyproject.toml](pyproject.toml), Python `>= 3.10`) intentionally excludes `torch` and `triton` from default dependencies so installing never overwrites an existing CUDA PyTorch environment:
 
 ```shell
+# Existing Conda / virtual GPU environment
 pip install --no-build-isolation "git+https://github.com/xiaji/fast-wma.git@main"
-wma doctor
-wma list
-wma org --help
+
+# Optional extras: [h5] for ITK .h5 transforms, [mcp] for the `wma mcp` server
+pip install --no-build-isolation "whitematteranalysis[h5] @ git+https://github.com/xiaji/fast-wma.git@main"
 ```
 
-MCP server for AI clients, the container images, and running them without root
-(Apptainer): see [`doc/mcp.md`](doc/mcp.md).
+### Command-Line Interface
 
-## License & Attribution
+Inspect runtime backends, available commands, and flags directly from the CLI (`wma doctor --json`, `wma list --json`, `wma <cmd> --help`):
 
-Distributed under the [3D Slicer License v1.0](License.txt). Built upon SlicerDMRI/whitematteranalysis and NeuroDMRI/whitematteranalysis_gpu; see [NOTICE](NOTICE) and [CITATION.cff](CITATION.cff).
+```shell
+# Probe Python, VTK, CUDA/Triton, h5py, and atlas cache status
+wma doctor
+
+# Single-subject rigid+affine parcellation (auto-detects ORG, East-West, or NABA atlas)
+wma org -i subject.vtp -o output_dir -a /path/to/ORG-Atlases -r rig -j 4 -gpu on
+
+# Nonrigid B-spline parcellation with fused analytic GPU gradients
+WMA_NONRIGID_ANALYTIC_GRAD=1 wma org -i subject.vtp -o output_dir -a /path/to/ORG-Atlases -r nonrig -j 4 -gpu on
+
+# Persistent multi-subject batch parcellation
+wma org --input-dir subjects/ -o batch_out -a /path/to/ORG-Atlases -r rig -j 4 -gpu on --continue-on-error
+
+# Standalone pure-Python/VTK transform hardening (.tfm or .h5; add -i to invert)
+wma harden --pure-python -j 4 input_dir output_dir -t transform.tfm
+```
+
+Outputs are published atomically to `<output_dir>/<case_id>/AnatomicalTracts/T_*.vtp` alongside `qc_summary.json` (and `batch_qc_summary.json` in batch mode). All legacy `wm_*.py` scripts remain available on `PATH`.
+
+### Python SDK
+
+Typed SDK interfaces live in [whitematteranalysis/pipelines/org.py](whitematteranalysis/pipelines/org.py):
+
+```python
+from whitematteranalysis.pipelines import ORGParcellationPipeline, parcellate_subject
+
+# Single subject
+res = parcellate_subject("sub-01.vtp", "output_dir", "/path/to/ORG-Atlases", reg_mode="rig", jobs=4, gpu=True)
+af_left = res.load_tract("T_AF_left")
+
+# Multi-subject session with resident GPU & atlas reuse
+with ORGParcellationPipeline("/path/to/ORG-Atlases", reg_mode="rig", jobs=4, gpu=True) as pipe:
+    batch = pipe.run_batch("subjects_dir/", "batch_out/", continue_on_error=True)
+```
+
+### Containers (Docker & Apptainer)
+
+Prebuilt images are published to `ghcr.io/xiaji/fast-wma` ([workflow](.github/workflows/docker-publish.yml)). Mount `/tmp/wma-cache` to persist atlas and Triton caches across runs.
+
+| Image Tag | Base Runtime | Target Hosts |
+| --- | --- | --- |
+| `:latest`, `:cu124` *(default)* | `pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime` | NVIDIA driver `>= 550` (PTX 8.4) |
+| `:cu128` | `pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime` | Blackwell / NVIDIA driver `>= 570` (PTX 8.7) |
+| `:cpu` | `python:3.11-slim-bookworm` | CPU-only hosts |
+
+```shell
+# Docker
+docker run --rm --gpus all --user "$(id -u):$(id -g)" \
+  -v /data/subjects:/input:ro -v /data/ORG-Atlases:/atlas:ro \
+  -v /data/output:/output -v /data/wma_cache:/tmp/wma-cache \
+  ghcr.io/xiaji/fast-wma:latest \
+  org --input-dir /input -o /output -a /atlas -r rig -j 4 -gpu on --continue-on-error
+
+# Apptainer / Singularity (Slurm HPC; use scripts/oci_fetch.py on unstable links)
+apptainer pull fast-wma-cu124.sif docker://ghcr.io/xiaji/fast-wma:latest
+apptainer exec --nv \
+  -B /data/subjects:/input:ro,/data/ORG-Atlases:/atlas:ro,/data/output:/output,/scratch/wma_cache:/tmp/wma-cache \
+  fast-wma-cu124.sif \
+  wma org --input-dir /input -o /output -a /atlas -r rig -j 4 -gpu on --continue-on-error
+```
+
+For the optional MCP server (`wma mcp`, `[mcp]` extra) and rootless Apptainer HPC setup, see [doc/mcp.md](doc/mcp.md).
+
+## Citation & Attribution
+
+Distributed under the [3D Slicer Contribution and Software License Agreement v1.0](License.txt) (BSD-style; redistributions must include Part B). Full codebase provenance—crediting upstream `SlicerDMRI/whitematteranalysis`, initial GPU/CPU acceleration by Yijie Li, and Triton/SDK/container engineering by `xiaji`—is recorded in [NOTICE](NOTICE) and [CITATION.cff](CITATION.cff).
+
+If you use WhiteMatterAnalysis or the ORG white matter atlas in your research, please cite:
+
+1. Zhang, F., Wu, Y., Norton, I., Rathi, Y., Makris, N., & O'Donnell, L. J. (2018). An anatomically curated fiber clustering white matter atlas for consistent white matter tract parcellation across the lifespan. *NeuroImage*, 179, 429–447.
+2. O'Donnell, L. J., Wells III, W. M., Golby, A. J., & Westin, C.-F. (2012). Unbiased groupwise registration of white matter tractography. *MICCAI*, 123–130.
+3. O'Donnell, L. J., & Westin, C.-F. (2007). Automatic tractography segmentation using a high-dimensional white matter atlas. *IEEE Transactions on Medical Imaging*, 26(11), 1562–1575.
+
+When using 3D Slicer or SlicerDMRI, please also cite Zhang et al., *JCO Clinical Cancer Informatics* (2020) and Norton et al., *Cancer Research* (2017).
