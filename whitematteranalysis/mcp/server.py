@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import signal
 import sys
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from . import core, jobs
 
@@ -34,7 +34,9 @@ _INSTRUCTIONS = (
     'wma_detect_atlas, wma_list_tractograms, wma_inspect_tractogram, then '
     'wma_parcellate_subject (async) and wma_job_status / wma_read_qc. '
     'wma_cancel_job cancels a queued job; wma_clear_pipeline_cache frees the GPU '
-    'memory of cached pipelines.')
+    'memory of cached pipelines. Before a job: wma_list_atlas_tracts gives the tract '
+    'names for tract_filter, wma_inspect_transform checks a transform file. After '
+    'several jobs: wma_compare_qc flags outlier subjects.')
 
 
 class StartupError(Exception):
@@ -168,7 +170,8 @@ def transport_security(cfg):
 
 
 def create_server(cfg, manager, policy):
-    """Build the FastMCP instance with its ten tools (§4, plus cancel and cache clear)."""
+    """Build the FastMCP instance with its 13 tools (§4, plus cancel, cache clear and
+    three read-only helpers)."""
     import anyio
     from mcp.server.fastmcp import FastMCP
     from mcp.types import ToolAnnotations
@@ -285,8 +288,35 @@ def create_server(cfg, manager, policy):
         return await in_thread(core.read_qc, policy, path, tract_filter, nonempty_only,
                                include_tracts)
 
+    async def wma_list_atlas_tracts(
+            atlas_family: Literal['auto', 'org', 'east-west', 'naba'] = 'org',
+            atlas_dir: Optional[str] = None) -> Dict[str, Any]:
+        """List the anatomical tract files a parcellation writes, per hemisphere folder.
+        Each `file` is the tract key in qc_summary.json (use it for tract_filter). Without
+        atlas_dir the names come from the built-in registry; with it, from the atlas
+        checkout (adds extra T_*.mrml tracts and cluster counts)."""
+        return await in_thread(core.list_atlas_tracts, policy, atlas_family, atlas_dir)
+
+    async def wma_inspect_transform(path: str, case_id: Optional[str] = None) -> Dict[str, Any]:
+        """Check an ITK transform (.tfm/.txt/.h5) before passing it as `transform`: block
+        types, parameter counts, and whether pure-Python hardening reads it (else the job
+        needs the server's 3D Slicer). A directory needs case_id, as in a job."""
+        return await in_thread(core.inspect_transform, policy, path, case_id,
+                               bool(cfg.slicer))
+
+    async def wma_compare_qc(paths: List[str], tract_filter: Optional[str] = None,
+                             low_retention_fraction: float = 0.5, slow_factor: float = 2.0,
+                             max_subjects: int = 200) -> Dict[str, Any]:
+        """Compare qc_summary.json of several subjects (directories, files, or a batch
+        summary): retained fibers, empty tracts, timings, with flags for failed, low
+        retention (< fraction x cohort median), slow (> factor x median) and tracts empty
+        here but non-empty in most others. tract_filter adds per-tract fiber columns."""
+        return await in_thread(core.compare_qc, policy, paths, tract_filter,
+                               low_retention_fraction, slow_factor, max_subjects)
+
     for fn in (wma_doctor, wma_detect_atlas, wma_list_tractograms, wma_inspect_tractogram,
-               wma_job_status, wma_list_jobs, wma_read_qc):
+               wma_job_status, wma_list_jobs, wma_read_qc, wma_list_atlas_tracts,
+               wma_inspect_transform, wma_compare_qc):
         server.add_tool(fn, annotations=read_only)
     server.add_tool(wma_parcellate_subject, annotations=submit_hint)
     server.add_tool(wma_cancel_job, annotations=cancel_hint)

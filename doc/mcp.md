@@ -3,7 +3,7 @@
 `wma mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server.
 AI clients (Claude Desktop, Claude Code, Cursor and others) can then inspect
 tractograms and atlases, queue ORG parcellations and read QC results through
-10 tools. The server is an optional extra: without it, the `wma` CLI and the
+13 tools. The server is an optional extra: without it, the `wma` CLI and the
 Python SDK are unchanged.
 
 ## Install
@@ -184,6 +184,9 @@ needed. SIGTERM stops the server with a clean shutdown.
 | `wma_job_status` | read-only | Status, timings, log tail and, when finished, the QC summary of one job |
 | `wma_list_jobs` | read-only | Queued, running and recent jobs of this server process |
 | `wma_read_qc` | read-only | Reads a subject `qc_summary.json` or a `batch_qc_summary.json` (file or its directory), with tract filters |
+| `wma_list_atlas_tracts` | read-only | Lists the tract files a parcellation writes (`T_AF_left.vtp` and so on), per hemisphere folder. Each name is also the tract key in `qc_summary.json`. Without `atlas_dir`, the names come from the built-in list of the family (ORG 74, East-West 76, NABA 78). With `atlas_dir`, they come from the atlas itself, with extra `T_*.mrml` tracts and cluster counts |
+| `wma_inspect_transform` | read-only | Checks an ITK transform (`.tfm`, `.txt`, `.h5`) before a job uses it: block types, parameter counts, and whether pure-Python hardening reads it. If it does not, the job needs the server's 3D Slicer (`--slicer`), and the reply says whether the server has one. A directory needs `case_id`, as in a job |
+| `wma_compare_qc` | read-only | Compares the QC summaries of several subjects (directories, files or a batch summary): retained fibers, empty tracts, time. Flags failed and skipped subjects, low retention, slow runs, tracts that are empty here but not in most other subjects, and missing tract files. `tract_filter` adds per-tract fiber columns |
 | `wma_cancel_job` | changes a job | Cancels a queued job: it does not run, and its output target is free again. A running or finished job is left as it is; the reply has `cancelled: false` and the reason |
 | `wma_clear_pipeline_cache` | frees memory | Closes the cached pipelines to free their GPU memory on a shared GPU. A running job keeps its pipeline until it ends; then that pipeline is closed too. The next job loads its atlas again |
 
@@ -203,7 +206,7 @@ refused at submit time.
   `wma_clear_pipeline_cache` closes them when another user needs the GPU memory.
 - The job table is in memory (`--max-jobs`, default 100 records). It is lost when
   the server stops. The outputs and `qc_summary.json` stay on disk; read them with
-  `wma_read_qc`.
+  `wma_read_qc`, or compare several subjects with `wma_compare_qc`.
 - `wma_cancel_job` cancels a queued job (status `cancelled`). A running job cannot
   be stopped: it runs to the end. On shutdown (end of stdio input; Ctrl-C or
   SIGTERM in HTTP mode) the server fails queued jobs and closes cached pipelines. A job cut off by the shutdown leaves its
@@ -422,13 +425,23 @@ commit `644dde2` (`ghcr.io/xiaji/fast-wma:cu124-644dde2`, amd64 manifest
 | `1` | The `mcp` package is missing (the message shows the install command) |
 | `2` | Invalid option or failed startup check (for example a non-loopback HTTP server without a token) |
 
+`wma_compare_qc` uses these rules. The thresholds are parameters, and the reply
+echoes them; they are starting values, not validated limits:
+
+- `low_retention`: `retained_clustered_fibers / input_fibers` is below
+  `low_retention_fraction` (default 0.5) times the median of the succeeded subjects.
+- `slow`: `stage_timings_s.total` is above `slow_factor` (default 2.0) times the median.
+- `empty_tracts_nonempty_elsewhere`: a tract has 0 fibers here, and fibers in at
+  least half of the other subjects.
+- `tracts_incomplete`: `anatomical_tracts_written` is below
+  `anatomical_tracts_expected`.
+- The three cohort rules need at least 3 subjects with the value. Paths read from a
+  batch summary (`output_dir`) must also lie inside the allowed roots.
+
 ## Not done yet
 
 The server runs one subject per job. Open items, in planned order:
 
-- Read-only tools: `wma_list_atlas_tracts` (tract names per atlas family),
-  `wma_inspect_transform` (type of an ITK `.tfm`/`.h5` file and whether pure-Python
-  hardening supports it) and `wma_compare_qc` (compare several `qc_summary.json`).
 - Progress notifications for the job stages: registration, clustering, outlier
   removal, output.
 - `wma_parcellate_batch` (wraps `ORGParcellationPipeline.run_batch()`) and

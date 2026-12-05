@@ -28,7 +28,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 HAS_MCP = sys.version_info >= (3, 10) and importlib.util.find_spec('mcp') is not None
 requires_mcp = unittest.skipUnless(HAS_MCP, 'needs the mcp package (pip install -e ".[mcp]")')
 READ_ONLY_TOOLS = ('wma_doctor', 'wma_detect_atlas', 'wma_list_tractograms',
-                   'wma_inspect_tractogram', 'wma_job_status', 'wma_list_jobs', 'wma_read_qc')
+                   'wma_inspect_tractogram', 'wma_job_status', 'wma_list_jobs', 'wma_read_qc',
+                   'wma_list_atlas_tracts', 'wma_inspect_transform', 'wma_compare_qc')
 
 
 def _clean_env(**extra):
@@ -249,6 +250,16 @@ class ProtocolTests(unittest.TestCase):
                                        nonempty_only=True)
             r['cancel'] = await self._call(session, 'wma_cancel_job', job_id=r['submit']['job_id'])
             r['clear'] = await self._call(session, 'wma_clear_pipeline_cache')
+            r['tracts'] = await self._call(session, 'wma_list_atlas_tracts',
+                                           atlas_dir=str(self.atlas))
+            tfm = self.root / 'affine.tfm'
+            tfm.write_text('#Insight Transform File V1.0\n# Transform 0\n'
+                           'Transform: AffineTransform_double_3_3\n'
+                           'Parameters: 1 0 0 0 1 0 0 0 1 0 0 0\nFixedParameters: 0 0 0\n')
+            r['tfm'] = await self._call(session, 'wma_inspect_transform', path=str(tfm))
+            r['compare'] = await self._call(session, 'wma_compare_qc',
+                                            paths=[str(self.root / 'qc' / 'sub-00')],
+                                            tract_filter='af')
             outside = await session.call_tool('wma_list_tractograms', {'directory': '/'})
             r['outside_error'] = outside.isError
             return r
@@ -265,6 +276,14 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(list(r['qc']['tracts']), ['T_AF_left'])
         self.assertEqual((r['cancel']['cancelled'], r['cancel']['status']), (False, 'succeeded'))
         self.assertEqual(r['clear']['closed_pipelines'], 1)
+        # Tract files match the outputs a real run writes for the synthetic atlas
+        # (test_org_pipeline_cli) and are the keys of qc_summary.json.
+        self.assertEqual(sorted(t['file'] for t in r['tracts']['tracts']),
+                         ['T_AF_left.vtp', 'T_AF_right.vtp', 'T_CC1.vtp'])
+        self.assertEqual((r['tfm']['pure_python_supported'], r['tfm']['overall_kind']),
+                         (True, 'linear'))
+        self.assertEqual((r['compare']['subjects'], r['compare']['tract_fibers']),
+                         (1, {'T_AF_left': [3]}))
         self.assertTrue(r['outside_error'])
 
     def test_event_loop_stays_responsive_while_waiting(self):

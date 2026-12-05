@@ -572,3 +572,305 @@ def read_qc(policy, path, tract_filter=None, nonempty_only=False, include_tracts
     else:
         result['matched_tracts_count'] = None
     return result
+
+
+COMPARE_QC_MAX_SUBJECTS = 500
+COMPARE_QC_MIN_COHORT = 3
+_TRANSFORM_SUFFIXES = ('.tfm', '.txt', '.h5', '.hdf5', '.mat')
+
+
+def list_atlas_tracts(policy, atlas_family='org', atlas_dir=None):
+    """List the anatomical tract files a parcellation writes for an atlas family.
+
+    Without ``atlas_dir`` the names come from the built-in registry
+    (``ATLAS_SPECS``). With ``atlas_dir`` they come from the atlas checkout,
+    using the pipeline's own rule, so ``atlas.json`` overrides and extra
+    ``T_*.mrml`` files (such as ORG's ``T_FalsePositive``) are included. Each
+    ``file`` is also the key of the tract in ``qc_summary.json``.
+    """
+    from ..atlases import ATLAS_SPECS, normalize_atlas_family
+
+    family = normalize_atlas_family(atlas_family)
+    if atlas_dir is None:
+        if family == 'auto':
+            raise ValueError('atlas_family=auto needs atlas_dir')
+        spec = ATLAS_SPECS[family]
+        tasks = ([(f'{t}_left.vtp', 'tracts_left_hemisphere', None) for t in spec.hemispheric_tracts]
+                 + [(f'{t}_right.vtp', 'tracts_right_hemisphere', None) for t in spec.hemispheric_tracts]
+                 + [(f'{t}.vtp', 'tracts_commissural', None) for t in spec.commissural_tracts])
+        source, base_dir = 'registry', None
+    else:
+        from ..atlases import resolve_atlas
+        from ..pipelines.org import _collect_tract_tasks
+
+        root = policy.resolve(atlas_dir, 'atlas_dir')
+        resolved = resolve_atlas(root, family=family, validate_mrml=True)
+        tasks = _collect_tract_tasks(
+            resolved.fc_dir, resolved.cluster_names, resolved.location_data,
+            hemispheric_tracts=resolved.hemispheric_tracts,
+            commissural_tracts=resolved.commissural_tracts)
+        family, source, base_dir = resolved.family, 'atlas_dir', str(resolved.base_dir)
+
+    tracts = []
+    for out_name, folder, members in tasks:
+        entry = {'file': out_name, 'tract': out_name[:-len('.vtp')], 'folder': folder}
+        if members is not None:
+            entry['clusters'] = len(members)
+        tracts.append(entry)
+    tracts.sort(key=lambda e: (e['folder'], e['file']))
+    folders = {}
+    for entry in tracts:
+        folders[entry['folder']] = folders.get(entry['folder'], 0) + 1
+    return {
+        'atlas_family': family,
+        'source': source,
+        'base_dir': base_dir,
+        'tract_files': len(tracts),
+        'files_per_folder': folders,
+        'tracts': tracts,
+    }
+
+
+def inspect_transform(policy, path, case_id=None, slicer_configured=False):
+    """Report the blocks of an ITK transform and whether a job can use it (read-only).
+
+    ``supported`` uses the pipeline's own test: ``read_itk_transform_ras``
+    must read the file in both directions. A directory is resolved per
+    ``case_id`` like ``wma parcellate -t <dir>`` does. Parameter values are
+    never returned (a BSpline file holds a large array), only their counts.
+    """
+    from ..pipelines.org import resolve_subject_transform
+    from ..transform import (classify_itk_transform_block, read_itk_transform_blocks,
+                             read_itk_transform_ras)
+
+    target = policy.resolve(path, 'path')
+    if target.is_dir():
+        if not case_id:
+            raise ValueError(f'{target} is a directory: pass case_id to pick '
+                             'itk_txform_<case_id>.tfm or <case_id>.tfm')
+        # Resolve again: the chosen file may be a symlink out of the roots.
+        target = policy.resolve(resolve_subject_transform(str(target), case_id), 'path')
+    elif not target.is_file():
+        raise FileNotFoundError(f'Transform file does not exist: {target}')
+    if target.suffix.lower() not in _TRANSFORM_SUFFIXES:
+        raise ValueError(f'Expected a transform file ({", ".join(_TRANSFORM_SUFFIXES)}), '
+                         f'got {target.name}')
+
+    result = {'path': str(target), 'file_size_bytes': target.stat().st_size}
+    file_format, blocks, reason = read_itk_transform_blocks(target)
+    block_rows, block_reasons = [], []
+    for i, (tx_type, params, fixed) in enumerate(blocks or ()):
+        kind, why = classify_itk_transform_block(tx_type, params, fixed)
+        block_rows.append({'index': i, 'transform_type': tx_type, 'kind': kind,
+                           'parameters': len(params), 'fixed_parameters': len(fixed)})
+        if why is not None:
+            block_rows[-1]['unsupported_reason'] = why
+            block_reasons.append(f'block {i}: {why}')
+
+    supported = False
+    if blocks is not None:
+        try:
+            supported = all(read_itk_transform_ras(str(target), inverse=inv) is not None
+                            for inv in (False, True))
+        except ValueError as exc:  # singular linear matrix
+            reason = str(exc)
+        if not supported and reason is None:
+            reason = '; '.join(block_reasons) or 'pure-Python hardening could not read the file'
+    kinds = [r['kind'] for r in block_rows if r['kind'] != 'composite']
+    result.update(
+        format=file_format,
+        blocks=block_rows,
+        overall_kind=('linear' if kinds and all(k == 'linear' for k in kinds)
+                      else 'nonlinear' if 'bspline' in kinds else 'unknown'),
+        pure_python_supported=supported,
+        unsupported_reason=None if supported else reason,
+        needs_slicer=not supported,
+        server_has_slicer=bool(slicer_configured),
+    )
+    if supported:
+        result['job_outcome'] = 'pure-Python hardening (unless the input has tensor arrays)'
+    elif slicer_configured:
+        result['job_outcome'] = 'hardened with the server\'s 3D Slicer'
+    else:
+        result['job_outcome'] = ('a job with this transform fails: the server has no 3D Slicer '
+                                 '(--slicer / WMA_MCP_SLICER)')
+    return result
+
+
+def _num(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _median(values):
+    vals = sorted(v for v in values if v is not None)
+    if not vals:
+        return None
+    mid = len(vals) // 2
+    return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def _subject_row(qc_path, data, status='ok', record=None):
+    record = record or {}
+    tracts = data.get('tracts') if isinstance(data.get('tracts'), dict) else None
+    timings = data.get('stage_timings_s') or record.get('stage_timings_s') or {}
+    input_fibers = _num(data.get('input_fibers'))
+    retained = _num(data.get('retained_clustered_fibers'))
+    if retained is None:
+        retained = _num(record.get('retained_clustered_fibers'))
+    row = {
+        'case_id': data.get('case_id') or record.get('case_id'),
+        'status': status,
+        'qc_summary_path': str(qc_path) if qc_path is not None else None,
+        'atlas_family': data.get('atlas_family'),
+        'reg_mode': data.get('reg_mode'),
+        'input_fibers': input_fibers,
+        'filtered_fibers': _num(data.get('filtered_fibers')),
+        'retained_clustered_fibers': retained,
+        'retained_fraction_of_input': (round(retained / input_fibers, 6)
+                                       if retained is not None and input_fibers else None),
+        'anatomical_tracts_written': _num(data.get('anatomical_tracts_written')),
+        'anatomical_tracts_expected': _num(data.get('anatomical_tracts_expected')),
+        'total_seconds': _num(timings.get('total')) if isinstance(timings, dict) else None,
+        'empty_tracts': (sorted(n for n, e in tracts.items()
+                                if not (isinstance(e, dict) and (_num(e.get('fibers')) or 0) > 0))
+                         if tracts is not None else None),
+        'flags': [],
+    }
+    if record.get('error'):
+        row['error'] = str(record['error'])
+    if row['total_seconds'] is None:
+        row['total_seconds'] = _num(record.get('total_seconds'))
+    return row, tracts
+
+
+def compare_qc(policy, paths, tract_filter=None, low_retention_fraction=0.5,
+               slow_factor=2.0, max_subjects=200):
+    """Compare QC summaries across subjects and flag outliers (read-only).
+
+    ``paths`` holds subject directories, ``qc_summary.json`` files, batch
+    output directories or ``batch_qc_summary.json`` files; a batch expands
+    to its subjects. Every path read from a batch summary passes the path
+    policy too. Flags relative to the cohort need at least
+    ``COMPARE_QC_MIN_COHORT`` subjects with values:
+
+    * ``failed`` / ``skipped``: batch status.
+    * ``low_retention``: ``retained_fraction_of_input`` below
+      ``low_retention_fraction`` x the cohort median.
+    * ``slow``: ``total_seconds`` above ``slow_factor`` x the cohort median.
+    * ``empty_tracts_nonempty_elsewhere``: a tract with 0 fibers here that
+      has fibers in at least half of the other subjects.
+    * ``tracts_incomplete``: fewer tract files written than expected.
+    """
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
+    paths = list(paths or ())
+    max_subjects = int(max_subjects)
+    if not 1 <= max_subjects <= COMPARE_QC_MAX_SUBJECTS:
+        raise ValueError(f'max_subjects must be between 1 and {COMPARE_QC_MAX_SUBJECTS}, '
+                         f'got {max_subjects}')
+    if not paths:
+        raise ValueError('paths must name at least one QC summary or directory')
+    if not 0 < float(low_retention_fraction) <= 1:
+        raise ValueError(f'low_retention_fraction must be in (0, 1], got {low_retention_fraction}')
+    if float(slow_factor) < 1:
+        raise ValueError(f'slow_factor must be >= 1, got {slow_factor}')
+
+    def load(qc_path):
+        with open(qc_path, 'r', encoding='utf-8') as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError(f'{qc_path} does not hold a JSON object')
+        return data
+
+    rows, tract_tables = [], []
+    for item in paths:
+        qc_path = _qc_file(policy, policy.resolve(item, 'path'))
+        data = load(qc_path)
+        if qc_path.name != 'batch_qc_summary.json':
+            row, tracts = _subject_row(qc_path, data)
+            rows.append(row)
+            tract_tables.append(tracts)
+            continue
+        for record in data.get('subjects') or ():
+            if not isinstance(record, dict):
+                continue
+            status = record.get('status') or 'ok'
+            sub_qc, sub_data = None, {}
+            if record.get('output_dir'):
+                # output_dir is file content: it must pass the policy like any argument.
+                candidate = policy.resolve(Path(str(record['output_dir'])) / 'qc_summary.json',
+                                           'output_dir in batch_qc_summary.json')
+                if candidate.is_file():
+                    sub_qc, sub_data = candidate, load(candidate)
+            row, tracts = _subject_row(sub_qc, sub_data, status=status, record=record)
+            rows.append(row)
+            tract_tables.append(tracts)
+        if len(rows) > max_subjects:
+            break
+    if len(rows) > max_subjects:
+        raise ValueError(f'more than max_subjects={max_subjects} subjects; '
+                         'pass fewer paths or raise max_subjects')
+
+    ok_rows = [r for r in rows if r['status'] == 'ok']
+    med_ratio = _median(r['retained_fraction_of_input'] for r in ok_rows)
+    med_seconds = _median(r['total_seconds'] for r in ok_rows)
+    n_ratio = sum(r['retained_fraction_of_input'] is not None for r in ok_rows)
+    n_seconds = sum(r['total_seconds'] is not None for r in ok_rows)
+    nonempty_count = {}
+    for row, tracts in zip(rows, tract_tables):
+        if row['status'] == 'ok' and tracts is not None:
+            for name in tracts:
+                if name not in row['empty_tracts']:
+                    nonempty_count[name] = nonempty_count.get(name, 0) + 1
+    n_with_tracts = sum(1 for r, t in zip(rows, tract_tables) if r['status'] == 'ok' and t is not None)
+
+    for row, tracts in zip(rows, tract_tables):
+        flags = row['flags']
+        if row['status'] != 'ok':
+            flags.append(row['status'])
+            continue
+        ratio = row['retained_fraction_of_input']
+        if (n_ratio >= COMPARE_QC_MIN_COHORT and ratio is not None and med_ratio
+                and ratio < low_retention_fraction * med_ratio):
+            flags.append('low_retention')
+        if (n_seconds >= COMPARE_QC_MIN_COHORT and row['total_seconds'] is not None
+                and med_seconds and row['total_seconds'] > slow_factor * med_seconds):
+            flags.append('slow')
+        if tracts is not None and n_with_tracts >= COMPARE_QC_MIN_COHORT:
+            others = n_with_tracts - 1
+            missing = [n for n in row['empty_tracts'] if 2 * nonempty_count.get(n, 0) >= others]
+            if missing:
+                flags.append('empty_tracts_nonempty_elsewhere')
+                row['empty_tracts_nonempty_elsewhere'] = missing
+        written, expected = row['anatomical_tracts_written'], row['anatomical_tracts_expected']
+        if written is not None and expected is not None and written < expected:
+            flags.append('tracts_incomplete')
+
+    result = {
+        'subjects': len(rows),
+        'ok_subjects': len(ok_rows),
+        'flagged_subjects': sum(1 for r in rows if r['flags']),
+        'thresholds': {
+            'low_retention_fraction': float(low_retention_fraction),
+            'slow_factor': float(slow_factor),
+            'min_cohort_for_relative_flags': COMPARE_QC_MIN_COHORT,
+        },
+        'cohort': {
+            'median_retained_fraction_of_input': med_ratio,
+            'median_retained_clustered_fibers': _median(
+                r['retained_clustered_fibers'] for r in ok_rows),
+            'median_total_seconds': med_seconds,
+            'atlas_families': sorted({r['atlas_family'] for r in rows if r['atlas_family']}),
+            'reg_modes': sorted({r['reg_mode'] for r in rows if r['reg_mode']}),
+        },
+        'rows': rows,
+    }
+    if tract_filter:
+        # One column per matching tract, in the order of ``rows``; None = no value.
+        def fibers(table, name):
+            entry = (table or {}).get(name)
+            return _num(entry.get('fibers')) if isinstance(entry, dict) else None
+
+        names = sorted({n for t in tract_tables if t for n in filter_tracts(t, tract_filter)})
+        result['tract_fibers'] = {name: [fibers(t, name) for t in tract_tables] for name in names}
+    return result
