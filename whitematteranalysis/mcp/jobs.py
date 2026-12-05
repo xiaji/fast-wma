@@ -2,10 +2,11 @@
 
 One worker thread runs jobs in FIFO order (one subject, a batch of subjects,
 or a pure-Python transform hardening), an output-target table rejects two live
-jobs for the same ``<output_dir>/<case_id>``, a queued job can be cancelled, an LRU cache keeps ``ORGParcellationPipeline`` instances (and can
-be cleared to free GPU memory), a stdout tee feeds each job's log, and stale
+jobs for the same ``<output_dir>/<case_id>``, a queued job can be cancelled, an
+LRU cache keeps ``ORGParcellationPipeline`` instances (and can be cleared to free
+GPU memory), a stdout tee feeds each job's log, stale
 ``.staging_<case_id>_<pid>`` directories of dead processes are removed before a
-job starts.
+job starts, and an optional ``JobStore`` keeps the job table across restarts.
 """
 
 import collections
@@ -22,6 +23,7 @@ import time
 import uuid
 
 from .core import TRACTOGRAPHY_SUFFIXES
+from .job_store import JobStore
 
 ATLAS_FAMILIES = ('auto', 'org', 'east-west', 'naba')
 REG_MODES = ('rig', 'nonrig')
@@ -31,6 +33,8 @@ WAIT_TIMEOUT_MAX_S = 600.0
 TAIL_LOG_MAX = 200
 LIST_JOBS_MAX = 100
 LOG_LINES_KEPT = 500
+STORED_LOG_LINES = 200  # log lines of each job written to the job store
+RESTART_FAILURE = 'The server stopped before the job finished'
 NONRIG_ENV = 'WMA_NONRIGID_ANALYTIC_GRAD'
 PREPARE_STAGE = 'prepare'  # stale staging cleanup, pipeline build and atlas load
 HARDEN_STAGE = 'harden'
@@ -552,12 +556,55 @@ class Job(object):
         end = self._t_end if self._t_end is not None else time.monotonic()
         return round(end - self._t_start, 2)
 
+    def to_record(self):
+        """The job as JSON-ready data for the job store."""
+        return {
+            'job_id': self.job_id, 'seq': self.seq, 'kind': self.kind, 'status': self.status,
+            'spec': self.spec, 'created_at': self.created_at, 'started_at': self.started_at,
+            'finished_at': self.finished_at, 'elapsed_seconds': self.elapsed_seconds,
+            'stage': self.stage, 'stage_history': [dict(e) for e in self.stage_history],
+            'subject': self.subject, 'log': list(self.log)[-STORED_LOG_LINES:],
+            'result': self.result, 'error': self.error,
+        }
+
+    @classmethod
+    def from_record(cls, rec):
+        """A finished job from a stored record. A job that was queued or running
+        when its server stopped comes back failed; nothing runs it again."""
+        job = cls(rec['spec'], int(rec['seq']))
+        job.job_id = str(rec['job_id'])
+        job.status = rec['status']
+        if job.kind not in JOB_KINDS or job.status not in JOB_STATUSES:
+            raise ValueError(f'kind {job.kind!r} / status {job.status!r}')
+        job.created_at = rec.get('created_at')
+        job.started_at = rec.get('started_at')
+        job.finished_at = rec.get('finished_at')
+        job.stage = rec.get('stage')
+        job.stage_history = [dict(e) for e in rec.get('stage_history') or []]
+        job.subject = rec.get('subject')
+        job.log.extend(rec.get('log') or [])
+        job.result = rec.get('result')
+        job.error = rec.get('error')
+        elapsed = rec.get('elapsed_seconds')
+        if job.status in ('queued', 'running'):
+            job.status = 'failed'
+            job.error = {'type': 'RuntimeError', 'message': RESTART_FAILURE}
+            job.finished_at = _now()
+            job.log.append(f'[wma-mcp] {RESTART_FAILURE}; marked failed at restart')
+        elif elapsed is not None:
+            job._t_start, job._t_end = 0.0, float(elapsed)
+        job.done.set()
+        return job
+
 
 class JobManager(object):
     """Single-worker FIFO job queue with an output-target table (§5.1)."""
 
     def __init__(self, pipeline_factory=None, max_cached_pipelines=1, max_jobs=100,
-                 staging_cleanup=True, slicer=None, no_xvfb=False, gpu_strict=None):
+                 staging_cleanup=True, slicer=None, no_xvfb=False, gpu_strict=None,
+                 job_store=None):
+        """``job_store`` is the path of the job-table file, or None to keep jobs
+        in memory only (see ``JobStore``)."""
         if int(max_jobs) < 1:
             raise ValueError('max_jobs must be >= 1')
         self.max_jobs = int(max_jobs)
@@ -574,6 +621,18 @@ class JobManager(object):
         self._closed = False
         self._worker = None
         self._child = None  # the running harden subprocess, stopped on shutdown
+        self._store = None
+        self.store_info = {'path': None, 'persistent': False, 'reason': 'disabled',
+                           'restored_jobs': 0, 'marked_failed': 0}
+        if job_store is not None:
+            store = JobStore(job_store)
+            records = store.open()
+            self.store_info = store.info
+            if records is not None:
+                self._store = store
+                with self._lock:
+                    self._restore(records)
+                    self._save()
         self._ensure_worker()
 
     # ----- public API -------------------------------------------------
@@ -606,6 +665,7 @@ class JobManager(object):
                 self._targets[target] = job.job_id
             self._evict_finished()
             self._queue.put(job)
+            self._save()
             out = {'job_id': job.job_id, 'kind': job.kind, 'status': job.status}
             if job.kind == 'subject':
                 out.update(case_id=spec['case_id'], input_file=spec['input_file'])
@@ -726,13 +786,51 @@ class JobManager(object):
         if self._worker is not None and timeout:
             self._worker.join(timeout)
         self._cache.close_all()
+        # A job that is still running keeps saving its end; the process exit
+        # releases the store lock then.
+        if self._store is not None and not (self._worker and self._worker.is_alive()):
+            self._store.close()
 
     # ----- internals --------------------------------------------------
     def _get(self, job_id):
         job = self._jobs.get(job_id)
         if job is None:
-            raise KeyError(f'Unknown job_id {job_id!r} (jobs are kept in memory only)')
+            where = ('kept across restarts' if self._store is not None
+                     else 'kept in memory only')
+            raise KeyError(f'Unknown job_id {job_id!r} (the server keeps the last '
+                           f'{self.max_jobs} jobs, {where})')
         return job
+
+    def _restore(self, records):
+        """Load stored jobs (oldest first), newest ``max_jobs`` of them."""
+        restored = []
+        for rec in records:
+            try:
+                job = Job.from_record(rec)
+                self._summary(job)  # the record has what status() needs
+            except Exception as exc:  # one bad record must not stop the server
+                print(f'wma mcp: warning: skipped a stored job record: {exc!r}', file=sys.stderr)
+                continue
+            if job.job_id not in self._jobs:
+                restored.append((job, rec.get('status')))
+                self._jobs[job.job_id] = job
+        for job_id in list(self._jobs)[:max(0, len(self._jobs) - self.max_jobs)]:
+            del self._jobs[job_id]
+        self._seq = max([job.seq for job in self._jobs.values()] + [0])
+        self.store_info['restored_jobs'] = len(self._jobs)
+        self.store_info['marked_failed'] = sum(
+            1 for job, old in restored if job.job_id in self._jobs and old in ('queued', 'running'))
+
+    def _save(self):
+        """Write the job table to the store, if there is one (never raises)."""
+        if self._store is None:
+            return
+        try:
+            records = [job.to_record() for job in self._jobs.values()]
+        except Exception as exc:
+            print(f'wma mcp: warning: could not save the job table: {exc!r}', file=sys.stderr)
+            return
+        self._store.save(records)
 
     def _queue_position(self, job):
         if job.status != 'queued':
@@ -811,6 +909,7 @@ class JobManager(object):
             stages = job_stages(job.kind)
             pos = f'{stages.index(stage) + 1}/{len(stages)}' if stage in stages else '?'
             job.log.append(f'{prefix}stage {pos}: {stage}')
+            self._save()
 
     @staticmethod
     def _close_stage(job, now):
@@ -829,6 +928,7 @@ class JobManager(object):
             if self._targets.get(target) == job.job_id:
                 del self._targets[target]
         job.done.set()
+        self._save()
 
     def _ensure_worker(self):
         """Restart the worker if it died; its running job is marked failed (§5.1)."""
@@ -854,6 +954,7 @@ class JobManager(object):
                 job.started_at = _now()
                 job._t_start = time.monotonic()
                 self._current = job
+                self._save()
             result = error = None
             try:
                 result = self._execute(job)

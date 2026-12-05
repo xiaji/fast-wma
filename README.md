@@ -80,7 +80,11 @@ af_left = res.load_tract("T_AF_left")
 # Multi-subject session with resident GPU & atlas reuse
 with ORGParcellationPipeline("/path/to/ORG-Atlases", reg_mode="rig", jobs=4, gpu=True) as pipe:
     batch = pipe.run_batch("subjects_dir/", "batch_out/", continue_on_error=True)
+    # Per-run overrides reuse the resident atlas; pipe.config is not changed.
+    extra = pipe.run("sub-02.vtp", "output_dir", reg_mode="nonrig", keep_intermediates=1)
 ```
+
+`run()` and `run_batch()` accept `jobs`, `verbose`, `keep_intermediates`, `reg_mode`, `fiber_length`, `fiber_length_max`, `outlier_std` and `outlier_sigma` for one call. GPU settings are fixed per pipeline.
 
 ### Containers (Docker & Apptainer for Slurm HPC)
 

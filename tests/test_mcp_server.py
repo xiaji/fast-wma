@@ -1028,6 +1028,126 @@ class JobManagerTests(_TmpDirCase):
         self.assertIn('stage two', sink.getvalue())
         self.assertEqual(self.mgr.status(res['job_id'], tail_log_lines=0)['log_tail'], [])
 
+    # ----- job store ----------------------------------------------------
+    def _store_manager(self, store, **kw):
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            mgr = self._manager(job_store=str(store), **kw)
+        return mgr, err.getvalue()
+
+    def test_job_table_survives_a_restart_and_unfinished_jobs_come_back_failed(self):
+        store = self.tmp / 'state' / 'jobs.json'
+        mgr, _ = self._store_manager(store)
+        try:
+            self.assertEqual(mgr.store_info['persistent'], True)
+            ok = self._run('sub-01', mgr=mgr)
+            self.reg.actions['sub-02'] = lambda: (_ for _ in ()).throw(ValueError('bad input'))
+            bad = self._run('sub-02', mgr=mgr)
+            started, release = self._blocker('sub-03')
+            running_id = mgr.submit(self._spec('sub-03'))['job_id']
+            self.assertTrue(started.wait(10))
+            queued_id = mgr.submit(self._spec('sub-01', case_id='later'))['job_id']
+            # What the file holds if the server is killed now.
+            snapshot = store.read_bytes()
+            self.assertEqual(oct(store.stat().st_mode & 0o777), '0o600')
+            running_stage = mgr.status(running_id)['stage']
+            release.set()
+            self.assertTrue(mgr.wait(queued_id, 30))
+        finally:
+            mgr.shutdown(timeout=10)
+        store.write_bytes(snapshot)
+
+        mgr2, _ = self._store_manager(store)
+        try:
+            self.assertEqual((mgr2.store_info['restored_jobs'], mgr2.store_info['marked_failed']),
+                             (4, 2))
+            again = mgr2.status(ok['job_id'], include_tracts=True)
+            for key in ('status', 'result', 'created_at', 'finished_at', 'elapsed_seconds',
+                        'stage', 'stage_history', 'case_id'):
+                self.assertEqual(again[key], ok[key], key)
+            self.assertEqual(mgr2.status(bad['job_id'])['error'], bad['error'])
+            lost = mgr2.status(running_id)
+            self.assertEqual((lost['status'], lost['error']['message'], lost['stage']),
+                             ('failed', jobs.RESTART_FAILURE, running_stage))
+            self.assertIn(jobs.RESTART_FAILURE, lost['log_tail'][-1])
+            self.assertEqual(mgr2.status(queued_id)['error']['message'], jobs.RESTART_FAILURE)
+            self.assertEqual(mgr2.list_jobs()['total_tracked'], 4)
+            # Nothing reruns, the targets are free and new jobs continue the sequence.
+            self.assertEqual(len(self.reg.run_settings), 4)  # the 4 runs of the first manager
+            new = self._run('sub-03', mgr=mgr2)
+            self.assertEqual(new['status'], 'succeeded')
+            self.assertGreater(mgr2._jobs[new['job_id']].seq, mgr2._jobs[queued_id].seq)
+        finally:
+            mgr2.shutdown(timeout=10)
+        saved = json.loads(store.read_text())
+        self.assertEqual([r['status'] for r in saved['jobs']],
+                         ['succeeded', 'failed', 'failed', 'failed', 'succeeded'])
+
+        mgr3, _ = self._store_manager(store, max_jobs=2)  # the cap applies on restore
+        try:
+            self.assertEqual([j['job_id'] for j in mgr3.list_jobs()['jobs']],
+                             [new['job_id'], queued_id])
+        finally:
+            mgr3.shutdown(timeout=10)
+
+    def test_a_second_manager_neither_reads_nor_writes_a_locked_store(self):
+        store = self.tmp / 'jobs.json'
+        owner, _ = self._store_manager(store)
+        try:
+            started, release = self._blocker('sub-01')
+            live = owner.submit(self._spec('sub-01'))['job_id']
+            self.assertTrue(started.wait(10))
+            before = store.read_bytes()
+            other, warning = self._store_manager(store)
+            try:
+                self.assertFalse(other.store_info['persistent'])
+                self.assertIn('another wma mcp server', other.store_info['reason'])
+                self.assertIn('not kept across restarts', warning)
+                self.assertEqual(other.list_jobs()['total_tracked'], 0)
+                self.assertEqual(self._run('sub-02', mgr=other)['status'], 'succeeded')
+                self.assertEqual(store.read_bytes(), before)
+            finally:
+                other.shutdown(timeout=10)
+            self.assertEqual(owner.status(live)['status'], 'running')
+            release.set()
+            self.assertTrue(owner.wait(live, 30))
+        finally:
+            owner.shutdown(timeout=10)
+
+    def test_unreadable_store_is_moved_aside_and_a_newer_one_left_alone(self):
+        store = self.tmp / 'jobs.json'
+        store.write_text('{not json')
+        mgr, warning = self._store_manager(store)
+        try:
+            self.assertTrue(mgr.store_info['persistent'])
+            self.assertIn('moved it to', warning)
+            aside = list(self.tmp.glob('jobs.json.corrupt-*'))
+            self.assertEqual(len(aside), 1)
+            self.assertEqual(aside[0].read_text(), '{not json')
+        finally:
+            mgr.shutdown(timeout=10)
+        newer = json.dumps({'version': 99, 'jobs': []})
+        store.write_text(newer)
+        mgr, _ = self._store_manager(store)
+        try:
+            self.assertFalse(mgr.store_info['persistent'])
+            self.assertIn('version 99', mgr.store_info['reason'])
+            self._run('sub-01', mgr=mgr)
+            self.assertEqual(store.read_text(), newer)
+        finally:
+            mgr.shutdown(timeout=10)
+
+    def test_a_failed_save_does_not_fail_the_job(self):
+        store = self.tmp / 'jobs.json'
+        mgr, _ = self._store_manager(store)
+        try:
+            mgr._store.path = self.tmp / 'missing-dir' / 'jobs.json'  # every save now fails
+            with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+                status = self._run('sub-01', mgr=mgr)
+            self.assertEqual(status['status'], 'succeeded')
+            self.assertIn('could not save the job table', err.getvalue())
+        finally:
+            mgr.shutdown(timeout=10)
+
     def test_pipeline_cache(self):
         self._run('sub-01')
         rel = os.path.relpath(str(self.atlas))
