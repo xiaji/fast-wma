@@ -6,3 +6,6 @@ __pycache__/
 .pytest_cache/
 .superpowers/
 .DS_Store
+# Local uv environments: CI and the Dockerfile install with pip, so no lock is kept.
+/uv.lock
+.venv/
