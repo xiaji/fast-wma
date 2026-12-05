@@ -506,7 +506,9 @@ class PipelinesSDKTests(unittest.TestCase):
                         ref_loads.append(val)
                         return val
 
-                    with patch.object(org_mod, 'load_reference', side_effect=_fake_load_ref):
+                    # The cache key resolves the device; CI has no torch.
+                    with patch.object(org_mod, 'load_reference', side_effect=_fake_load_ref), \
+                            patch.object(wma.gpu, 'get_device', return_value=fake_dev):
                         wma.gpu.set_float32(False)
                         r1 = org_mod._load_cluster_reference(
                             'c1.vtp', 400.0, 'Mean', True, 'gpu', ref_cache=ref_cache
