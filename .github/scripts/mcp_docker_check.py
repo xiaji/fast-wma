@@ -6,7 +6,7 @@ The token goes to the container through a mode-600 --env-file, never on a comman
 
 A. The documented setup (doc/mcp.md, Container): -p 127.0.0.1:8765:8765, server on
    0.0.0.0 inside the container, --allowed-host '127.0.0.1:*' 'localhost:*'.
-   401 without and with a wrong token; initialize and the 8 tools; wma_doctor;
+   401 without and with a wrong token; initialize and the tools; wma_doctor;
    wma_list_tractograms inside the root; a path outside the roots refused; a wrong
    Host header (421) and a browser Origin (403) refused; `docker stop` (SIGTERM to
    PID 1) ends with exit code 0 and a clean uvicorn shutdown.
@@ -30,7 +30,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
 TOOLS = {'wma_doctor', 'wma_detect_atlas', 'wma_list_tractograms', 'wma_inspect_tractogram',
-         'wma_parcellate_subject', 'wma_job_status', 'wma_list_jobs', 'wma_read_qc'}
+         'wma_parcellate_subject', 'wma_job_status', 'wma_list_jobs', 'wma_read_qc',
+         'wma_cancel_job', 'wma_clear_pipeline_cache'}
 INIT = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
     'protocolVersion': '2025-06-18', 'capabilities': {},
     'clientInfo': {'name': 'mcp-docker-check', 'version': '0'}}}
@@ -116,7 +117,7 @@ def part_a(image, token, env_file, data_dir):
     expect(post(url, 'wrong-token') == 401, 'A: wrong token -> 401')
     rep = asyncio.run(session(url, token))
     print('     server:', rep['server'])
-    expect(rep['tools'] == TOOLS, f"A: 8 tools listed ({len(rep['tools'])})")
+    expect(rep['tools'] == TOOLS, f"A: {len(TOOLS)} tools listed ({len(rep['tools'])})")
     srv = rep['doctor'].get('mcp_server') or {}
     expect(srv.get('transport') == 'streamable-http' and srv.get('allowed_roots') == 1,
            f'A: wma_doctor mcp_server block {srv}')
@@ -142,7 +143,7 @@ def part_b(image, token, env_file, data_dir):
     start(name, image, '0.0.0.0:8766:8765', env_file, data_dir, '--allowed-host', f'{ip}:8766')
     expect(wait_ready(name, url) == 401, f'B: {ip}:8766 reachable, no token -> 401')
     rep = asyncio.run(session(url, token, full=False))
-    expect(rep['tools'] == TOOLS, f'B: client on {ip}:8766 lists the 8 tools')
+    expect(rep['tools'] == TOOLS, f'B: client on {ip}:8766 lists the {len(TOOLS)} tools')
     expect(post('http://127.0.0.1:8766/mcp', token) == 421,
            'B: Host 127.0.0.1:8766 not in --allowed-host -> 421')
     docker('rm', '-f', name, check=False)
