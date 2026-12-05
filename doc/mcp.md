@@ -2,8 +2,8 @@
 
 `wma mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server.
 AI clients (Claude Desktop, Claude Code, Cursor and others) can then inspect
-tractograms and atlases, queue ORG parcellations and read QC results through
-13 tools. The server is an optional extra: without it, the `wma` CLI and the
+tractograms and atlases, queue ORG parcellations and transform hardening, and read
+QC results through 15 tools. The server is an optional extra: without it, the `wma` CLI and the
 Python SDK are unchanged.
 
 ## Install
@@ -181,7 +181,9 @@ needed. SIGTERM stops the server with a clean shutdown.
 | `wma_list_tractograms` | read-only | Lists `.vtk` / `.vtp` files in a directory (optionally recursive) with the inferred `case_id` |
 | `wma_inspect_tractogram` | read-only | Fiber and point counts and data arrays of one file. Legacy `.vtk` is read from its header only; `full_read=True` loads the whole file |
 | `wma_parcellate_subject` | queues work | Queues one subject's ORG parcellation into `<output_dir>/<case_id>`. Returns a `job_id`. `async_mode=False` waits up to `wait_timeout_s` (max 600 s) and sends a progress notification per stage |
-| `wma_job_status` | read-only | Status, current stage (`stage`, `stage_index` of `stage_count`, `stage_elapsed_s`), per-stage times, log tail and, when finished, the QC summary of one job |
+| `wma_parcellate_batch` | queues work | Queues several subjects as one job (wraps `ORGParcellationPipeline.run_batch()`; the atlas loads once). Inputs are `input_dir` or `input_files`; each subject goes to `<output_dir>/<case_id>`, plus `<output_dir>/batch_qc_summary.json`. Options `continue_on_error` and `skip_existing`. Returns a `job_id` at once |
+| `wma_harden_transform` | queues work | Queues a job that applies one ITK transform to every `.vtk` / `.vtp` file in `input_dir` and writes the results under the same names to `output_dir` (wraps `wma harden --pure-python`, no 3D Slicer). `inverse=True` passes `-i`. `async_mode=False` waits, as for one subject |
+| `wma_job_status` | read-only | Status, current stage (`stage`, `stage_index` of `stage_count`, `stage_elapsed_s`), per-stage times, log tail and, when finished, the result of one job (a subject's QC summary, a batch's counts, or the hardened files) |
 | `wma_list_jobs` | read-only | Queued, running and recent jobs of this server process |
 | `wma_read_qc` | read-only | Reads a subject `qc_summary.json` or a `batch_qc_summary.json` (file or its directory), with tract filters |
 | `wma_list_atlas_tracts` | read-only | Lists the tract files a parcellation writes (`T_AF_left.vtp` and so on), per hemisphere folder. Each name is also the tract key in `qc_summary.json`. Without `atlas_dir`, the names come from the built-in list of the family (ORG 74, East-West 76, NABA 78). With `atlas_dir`, they come from the atlas itself, with extra `T_*.mrml` tracts and cluster counts |
@@ -197,11 +199,47 @@ non-empty output directory: that job fails with `FileExistsError`. A second job
 for the same `<output_dir>/<case_id>` while the first is queued or running is
 refused at submit time.
 
+`wma_parcellate_batch` takes the same settings, plus:
+
+- `input_dir`: its `.vtk` / `.vtp` files, sorted by name, as `wma org` lists them
+  (hidden names are left out). Or `input_files`: a list of files. Give exactly one.
+  The `case_id` is the file name without its suffix; two inputs with one `case_id`
+  are refused. A list file is not accepted, because the paths in it would bypass
+  the allowed roots.
+- `transform`: one file for every subject, or a directory with
+  `itk_txform_<case_id>.tfm` or `<case_id>.tfm` for each subject.
+- `continue_on_error` (default false): after a subject fails, run the others.
+- `skip_existing` (default false): skip a subject whose output is complete. Without
+  it, an existing non-empty `<output_dir>/<case_id>`, or an existing
+  `batch_qc_summary.json`, refuses the whole request. With it, the job rewrites
+  `batch_qc_summary.json`.
+
+The subject list, and the per-subject transform when `transform` is a directory,
+are checked against the allowed roots and fixed at submit time.
+
+`wma_harden_transform` takes `input_dir`, `output_dir`, `transform`, `inverse`,
+`jobs` (threads) and `skip_existing`.
+
+- The transform must be linear, BSpline, or a composite of them. Otherwise the request
+  is refused; `wma_inspect_transform` tells you this in advance. Other transforms
+  need `wma harden` with 3D Slicer, outside the server.
+- A file with tensor arrays fails the job: pure Python cannot rotate tensors.
+- `output_dir` must differ from `input_dir`. If any output file already exists, the
+  request is refused, unless `skip_existing=True`, which keeps those files as they are.
+
 ## Jobs
 
-- One worker thread runs parcellation jobs one at a time, in submit order. Read-only
-  tools answer at once, also while a job runs.
-- A job goes through 6 stages. `wma_job_status` and `wma_list_jobs` show the current
+- One worker thread runs the jobs one at a time, in submit order: subject, batch
+  and harden jobs share this queue. So a harden job waits for a parcellation queued
+  before it. Read-only tools answer at once, also while a job runs.
+- The submit reply, `wma_job_status` and `wma_list_jobs` give each job's `kind`:
+  `subject`, `batch` or `harden`.
+- Each job reserves its outputs. A subject job reserves `<output_dir>/<case_id>`. A
+  batch job reserves the directory of each subject, and also
+  `<output_dir>/batch_qc_summary.json`, so two batches cannot share an `output_dir`.
+  A harden job reserves its `output_dir`. A request that needs a reserved output is
+  refused until the owning job ends.
+- A subject job goes through 6 stages. `wma_job_status` and `wma_list_jobs` show the current
   one; `wma_job_status` also has `stage_history` with the start time and seconds of
   each stage. The stages, and the `stage_timings_s` keys of `qc_summary.json` they
   cover:
@@ -218,6 +256,20 @@ refused at submit time.
   A running job shows the stage it is in. A finished job shows the last stage it
   entered, so a failed job shows where it failed. A queued or cancelled job has no
   stage.
+- A batch job goes through `prepare` once, then stages 2–6 for each subject. Its
+  status adds `case_id` and `subject_index` of `subject_count` for the subject in
+  progress. Its `stage_history` covers that subject only. A skipped subject
+  (`skip_existing`) has no stages.
+- A batch job ends `succeeded` only if no subject failed. This matches `wma org`,
+  which exits 1 when a subject failed. With `continue_on_error`, the job then ends
+  `failed` (`BatchSubjectsFailed`). Its `result` still has the counts, the status of
+  each subject, `errors` per `case_id`, and `summary_path`. Without
+  `continue_on_error`, the first failure ends the job, and `batch_qc_summary.json`
+  still records the subjects that ran.
+- A harden job has one stage, `harden`. The output of `wm_harden_transform.py` goes
+  to the job log. The job succeeds only if the script exits 0, every output file
+  exists, and `transform_complete.log` was written. On shutdown, the server stops a
+  running harden subprocess.
 - Progress notifications: with `async_mode=False`, `wma_parcellate_subject` sends one
   MCP progress notification per stage (`progress` 1–6, `total` 6, `message` the
   stage name), if the client sent a progress token with the call. The server checks
@@ -226,15 +278,20 @@ refused at submit time.
   progress to: poll `wma_job_status`.
 - In the Python SDK, `ORGParcellationPipeline.run(..., progress=fn)` calls `fn(stage)`
   for stages 2–6 (`whitematteranalysis.pipelines.org.PIPELINE_STAGES`). An exception
-  in `fn` is printed and does not stop the run.
+  in `fn` is printed and does not stop the run. `run_batch(..., progress=fn)` calls
+  `fn(case_id, stage)` for each subject that runs.
 - The server keeps one `ORGParcellationPipeline` per atlas and settings
   (`--max-cached-pipelines`, default 1), so the atlas and GPU tensors load once.
+  Subject and batch jobs share it. A pipeline whose run ran out of memory is closed,
+  not kept. This also applies to a batch subject that `continue_on_error` skipped
+  past.
   `wma_clear_pipeline_cache` closes them when another user needs the GPU memory.
 - The job table is in memory (`--max-jobs`, default 100 records). It is lost when
   the server stops. The outputs and `qc_summary.json` stay on disk; read them with
   `wma_read_qc`, or compare several subjects with `wma_compare_qc`.
-- `wma_cancel_job` cancels a queued job (status `cancelled`). A running job cannot
-  be stopped: it runs to the end. On shutdown (end of stdio input; Ctrl-C or
+- `wma_cancel_job` cancels a queued job of any kind (status `cancelled`). A running
+  job cannot be stopped: it runs to the end. A batch stops only between subjects, and
+  only on a failure without `continue_on_error`. On shutdown (end of stdio input; Ctrl-C or
   SIGTERM in HTTP mode) the server fails queued jobs and closes cached pipelines. A job cut off by the shutdown leaves its
   `.staging_*` directory; the next job for the same case removes it.
 - Before a job starts, the server removes `.staging_<case_id>_<pid>` directories of
@@ -466,12 +523,15 @@ echoes them; they are starting values, not validated limits:
 
 ## Not done yet
 
-The server runs one subject per job. Open items, in planned order:
+Open items, in planned order:
 
-- Progress notifications for jobs submitted with `async_mode=True`. MCP ties a
-  progress notification to an open request, so these jobs can only be polled.
-- `wma_parcellate_batch` (wraps `ORGParcellationPipeline.run_batch()`) and
-  `wma_harden_transform` (wraps `wma harden --pure-python`).
+- Progress notifications for jobs submitted with `async_mode=True`, and for batch
+  jobs, which are always async. MCP ties a progress notification to an open request,
+  so these jobs can only be polled.
+- `wma_harden_transform` with 3D Slicer (`wma harden` without `--pure-python`) for
+  transforms and tensor data that pure Python cannot handle, and with a
+  per-subject transform directory (`-ts`). Splitting by hemisphere
+  (`--split-output-directory`) is not offered either.
 - A job table that survives a restart, and per-run overrides in
   `ORGParcellationPipeline.run()` (`jobs`, `verbose`, `keep_intermediates`), so that
   the pipeline cache key needs only the atlas.

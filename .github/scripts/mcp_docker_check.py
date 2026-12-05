@@ -32,7 +32,8 @@ from mcp.client.streamable_http import streamablehttp_client
 TOOLS = {'wma_doctor', 'wma_detect_atlas', 'wma_list_tractograms', 'wma_inspect_tractogram',
          'wma_parcellate_subject', 'wma_job_status', 'wma_list_jobs', 'wma_read_qc',
          'wma_cancel_job', 'wma_clear_pipeline_cache', 'wma_list_atlas_tracts',
-         'wma_inspect_transform', 'wma_compare_qc'}
+         'wma_inspect_transform', 'wma_compare_qc', 'wma_parcellate_batch',
+         'wma_harden_transform'}
 INIT = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
     'protocolVersion': '2025-06-18', 'capabilities': {},
     'clientInfo': {'name': 'mcp-docker-check', 'version': '0'}}}

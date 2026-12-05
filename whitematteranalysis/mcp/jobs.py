@@ -1,8 +1,8 @@
 """Serial job queue and pipeline cache for the MCP server (no ``mcp`` SDK, no ``torch``).
 
-One worker thread runs parcellation jobs in FIFO order, an output-target table
-rejects two live jobs for the same ``<output_dir>/<case_id>``, a queued job can
-be cancelled, an LRU cache keeps ``ORGParcellationPipeline`` instances (and can
+One worker thread runs jobs in FIFO order (one subject, a batch of subjects,
+or a pure-Python transform hardening), an output-target table rejects two live
+jobs for the same ``<output_dir>/<case_id>``, a queued job can be cancelled, an LRU cache keeps ``ORGParcellationPipeline`` instances (and can
 be cleared to free GPU memory), a stdout tee feeds each job's log, and stale
 ``.staging_<case_id>_<pid>`` directories of dead processes are removed before a
 job starts.
@@ -15,6 +15,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -25,18 +26,37 @@ from .core import TRACTOGRAPHY_SUFFIXES
 ATLAS_FAMILIES = ('auto', 'org', 'east-west', 'naba')
 REG_MODES = ('rig', 'nonrig')
 JOB_STATUSES = ('queued', 'running', 'succeeded', 'failed', 'cancelled')
+JOB_KINDS = ('subject', 'batch', 'harden')
 WAIT_TIMEOUT_MAX_S = 600.0
 TAIL_LOG_MAX = 200
 LIST_JOBS_MAX = 100
 LOG_LINES_KEPT = 500
 NONRIG_ENV = 'WMA_NONRIGID_ANALYTIC_GRAD'
 PREPARE_STAGE = 'prepare'  # stale staging cleanup, pipeline build and atlas load
+HARDEN_STAGE = 'harden'
+HARDEN_SCRIPT = 'wm_harden_transform.py'
+HARDEN_MARKER = 'transform_complete.log'
+BATCH_SUMMARY = 'batch_qc_summary.json'
 
 
-def job_stages():
-    """All stages of a job in order: ``prepare`` plus the pipeline's own stages."""
+def job_stages(kind='subject'):
+    """All stages of a job in order.
+
+    A subject job: ``prepare`` plus the pipeline's own stages. A batch job goes
+    through the same stages for each subject. A harden job has one stage.
+    """
+    if kind == 'harden':
+        return (HARDEN_STAGE,)
     from ..pipelines.org import PIPELINE_STAGES  # lazy: keeps this module light
     return (PREPARE_STAGE,) + tuple(PIPELINE_STAGES)
+
+
+class BatchSubjectsFailed(RuntimeError):
+    """Some subjects of a ``continue_on_error`` batch failed; ``job_result`` has the counts."""
+
+    def __init__(self, message, job_result):
+        super().__init__(message)
+        self.job_result = job_result
 _GPU_DEVICES_RE = re.compile(r'^\d+(,\d+)*$')
 
 # Request fields that change how ORGParcellationPipeline is built (§5.2).
@@ -57,37 +77,54 @@ def _check_positive(name, value):
     return value
 
 
-def prepare_request(policy, input_file, output_dir, atlas_dir, atlas_family='auto',
-                    reg_mode='rig', case_id=None, transform=None, fiber_length=40.0,
-                    fiber_length_max=260.0, jobs=1, keep_intermediates=0, outlier_std=2.0,
-                    outlier_sigma=20.0, gpu=None, gpu_float32=None, gpu_devices=None,
-                    nonrigid_analytic_grad=None, verbose=False):
-    """Check a ``wma_parcellate_subject`` request and return a normalized spec dict.
+def _check_jobs(jobs):
+    jobs = int(jobs)
+    cpu_max = os.cpu_count() or 1
+    if not 1 <= jobs <= cpu_max:
+        raise ValueError(f'jobs must be between 1 and {cpu_max}, got {jobs}')
+    return jobs
 
-    Runs every check that can fail fast (Tool 5): path policy, existence,
-    value ranges, ``case_id``, a non-empty published output, and the atlas
-    layout. It touches the disk, so the server calls it in a worker thread.
-    """
-    from ..atlases import resolve_atlas
-    from ..pipelines.org import _validate_case_id  # the SDK's own case_id rule
 
-    input_path = policy.resolve(input_file, 'input_file')
-    if input_path.suffix.lower() not in TRACTOGRAPHY_SUFFIXES:
-        raise ValueError(f'input_file must be .vtp or .vtk, got {input_path.name}')
-    if not input_path.is_file():
-        raise FileNotFoundError(f'Input tractography file does not exist: {input_path}')
+def _resolve_tractogram(policy, path, name):
+    resolved = policy.resolve(path, name)
+    if resolved.suffix.lower() not in TRACTOGRAPHY_SUFFIXES:
+        raise ValueError(f'{name} must be .vtp or .vtk, got {resolved.name}')
+    if not resolved.is_file():
+        raise FileNotFoundError(f'Input tractography file does not exist: {resolved}')
+    return resolved
+
+
+def _list_input_dir(policy, directory, name='input_dir', exact_suffix=False):
+    """Return ``(dir, [(file name, resolved path)])`` for the ``.vtk``/``.vtp`` files
+    directly in ``directory``, sorted by name, as ``wma org`` (any suffix case) and
+    ``wma harden`` (``exact_suffix``: lower case only, like its glob) list them.
+    Hidden names are skipped; a link that leaves the allowed roots is refused."""
+    base = policy.resolve(directory, name)
+    if not base.is_dir():
+        raise NotADirectoryError(f'{name} is not a directory: {base}')
+    found = []
+    for entry in sorted(base.iterdir(), key=lambda p: p.name):
+        suffix = entry.suffix if exact_suffix else entry.suffix.lower()
+        if entry.name.startswith('.') or suffix not in TRACTOGRAPHY_SUFFIXES:
+            continue
+        if entry.is_file():
+            found.append((entry.name, policy.resolve(entry, name)))
+    if not found:
+        raise FileNotFoundError(f'No .vtp or .vtk files in {name}: {base}')
+    return base, found
+
+
+def _resolve_output_root(policy, output_dir):
     output_root = policy.resolve(output_dir, 'output_dir')
     if output_root.exists() and not output_root.is_dir():
         raise NotADirectoryError(f'output_dir is not a directory: {output_root}')
-    atlas_root = policy.resolve(atlas_dir, 'atlas_dir')
-    if not atlas_root.is_dir():
-        raise NotADirectoryError(f'atlas_dir is not a directory: {atlas_root}')
-    transform_path = None
-    if transform is not None:
-        transform_path = policy.resolve(transform, 'transform')
-        if not transform_path.exists():
-            raise FileNotFoundError(f'Initial transform does not exist: {transform_path}')
+    return output_root
 
+
+def _check_settings(atlas_family, reg_mode, fiber_length, fiber_length_max, jobs,
+                    keep_intermediates, outlier_std, outlier_sigma, gpu, gpu_float32,
+                    gpu_devices, nonrigid_analytic_grad, verbose):
+    """Check the pipeline settings of a subject or batch request; return them normalized."""
     if atlas_family not in ATLAS_FAMILIES:
         raise ValueError(f'atlas_family must be one of {ATLAS_FAMILIES}, got {atlas_family!r}')
     if reg_mode not in REG_MODES:
@@ -96,10 +133,7 @@ def prepare_request(policy, input_file, output_dir, atlas_dir, atlas_family='aut
     fiber_length_max = _check_positive('fiber_length_max', fiber_length_max)
     if fiber_length_max <= fiber_length:
         raise ValueError('fiber_length_max must be larger than fiber_length')
-    jobs = int(jobs)
-    cpu_max = os.cpu_count() or 1
-    if not 1 <= jobs <= cpu_max:
-        raise ValueError(f'jobs must be between 1 and {cpu_max}, got {jobs}')
+    jobs = _check_jobs(jobs)
     keep_intermediates = int(keep_intermediates)
     if keep_intermediates not in (0, 1, 2):
         raise ValueError(f'keep_intermediates must be 0, 1 or 2, got {keep_intermediates}')
@@ -109,24 +143,7 @@ def prepare_request(policy, input_file, output_dir, atlas_dir, atlas_family='aut
         gpu_devices = str(gpu_devices).replace(' ', '')
         if not _GPU_DEVICES_RE.match(gpu_devices):
             raise ValueError(f'gpu_devices must look like "0" or "0,1", got {gpu_devices!r}')
-
-    cid = case_id if case_id is not None else os.path.splitext(input_path.name)[0]
-    cid = _validate_case_id(str(cid), output_root)
-    target = output_root / cid
-    if target.exists() and (not target.is_dir() or any(target.iterdir())):
-        raise FileExistsError(f'Output directory already exists and is non-empty: {target}')
-
-    # The resolved atlas location and family form the cache key, so two spellings
-    # of one atlas (relative path, symlink) share one pipeline (§5.2).
-    resolved = resolve_atlas(atlas_root, family=atlas_family)
     return {
-        'input_file': str(input_path),
-        'output_root': str(output_root),
-        'target': str(target),
-        'case_id': cid,
-        'atlas_dir': str(Path(resolved.base_dir).resolve()),
-        'atlas_family': resolved.family,
-        'transform': str(transform_path) if transform_path is not None else None,
         'reg_mode': reg_mode,
         'fiber_length': fiber_length,
         'fiber_length_max': fiber_length_max,
@@ -140,6 +157,192 @@ def prepare_request(policy, input_file, output_dir, atlas_dir, atlas_family='aut
         'nonrigid_analytic_grad': (None if nonrigid_analytic_grad is None
                                    else bool(nonrigid_analytic_grad)),
         'verbose': bool(verbose),
+    }
+
+
+def _atlas_fields(atlas_root, atlas_family):
+    # The resolved atlas location and family form the cache key, so two spellings
+    # of one atlas (relative path, symlink) share one pipeline (§5.2).
+    from ..atlases import resolve_atlas
+    resolved = resolve_atlas(atlas_root, family=atlas_family)
+    return {'atlas_dir': str(Path(resolved.base_dir).resolve()), 'atlas_family': resolved.family}
+
+
+def prepare_request(policy, input_file, output_dir, atlas_dir, atlas_family='auto',
+                    reg_mode='rig', case_id=None, transform=None, fiber_length=40.0,
+                    fiber_length_max=260.0, jobs=1, keep_intermediates=0, outlier_std=2.0,
+                    outlier_sigma=20.0, gpu=None, gpu_float32=None, gpu_devices=None,
+                    nonrigid_analytic_grad=None, verbose=False):
+    """Check a ``wma_parcellate_subject`` request and return a normalized spec dict.
+
+    Runs every check that can fail fast (Tool 5): path policy, existence,
+    value ranges, ``case_id``, a non-empty published output, and the atlas
+    layout. It touches the disk, so the server calls it in a worker thread.
+    """
+    from ..pipelines.org import _validate_case_id  # the SDK's own case_id rule
+
+    input_path = _resolve_tractogram(policy, input_file, 'input_file')
+    output_root = _resolve_output_root(policy, output_dir)
+    atlas_root = policy.resolve(atlas_dir, 'atlas_dir')
+    if not atlas_root.is_dir():
+        raise NotADirectoryError(f'atlas_dir is not a directory: {atlas_root}')
+    transform_path = None
+    if transform is not None:
+        transform_path = policy.resolve(transform, 'transform')
+        if not transform_path.exists():
+            raise FileNotFoundError(f'Initial transform does not exist: {transform_path}')
+    settings = _check_settings(atlas_family, reg_mode, fiber_length, fiber_length_max, jobs,
+                               keep_intermediates, outlier_std, outlier_sigma, gpu,
+                               gpu_float32, gpu_devices, nonrigid_analytic_grad, verbose)
+
+    cid = case_id if case_id is not None else os.path.splitext(input_path.name)[0]
+    cid = _validate_case_id(str(cid), output_root)
+    target = output_root / cid
+    if _non_empty(target):
+        raise FileExistsError(f'Output directory already exists and is non-empty: {target}')
+
+    spec = {
+        'kind': 'subject',
+        'input_file': str(input_path),
+        'output_root': str(output_root),
+        'target': str(target),
+        'targets': [str(target)],
+        'case_id': cid,
+        'transform': str(transform_path) if transform_path is not None else None,
+    }
+    spec.update(_atlas_fields(atlas_root, atlas_family))
+    spec.update(settings)
+    return spec
+
+
+def _non_empty(target):
+    return target.exists() and (not target.is_dir() or any(target.iterdir()))
+
+
+def prepare_batch_request(policy, output_dir, atlas_dir, input_dir=None, input_files=None,
+                          atlas_family='auto', reg_mode='rig', transform=None,
+                          fiber_length=40.0, fiber_length_max=260.0, jobs=1,
+                          keep_intermediates=0, outlier_std=2.0, outlier_sigma=20.0,
+                          gpu=None, gpu_float32=None, gpu_devices=None,
+                          nonrigid_analytic_grad=None, verbose=False,
+                          continue_on_error=False, skip_existing=False):
+    """Check a ``wma_parcellate_batch`` request and return a normalized spec dict.
+
+    The subject list is fixed here: every input file and every per-case
+    transform passes the path policy, and the job runs exactly these
+    ``(case_id, path)`` pairs. Without ``skip_existing`` a non-empty
+    ``<output_dir>/<case_id>`` refuses the request, as for one subject.
+    """
+    from ..pipelines.org import _validate_case_id, resolve_subject_transform
+
+    if (input_dir is None) == (not input_files):
+        raise ValueError('Give exactly one of input_dir and input_files')
+    if input_dir is not None:
+        _, found = _list_input_dir(policy, input_dir)
+        pairs = [(os.path.splitext(name)[0], path) for name, path in found]
+    else:
+        if isinstance(input_files, (str, bytes)):
+            raise ValueError('input_files must be a list of paths')
+        pairs = []
+        for item in input_files:
+            path = _resolve_tractogram(policy, item, 'input_files')
+            pairs.append((os.path.splitext(path.name)[0], path))
+    output_root = _resolve_output_root(policy, output_dir)
+    atlas_root = policy.resolve(atlas_dir, 'atlas_dir')
+    if not atlas_root.is_dir():
+        raise NotADirectoryError(f'atlas_dir is not a directory: {atlas_root}')
+    transform_path = None
+    if transform is not None:
+        transform_path = policy.resolve(transform, 'transform')
+        if not transform_path.exists():
+            raise FileNotFoundError(f'Initial transform does not exist: {transform_path}')
+    settings = _check_settings(atlas_family, reg_mode, fiber_length, fiber_length_max, jobs,
+                               keep_intermediates, outlier_std, outlier_sigma, gpu,
+                               gpu_float32, gpu_devices, nonrigid_analytic_grad, verbose)
+
+    seen = {}
+    existing = []
+    for cid, path in pairs:
+        _validate_case_id(cid, output_root)
+        if cid in seen:
+            raise ValueError(f'Duplicate case_id {cid!r} in the batch: {seen[cid]} and {path}')
+        seen[cid] = path
+        target = output_root / cid
+        if _non_empty(target):
+            existing.append(str(target))
+            if skip_existing:
+                continue  # run_batch skips it if complete; otherwise it fails there
+        if transform_path is not None and transform_path.is_dir():
+            policy.resolve(resolve_subject_transform(transform_path, cid), 'transform')
+    if existing and not skip_existing:
+        shown = ', '.join(existing[:5]) + (' ...' if len(existing) > 5 else '')
+        raise FileExistsError(f'{len(existing)} output directories already exist and are '
+                              f'non-empty (pass skip_existing=True to skip complete ones): '
+                              f'{shown}')
+    summary_file = output_root / BATCH_SUMMARY
+    if summary_file.exists() and not skip_existing:
+        raise FileExistsError(f'{summary_file} already exists (pass skip_existing=True to '
+                              f'resume that batch; the summary is then rewritten)')
+
+    targets = [str(output_root / cid) for cid, _ in pairs]
+    spec = {
+        'kind': 'batch',
+        'inputs': [[cid, str(path)] for cid, path in pairs],
+        'case_ids': [cid for cid, _ in pairs],
+        'output_root': str(output_root),
+        'target': str(output_root),
+        # Each subject directory and the batch summary file are reserved.
+        'targets': targets + [str(output_root / BATCH_SUMMARY)],
+        'case_id': None,
+        'transform': str(transform_path) if transform_path is not None else None,
+        'continue_on_error': bool(continue_on_error),
+        'skip_existing': bool(skip_existing),
+    }
+    spec.update(_atlas_fields(atlas_root, atlas_family))
+    spec.update(settings)
+    return spec
+
+
+def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=False, jobs=1,
+                           skip_existing=False):
+    """Check a ``wma_harden_transform`` request and return a normalized spec dict.
+
+    The transform must be one that pure-Python hardening reads (linear,
+    BSpline or a composite of them); otherwise the request is refused here.
+    """
+    from ..transform import read_itk_transform_ras
+
+    input_root, found = _list_input_dir(policy, input_dir, exact_suffix=True)
+    output_root = _resolve_output_root(policy, output_dir)
+    if output_root == input_root:
+        raise ValueError('output_dir must differ from input_dir')
+    transform_path = policy.resolve(transform, 'transform')
+    if not transform_path.is_file():
+        raise FileNotFoundError(f'Transform file does not exist: {transform_path}')
+    jobs = _check_jobs(jobs)
+    names = [name for name, _ in found]
+    existing = [name for name in names if (output_root / name).exists()]
+    if existing and not skip_existing:
+        shown = ', '.join(existing[:5]) + (' ...' if len(existing) > 5 else '')
+        raise FileExistsError(f'{len(existing)} output files already exist in {output_root} '
+                              f'(pass skip_existing=True to keep them): {shown}')
+    if read_itk_transform_ras(str(transform_path), inverse=bool(inverse)) is None:
+        raise ValueError(f'Pure-Python hardening cannot read this transform (only linear, '
+                         f'BSpline, or a composite of them): {transform_path}. Check it with '
+                         f'wma_inspect_transform; other transforms need wma harden with 3D Slicer.')
+    return {
+        'kind': 'harden',
+        'input_dir': str(input_root),
+        'files': names,
+        'output_root': str(output_root),
+        'target': str(output_root),
+        'targets': [str(output_root)],
+        'case_id': None,
+        'reg_mode': None,
+        'transform': str(transform_path),
+        'inverse': bool(inverse),
+        'jobs': jobs,
+        'skip_existing': bool(skip_existing),
     }
 
 
@@ -157,6 +360,12 @@ def _is_fatal(exc):
     if not isinstance(exc, Exception) or isinstance(exc, MemoryError):
         return True  # SystemExit, KeyboardInterrupt, ...
     return type(exc).__name__ == 'OutOfMemoryError' or 'out of memory' in str(exc).lower()
+
+
+def _is_fatal_text(text):
+    """``_is_fatal`` for a ``'<Type>: <message>'`` string from ``BatchResult.errors``."""
+    name = str(text).split(':', 1)[0].strip()
+    return name in ('MemoryError', 'OutOfMemoryError') or 'out of memory' in str(text).lower()
 
 
 class PipelineCache(object):
@@ -192,6 +401,26 @@ class PipelineCache(object):
 
         ``progress`` is passed to this run only, never kept on the pipeline.
         """
+        return self._use(spec, lambda pipe: pipe.run(
+            spec['input_file'], spec['output_root'], case_id=spec['case_id'],
+            transform=spec['transform'], progress=progress))
+
+    def run_batch(self, spec, progress=None):
+        """Run a batch spec with a cached (or new) pipeline; return its ``BatchResult``.
+
+        A subject error that ``continue_on_error`` absorbed still drops the
+        pipeline from the cache when it was fatal (out of memory).
+        """
+        pairs = [(cid, path) for cid, path in spec['inputs']]
+        return self._use(
+            spec,
+            lambda pipe: pipe.run_batch(
+                pairs, spec['output_root'], transform=spec['transform'],
+                continue_on_error=spec['continue_on_error'],
+                skip_existing=spec['skip_existing'], progress=progress),
+            reusable=lambda res: not any(_is_fatal_text(m) for m in res.errors.values()))
+
+    def _use(self, spec, call, reusable=None):
         key = pipeline_key(spec)
         with self._lock:
             generation = self._generation
@@ -207,8 +436,10 @@ class PipelineCache(object):
             pipe = self._build(spec)
         keep = self.capacity > 0
         try:
-            return pipe.run(spec['input_file'], spec['output_root'], case_id=spec['case_id'],
-                            transform=spec['transform'], progress=progress)
+            result = call(pipe)
+            if reusable is not None and not reusable(result):
+                keep = False
+            return result
         except BaseException as exc:
             if _is_fatal(exc):
                 keep = False
@@ -288,6 +519,7 @@ class Job(object):
         self.job_id = f"wma-{datetime.datetime.now():%Y%m%d}-{uuid.uuid4().hex[:8]}"
         self.seq = seq
         self.spec = spec
+        self.kind = spec.get('kind', 'subject')
         self.status = 'queued'
         self.created_at = _now()
         self.started_at = None
@@ -300,8 +532,10 @@ class Job(object):
         self.done = threading.Event()
         self.stage = None
         # [{'stage', 'started_at', 'seconds'}]; 'seconds' is None while the stage runs.
+        # A batch job keeps the history of its current subject only.
         self.stage_history = []
         self._stage_t = None
+        self.subject = None  # batch: case_id of the subject in progress
 
     @property
     def elapsed_seconds(self):
@@ -331,6 +565,7 @@ class JobManager(object):
         self._current = None
         self._closed = False
         self._worker = None
+        self._child = None  # the running harden subprocess, stopped on shutdown
         self._ensure_worker()
 
     # ----- public API -------------------------------------------------
@@ -343,31 +578,37 @@ class JobManager(object):
         return self._cache.capacity
 
     def submit(self, spec):
-        """Queue a spec from ``prepare_request``; return the Tool 5 summary."""
+        """Queue a spec from ``prepare_request``, ``prepare_batch_request`` or
+        ``prepare_harden_request``; return the submit summary."""
+        targets = _targets(spec)
         with self._lock:
             if self._closed:
                 raise RuntimeError('The job manager is shut down')
             self._ensure_worker()
-            owner = self._targets.get(spec['target'])
-            if owner is not None:
-                raise FileExistsError(
-                    f"Output target {spec['target']} is already used by job {owner} "
-                    f"({self._jobs[owner].status})")
+            for target in targets:
+                owner = self._targets.get(target)
+                if owner is not None:
+                    raise FileExistsError(
+                        f"Output target {target} is already used by job {owner} "
+                        f"({self._jobs[owner].status})")
             self._seq += 1
             job = Job(dict(spec), self._seq)
             self._jobs[job.job_id] = job
-            self._targets[spec['target']] = job.job_id
+            for target in targets:
+                self._targets[target] = job.job_id
             self._evict_finished()
             self._queue.put(job)
-            return {
-                'job_id': job.job_id,
-                'status': job.status,
-                'case_id': spec['case_id'],
-                'input_file': spec['input_file'],
-                'output_dir': spec['target'],
-                'reg_mode': spec['reg_mode'],
-                'submitted_at': job.created_at,
-            }
+            out = {'job_id': job.job_id, 'kind': job.kind, 'status': job.status}
+            if job.kind == 'subject':
+                out.update(case_id=spec['case_id'], input_file=spec['input_file'])
+            elif job.kind == 'batch':
+                out.update(subject_count=len(spec['inputs']), case_ids=list(spec['case_ids']))
+            else:
+                out.update(input_dir=spec['input_dir'], file_count=len(spec['files']),
+                           transform=spec['transform'], inverse=spec['inverse'])
+            out.update(output_dir=spec['target'], reg_mode=spec['reg_mode'],
+                       submitted_at=job.created_at)
+            return out
 
     def is_done(self, job_id):
         return self._get(job_id).done.is_set()
@@ -462,6 +703,9 @@ class JobManager(object):
             if self._closed:
                 return
             self._closed = True
+            child = self._child
+            if child is not None and child.poll() is None:
+                child.terminate()  # the worker thread is a daemon: do not orphan the child
             for job in self._jobs.values():
                 if job.status == 'queued':
                     self._finish(job, error={'type': 'RuntimeError',
@@ -488,11 +732,13 @@ class JobManager(object):
         return 1 + sum(1 for j in self._jobs.values() if j.status == 'queued' and j.seq < job.seq)
 
     def _summary(self, job):
-        stages = job_stages()
-        return {
+        stages = job_stages(job.kind)
+        out = {
             'job_id': job.job_id,
+            'kind': job.kind,
             'status': job.status,
-            'case_id': job.spec['case_id'],
+            # Batch: the subject in progress (or the last one that started a stage).
+            'case_id': job.subject if job.kind == 'batch' else job.spec['case_id'],
             'reg_mode': job.spec['reg_mode'],
             'queue_position': self._queue_position(job),
             # Running: the current stage. Ended: the last stage entered (where a
@@ -506,16 +752,23 @@ class JobManager(object):
             'elapsed_seconds': job.elapsed_seconds,
             'output_dir': job.spec['target'],
         }
+        if job.kind == 'batch':
+            case_ids = job.spec['case_ids']
+            out['subject_index'] = (case_ids.index(job.subject) + 1
+                                    if job.subject in case_ids else None)
+            out['subject_count'] = len(case_ids)
+        return out
 
     @staticmethod
     def _result_view(result, include_tracts):
         if result is None:
             return None
         out = dict(result)
-        qc = dict(out.get('qc_summary') or {})
-        if not include_tracts:
-            qc.pop('tracts', None)
-        out['qc_summary'] = qc
+        if 'qc_summary' in out:  # subject jobs; batch and harden results have none
+            qc = dict(out['qc_summary'] or {})
+            if not include_tracts:
+                qc.pop('tracts', None)
+            out['qc_summary'] = qc
         return out
 
     def _evict_finished(self):
@@ -526,19 +779,30 @@ class JobManager(object):
             del self._jobs[job_id]
             excess -= 1
 
-    def _set_stage(self, job, stage):
-        """Record that ``job`` entered ``stage`` (called on the worker thread)."""
+    def _set_stage(self, job, stage, subject=None):
+        """Record that ``job`` entered ``stage`` (called on the worker thread).
+
+        ``subject`` is the batch case_id; a new subject starts a new history.
+        """
         with self._lock:
-            if job.done.is_set() or job.stage == stage:
+            if job.done.is_set() or (job.stage, job.subject) == (stage, subject):
                 return
             now = time.monotonic()
             self._close_stage(job, now)
+            prefix = '[wma-mcp] '
+            if subject != job.subject:
+                job.stage_history = []
+                job.subject = subject
+            if subject is not None:
+                case_ids = job.spec['case_ids']
+                index = case_ids.index(subject) + 1 if subject in case_ids else '?'
+                prefix += f'subject {index}/{len(case_ids)} {subject}: '
             job.stage = stage
             job._stage_t = now
             job.stage_history.append({'stage': stage, 'started_at': _now(), 'seconds': None})
-            stages = job_stages()
+            stages = job_stages(job.kind)
             pos = f'{stages.index(stage) + 1}/{len(stages)}' if stage in stages else '?'
-            job.log.append(f'[wma-mcp] stage {pos}: {stage}')
+            job.log.append(f'{prefix}stage {pos}: {stage}')
 
     @staticmethod
     def _close_stage(job, now):
@@ -553,8 +817,9 @@ class JobManager(object):
         job.finished_at = _now()
         if job._t_start is not None:
             job._t_end = time.monotonic()
-        if self._targets.get(job.spec['target']) == job.job_id:
-            del self._targets[job.spec['target']]
+        for target in _targets(job.spec):
+            if self._targets.get(target) == job.job_id:
+                del self._targets[target]
         job.done.set()
 
     def _ensure_worker(self):
@@ -586,6 +851,7 @@ class JobManager(object):
                 result = self._execute(job)
             except BaseException as exc:  # SystemExit from legacy exit() must not kill the worker
                 error = {'type': type(exc).__name__, 'message': str(exc)}
+                result = getattr(exc, 'job_result', None)
             finally:
                 with self._lock:
                     self._finish(job, result=result, error=error)
@@ -593,22 +859,32 @@ class JobManager(object):
 
     def _execute(self, job):
         spec = job.spec
+        if job.kind == 'harden':
+            return self._execute_harden(job)
         self._set_stage(job, PREPARE_STAGE)
         if self.staging_cleanup:
-            for path in cleanup_stale_staging(spec['output_root'], spec['case_id']):
-                job.log.append(f'[wma-mcp] removed stale staging directory {path}')
+            case_ids = spec['case_ids'] if job.kind == 'batch' else [spec['case_id']]
+            for cid in case_ids:
+                for path in cleanup_stale_staging(spec['output_root'], cid):
+                    job.log.append(f'[wma-mcp] removed stale staging directory {path}')
         old_env = os.environ.get(NONRIG_ENV)
         override = spec.get('nonrigid_analytic_grad')
         if override is not None:
             os.environ[NONRIG_ENV] = '1' if override else '0'
         try:
-            res = self._cache.run(spec, progress=lambda stage: self._set_stage(job, stage))
+            if job.kind == 'batch':
+                res = self._cache.run_batch(
+                    spec, progress=lambda cid, stage: self._set_stage(job, stage, cid))
+            else:
+                res = self._cache.run(spec, progress=lambda stage: self._set_stage(job, stage))
         finally:
             if override is not None:
                 if old_env is None:
                     os.environ.pop(NONRIG_ENV, None)
                 else:
                     os.environ[NONRIG_ENV] = old_env
+        if job.kind == 'batch':
+            return _batch_result(res)
         output_dir = Path(res.output_dir)
         return {
             'output_dir': str(output_dir),
@@ -616,6 +892,92 @@ class JobManager(object):
             'qc_summary_path': str(output_dir / 'qc_summary.json'),
             'qc_summary': dict(res.qc_summary),
         }
+
+    def _execute_harden(self, job):
+        """Run ``wm_harden_transform.py --pure-python`` and stream its output to the log."""
+        from ..cli import resolve_script
+
+        spec = job.spec
+        self._set_stage(job, HARDEN_STAGE)
+        script = resolve_script(HARDEN_SCRIPT)
+        if script is None:
+            raise FileNotFoundError(f'Could not locate {HARDEN_SCRIPT}')
+        cmd = [sys.executable, script, '--pure-python', '-j', str(spec['jobs']),
+               '-t', spec['transform']]
+        if spec['inverse']:
+            cmd.append('-i')
+        cmd += [spec['input_dir'], spec['output_root']]
+        env = os.environ.copy()
+        repo_root = Path(__file__).resolve().parents[2]
+        if (repo_root / 'pyproject.toml').is_file():  # source checkout, as in `wma <cmd>`
+            parts = [p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p]
+            if str(repo_root) not in parts:
+                env['PYTHONPATH'] = os.pathsep.join([str(repo_root)] + parts)
+        job.log.append('[wma-mcp] run: ' + ' '.join(cmd))
+        # fds 0 and 1 may carry JSON-RPC (stdio): the child gets /dev/null and a pipe.
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, env=env, text=True,
+                                errors='replace')
+        with self._lock:
+            self._child = proc
+            stopping = self._closed
+        try:
+            if stopping:
+                proc.terminate()
+            for line in proc.stdout:
+                job.log.append(line.rstrip('\n'))
+            returncode = proc.wait()
+        finally:
+            with self._lock:
+                self._child = None
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+        if returncode != 0:
+            last = next((line for line in reversed(job.log) if line.strip()), '')
+            raise RuntimeError(f'{HARDEN_SCRIPT} exited with code {returncode}: {last}')
+        output_root = Path(spec['output_root'])
+        marker = output_root / HARDEN_MARKER
+        missing = [name for name in spec['files'] if not (output_root / name).is_file()]
+        if missing or not marker.is_file():
+            raise RuntimeError(f'{HARDEN_SCRIPT} ended without all outputs: '
+                               f'{len(missing)} missing, marker present: {marker.is_file()}')
+        return {
+            'output_dir': str(output_root),
+            'transform': spec['transform'],
+            'inverse': spec['inverse'],
+            'file_count': len(spec['files']),
+            'files': list(spec['files']),
+            'marker_path': str(marker),
+        }
+
+
+def _targets(spec):
+    return list(spec.get('targets') or [spec['target']])
+
+
+def _batch_result(res):
+    """Compact result of a batch job; raise ``BatchSubjectsFailed`` if a subject failed."""
+    summary = res.summary
+    result = {
+        'output_dir': str(res.output_root),
+        'summary_path': str(res.summary_path),
+        'total_subjects': summary['total_subjects'],
+        'succeeded_subjects': summary['succeeded_subjects'],
+        'failed_subjects': summary['failed_subjects'],
+        'skipped_subjects': summary['skipped_subjects'],
+        'total_wall_seconds': summary['total_wall_seconds'],
+        'subjects': [{'case_id': rec['case_id'], 'status': rec['status']}
+                     for rec in summary['subjects']],
+        'errors': dict(res.errors),
+    }
+    if result['failed_subjects']:
+        # Mirrors `wma org` batch, which exits 1 when a subject failed.
+        raise BatchSubjectsFailed(
+            f"{result['failed_subjects']} of {result['total_subjects']} subjects failed; "
+            f"see result.errors and {result['summary_path']}", result)
+    return result
 
 
 class LogTee(object):

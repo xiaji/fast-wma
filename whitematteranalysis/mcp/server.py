@@ -33,6 +33,8 @@ _INSTRUCTIONS = (
     'server-side and must lie inside the allowed roots. Typical flow: wma_doctor, '
     'wma_detect_atlas, wma_list_tractograms, wma_inspect_tractogram, then '
     'wma_parcellate_subject (async) and wma_job_status / wma_read_qc. '
+    'wma_parcellate_batch runs several subjects in one job with the atlas loaded once; '
+    'wma_harden_transform applies an ITK transform to a directory of tractograms. '
     'wma_cancel_job cancels a queued job; wma_clear_pipeline_cache frees the GPU '
     'memory of cached pipelines. Before a job: wma_list_atlas_tracts gives the tract '
     'names for tract_filter, wma_inspect_transform checks a transform file. After '
@@ -170,8 +172,8 @@ def transport_security(cfg):
 
 
 def create_server(cfg, manager, policy):
-    """Build the FastMCP instance with its 13 tools (§4, plus cancel, cache clear and
-    three read-only helpers)."""
+    """Build the FastMCP instance with its 15 tools (§4, plus cancel, cache clear, three
+    read-only helpers, batch parcellation and pure-Python transform hardening)."""
     import anyio
     from mcp.server.fastmcp import Context, FastMCP
     from mcp.types import ToolAnnotations
@@ -240,9 +242,7 @@ def create_server(cfg, manager, policy):
         to wait_timeout_s (max 600), sends a progress notification per stage if the client
         asked for progress, and returns the job status. Existing non-empty outputs are
         never overwritten."""
-        if not 0 <= wait_timeout_s <= jobs_mod.WAIT_TIMEOUT_MAX_S:
-            raise ValueError(f'wait_timeout_s must be between 0 and '
-                             f'{jobs_mod.WAIT_TIMEOUT_MAX_S}, got {wait_timeout_s}')
+        check_wait(wait_timeout_s)
         spec = await in_thread(
             jobs_mod.prepare_request, policy, input_file, output_dir, atlas_dir,
             atlas_family=atlas_family, reg_mode=reg_mode, case_id=case_id,
@@ -253,8 +253,69 @@ def create_server(cfg, manager, policy):
         submitted = manager.submit(spec)
         if async_mode:
             return submitted
-        job_id = submitted['job_id']
-        stages = jobs_mod.job_stages()
+        return await wait_for(submitted['job_id'], 'subject', wait_timeout_s, ctx)
+
+    async def wma_parcellate_batch(
+            output_dir: str, atlas_dir: str, input_dir: Optional[str] = None,
+            input_files: Optional[List[str]] = None,
+            atlas_family: Literal['auto', 'org', 'east-west', 'naba'] = 'auto',
+            reg_mode: Literal['rig', 'nonrig'] = 'rig', transform: Optional[str] = None,
+            fiber_length: float = 40.0, fiber_length_max: float = 260.0, jobs: int = 1,
+            keep_intermediates: Literal[0, 1, 2] = 0, outlier_std: float = 2.0,
+            outlier_sigma: float = 20.0, gpu: Optional[bool] = None,
+            gpu_float32: Optional[bool] = None, gpu_devices: Optional[str] = None,
+            nonrigid_analytic_grad: Optional[bool] = None, continue_on_error: bool = False,
+            skip_existing: bool = False) -> Dict[str, Any]:
+        """Queue an ORG parcellation of several subjects as one job (wraps
+        ORGParcellationPipeline.run_batch: the atlas loads once). Give input_dir (its
+        .vtp/.vtk files, sorted by name; case_id = file stem) or input_files. Each subject
+        goes to <output_dir>/<case_id>; the job also writes
+        <output_dir>/batch_qc_summary.json. transform: one file for all subjects, or a
+        directory with itk_txform_<case_id>.tfm or <case_id>.tfm. Returns a job_id at once;
+        wma_job_status shows the subject in progress (subject_index of subject_count) and
+        its stage. continue_on_error=True runs the other subjects after a failure; the job
+        then ends 'failed' with the counts in its result. skip_existing=True skips subjects
+        whose output is complete; without it, existing non-empty outputs refuse the job."""
+        spec = await in_thread(
+            jobs_mod.prepare_batch_request, policy, output_dir, atlas_dir,
+            input_dir=input_dir, input_files=input_files, atlas_family=atlas_family,
+            reg_mode=reg_mode, transform=transform, fiber_length=fiber_length,
+            fiber_length_max=fiber_length_max, jobs=jobs,
+            keep_intermediates=keep_intermediates, outlier_std=outlier_std,
+            outlier_sigma=outlier_sigma, gpu=gpu, gpu_float32=gpu_float32,
+            gpu_devices=gpu_devices, nonrigid_analytic_grad=nonrigid_analytic_grad,
+            continue_on_error=continue_on_error, skip_existing=skip_existing)
+        return manager.submit(spec)
+
+    async def wma_harden_transform(
+            input_dir: str, output_dir: str, transform: str, inverse: bool = False,
+            jobs: int = 1, skip_existing: bool = False, async_mode: bool = True,
+            wait_timeout_s: float = 50.0, ctx: Context = None) -> Dict[str, Any]:
+        """Queue a job that applies one ITK transform (linear, BSpline, or a composite of
+        them) to every .vtp/.vtk file in input_dir and writes them under the same names to
+        output_dir (wraps `wma harden --pure-python`; no 3D Slicer). inverse=True passes
+        -i, which inverts the transform. A file with tensor arrays fails: pure Python
+        cannot rotate them. Existing output files refuse the job unless
+        skip_existing=True, which keeps them. The job runs after earlier jobs in the
+        queue; async_mode=False waits up to wait_timeout_s (max 600) and returns its
+        status."""
+        check_wait(wait_timeout_s)
+        spec = await in_thread(jobs_mod.prepare_harden_request, policy, input_dir,
+                               output_dir, transform, inverse=inverse, jobs=jobs,
+                               skip_existing=skip_existing)
+        submitted = manager.submit(spec)
+        if async_mode:
+            return submitted
+        return await wait_for(submitted['job_id'], 'harden', wait_timeout_s, ctx)
+
+    def check_wait(wait_timeout_s):
+        if not 0 <= wait_timeout_s <= jobs_mod.WAIT_TIMEOUT_MAX_S:
+            raise ValueError(f'wait_timeout_s must be between 0 and '
+                             f'{jobs_mod.WAIT_TIMEOUT_MAX_S}, got {wait_timeout_s}')
+
+    async def wait_for(job_id, kind, wait_timeout_s, ctx):
+        """Wait for a job (async_mode=False), sending a progress notification per stage."""
+        stages = jobs_mod.job_stages(kind)
         sent = 0
 
         async def report_new_stages():
@@ -336,7 +397,8 @@ def create_server(cfg, manager, policy):
                wma_job_status, wma_list_jobs, wma_read_qc, wma_list_atlas_tracts,
                wma_inspect_transform, wma_compare_qc):
         server.add_tool(fn, annotations=read_only)
-    server.add_tool(wma_parcellate_subject, annotations=submit_hint)
+    for fn in (wma_parcellate_subject, wma_parcellate_batch, wma_harden_transform):
+        server.add_tool(fn, annotations=submit_hint)
     server.add_tool(wma_cancel_job, annotations=cancel_hint)
     server.add_tool(wma_clear_pipeline_cache, annotations=clear_hint)
     return server

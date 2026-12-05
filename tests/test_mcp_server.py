@@ -703,6 +703,34 @@ class _FakePipeline(object):
             qc_summary={'case_id': case_id, 'retained_clustered_fibers': 7,
                         'tracts': {'T_AF_left': {'fibers': 7, 'points': 70}}})
 
+    def run_batch(self, inputs, output_dir, transform=None, continue_on_error=False,
+                  skip_existing=False, progress=None):
+        """Mimics run_batch: per-subject run(), errors absorbed with continue_on_error."""
+        inputs = list(inputs)
+        self.registry.batch_calls.append((inputs, transform, continue_on_error, skip_existing))
+        records, errors = [], {}
+        for cid, path in inputs:
+            subject_progress = None
+            if progress is not None:
+                def subject_progress(stage, cid=cid):
+                    progress(cid, stage)
+            try:
+                self.run(path, output_dir, case_id=cid, transform=transform,
+                         progress=subject_progress)
+                records.append({'case_id': cid, 'status': 'ok'})
+            except Exception as exc:
+                errors[cid] = f'{type(exc).__name__}: {exc}'
+                records.append({'case_id': cid, 'status': 'failed'})
+                if not continue_on_error:
+                    raise
+        failed = len(errors)
+        summary = {'total_subjects': len(inputs), 'succeeded_subjects': len(inputs) - failed,
+                   'failed_subjects': failed, 'skipped_subjects': 0,
+                   'total_wall_seconds': 0.1, 'subjects': records}
+        return types.SimpleNamespace(output_root=Path(output_dir), summary=summary,
+                                     summary_path=Path(output_dir) / 'batch_qc_summary.json',
+                                     errors=errors)
+
     def close(self):
         self.closed = True
 
@@ -712,6 +740,7 @@ class _Registry(object):
         self.built = []
         self.actions = {}
         self.stage_hooks = {}  # {case_id: {stage: fn}}, fn runs inside that stage
+        self.batch_calls = []
 
     def factory(self, **kwargs):
         return _FakePipeline(self, **kwargs)
@@ -1138,6 +1167,277 @@ class JobManagerTests(_TmpDirCase):
         self.assertTrue(all(p.closed for p in self.reg.built))
         with self.assertRaises(RuntimeError):
             self.mgr.submit(self._spec('sub-01', case_id='again'))
+
+    # ----- batch jobs ---------------------------------------------------
+    def _batch_spec(self, **kw):
+        kw.setdefault('atlas_dir', str(self.atlas))
+        if 'input_files' not in kw:
+            kw.setdefault('input_dir', str(self.data))
+        return jobs.prepare_batch_request(self.policy, str(self.out), **kw)
+
+    def test_batch_request_checks(self):
+        spec = self._batch_spec()
+        self.assertEqual(spec['kind'], 'batch')
+        self.assertEqual(spec['case_ids'], ['sub-01', 'sub-02', 'sub-03'])
+        self.assertEqual(spec['inputs'][1], ['sub-02', str(self.data / 'sub-02.vtp')])
+        self.assertEqual(spec['targets'], [str(self.out / c) for c in spec['case_ids']]
+                         + [str(self.out / 'batch_qc_summary.json')])
+        picked = self._batch_spec(input_files=[str(self.data / 'sub-03.vtp')])
+        self.assertEqual(picked['case_ids'], ['sub-03'])
+        for kwargs in (dict(input_dir=None),
+                       dict(input_dir=str(self.data), input_files=[str(self.data / 'sub-01.vtp')]),
+                       dict(input_files=str(self.data / 'sub-01.vtp'))):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                with self.assertRaises(ValueError):
+                    self._batch_spec(**kwargs)
+        other = self.tmp / 'other'
+        other.mkdir()
+        (other / 'sub-01.vtk').write_bytes(b'x')
+        with self.assertRaisesRegex(ValueError, 'Duplicate case_id'):
+            self._batch_spec(input_files=[str(self.data / 'sub-01.vtp'), str(other / 'sub-01.vtk')])
+        # A link inside an allowed directory that points outside the roots is refused.
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(outside) / 'sub-09.vtp'
+            target.write_bytes(b'x')
+            (self.data / 'sub-09.vtp').symlink_to(target)
+            with self.assertRaises(core.PathPolicyError):
+                self._batch_spec()
+            (self.data / 'sub-09.vtp').unlink()
+        empty = self.tmp / 'empty'
+        empty.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            self._batch_spec(input_dir=str(empty))
+        # A transform directory must hold a file for each subject that will run.
+        tdir = self.tmp / 'tfms'
+        tdir.mkdir()
+        for cid in ('sub-01', 'sub-02'):
+            (tdir / f'{cid}.tfm').write_text('x')
+        with self.assertRaisesRegex(FileNotFoundError, 'sub-03'):
+            self._batch_spec(transform=str(tdir))
+        (self.out / 'sub-03').mkdir(parents=True)
+        (self.out / 'sub-03' / 'qc_summary.json').write_text('{}')
+        with self.assertRaises(FileExistsError):
+            self._batch_spec()
+        # skip_existing: sub-03 is left to run_batch, so its transform is not needed.
+        self.assertTrue(self._batch_spec(transform=str(tdir), skip_existing=True)['skip_existing'])
+        # An earlier batch summary is not replaced unless the batch is resumed.
+        (self.out / 'batch_qc_summary.json').write_text('{}')
+        with self.assertRaisesRegex(FileExistsError, 'batch_qc_summary'):
+            self._batch_spec(input_files=[str(self.data / 'sub-01.vtp')])
+        self.assertTrue(self._batch_spec(skip_existing=True)['skip_existing'])
+
+    def test_real_batch_through_the_job_manager_then_skip_existing(self):
+        data = self.tmp / 'real'
+        data.mkdir()
+        for i, cid in enumerate(('sub-A', 'sub-B'), start=1):
+            _write_synthetic_subject(data / f'{cid}.vtp', seed_offset=i)
+        mgr = jobs.JobManager()  # the real ORGParcellationPipeline
+        try:
+            results = []
+            for skip in (False, True):
+                spec = self._batch_spec(input_dir=str(data), gpu=False, skip_existing=skip)
+                job_id = mgr.submit(spec)['job_id']
+                self.assertTrue(mgr.wait(job_id, 300))
+                status = mgr.status(job_id, tail_log_lines=200)
+                self.assertEqual(status['status'], 'succeeded', status['error'])
+                results.append(status['result'])
+        finally:
+            mgr.shutdown(timeout=10)
+        first, again = results
+        self.assertEqual((first['succeeded_subjects'], first['skipped_subjects']), (2, 0))
+        self.assertTrue(Path(first['summary_path']).is_file())
+        self.assertTrue((self.out / 'sub-A' / 'qc_summary.json').is_file())
+        self.assertEqual((again['succeeded_subjects'], again['skipped_subjects']), (0, 2))
+        self.assertEqual(again['subjects'], [{'case_id': 'sub-A', 'status': 'skipped'},
+                                             {'case_id': 'sub-B', 'status': 'skipped'}])
+
+    def test_batch_job_reports_subject_and_stage(self):
+        gate, release = threading.Event(), threading.Event()
+
+        def hold():
+            gate.set()
+            release.wait(30)
+        self.reg.stage_hooks['sub-02'] = {'clustering': hold}
+        spec = self._batch_spec()
+        submitted = self.mgr.submit(spec)
+        self.assertEqual((submitted['kind'], submitted['subject_count']), ('batch', 3))
+        self.assertTrue(gate.wait(10))
+        running = self.mgr.status(submitted['job_id'])
+        self.assertEqual(
+            (running['kind'], running['case_id'], running['subject_index'],
+             running['subject_count'], running['stage'], running['stage_index']),
+            ('batch', 'sub-02', 2, 3, 'clustering', 4))
+        # The history covers the current subject only.
+        self.assertEqual([e['stage'] for e in running['stage_history']],
+                         ['load_input', 'registration', 'clustering'])
+        self.assertIn('[wma-mcp] subject 2/3 sub-02: stage 4/6: clustering', running['log_tail'])
+        # Every subject directory and the batch summary are reserved.
+        with self.assertRaisesRegex(FileExistsError, 'already used by job'):
+            self.mgr.submit(self._spec('sub-03'))
+        extra = self.tmp / 'extra'
+        extra.mkdir()
+        (extra / 'sub-04.vtp').write_bytes(b'x')
+        with self.assertRaisesRegex(FileExistsError, 'batch_qc_summary'):
+            self.mgr.submit(self._batch_spec(input_files=[str(extra / 'sub-04.vtp')]))
+        release.set()
+        self.assertTrue(self.mgr.wait(submitted['job_id'], 30))
+        done = self.mgr.status(submitted['job_id'])
+        self.assertEqual((done['status'], done['case_id'], done['stage']),
+                         ('succeeded', 'sub-03', 'output'))
+        result = done['result']
+        self.assertEqual((result['succeeded_subjects'], result['failed_subjects']), (3, 0))
+        self.assertEqual(result['subjects'][0], {'case_id': 'sub-01', 'status': 'ok'})
+        self.assertNotIn('qc_summary', result)
+        # The job ran exactly the pairs fixed at submit time.
+        self.assertEqual([list(pair) for pair in self.reg.batch_calls[0][0]], spec['inputs'])
+        self.assertEqual(self._run('sub-03')['status'], 'succeeded')  # targets released
+
+    def test_batch_with_failed_subjects_ends_failed_with_counts(self):
+        def fail():
+            raise RuntimeError('bad input')
+        # sub-01 fails in load_input; sub-02 must still get its own load_input entry.
+        self.reg.stage_hooks['sub-01'] = {'load_input': fail}
+        job_id = self.mgr.submit(self._batch_spec(continue_on_error=True))['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 30))
+        status = self.mgr.status(job_id, tail_log_lines=200)
+        self.assertEqual((status['status'], status['error']['type']),
+                         ('failed', 'BatchSubjectsFailed'))
+        self.assertEqual((status['result']['failed_subjects'], status['result']['errors']),
+                         (1, {'sub-01': 'RuntimeError: bad input'}))
+        self.assertIn('[wma-mcp] subject 2/3 sub-02: stage 2/6: load_input', status['log_tail'])
+        # Without continue_on_error the first failure ends the job.
+        self.reg.stage_hooks['sub-02'] = {'registration': fail}
+        stopped = self.mgr.submit(self._batch_spec(input_files=[
+            str(self.data / 'sub-02.vtp'), str(self.data / 'sub-03.vtp')]))['job_id']
+        self.assertTrue(self.mgr.wait(stopped, 30))
+        status = self.mgr.status(stopped)
+        self.assertEqual((status['status'], status['case_id'], status['stage']),
+                         ('failed', 'sub-02', 'registration'))
+        self.assertEqual(status['error']['message'], 'bad input')
+
+    def test_batch_out_of_memory_drops_the_cached_pipeline(self):
+        def oom():
+            raise RuntimeError('CUDA out of memory. Tried to allocate 2.00 GiB')
+        self.reg.stage_hooks['sub-02'] = {'clustering': oom}
+        job_id = self.mgr.submit(self._batch_spec(continue_on_error=True))['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 30))
+        self.assertEqual(self.mgr.status(job_id)['result']['failed_subjects'], 1)
+        self.assertEqual(len(self.mgr._cache), 0)
+        self.assertTrue(self.reg.built[0].closed)
+        del self.reg.stage_hooks['sub-02']
+        self.out = self.tmp / 'out2'
+        job_id = self.mgr.submit(self._batch_spec(continue_on_error=True))['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 30))
+        self.assertEqual(len(self.mgr._cache), 1)
+
+
+class HardenJobTests(_TmpDirCase):
+    """wma_harden_transform jobs; these run the real wm_harden_transform.py."""
+
+    AFFINE = ('#Insight Transform File V1.0\n#Transform 0\n'
+              'Transform: AffineTransform_double_3_3\n'
+              'Parameters: 1 0.1 0 0 1 0 0 0 1.2 5 -3 2\nFixedParameters: 0 0 0\n')
+
+    def setUp(self):
+        super().setUp()
+        self.inp = self.tmp / 'in'
+        self.inp.mkdir()
+        self.out = self.tmp / 'out'
+        _write_vtp(_polydata(), self.inp / 'a.vtp')
+        _write_vtp(_polydata(n_fibers=2), self.inp / 'b.vtp')
+        self.tfm = self.tmp / 'affine.tfm'
+        self.tfm.write_text(self.AFFINE)
+        self.policy = core.PathPolicy([str(self.tmp)])
+        self.mgr = jobs.JobManager(pipeline_factory=lambda **kw: None)
+
+    def tearDown(self):
+        self.mgr.shutdown(timeout=10)
+        super().tearDown()
+
+    def _spec(self, **kw):
+        return jobs.prepare_harden_request(self.policy, str(self.inp), str(self.out),
+                                           str(self.tfm), **kw)
+
+    def test_request_checks(self):
+        spec = self._spec(inverse=True)
+        self.assertEqual((spec['kind'], spec['files'], spec['inverse']),
+                         ('harden', ['a.vtp', 'b.vtp'], True))
+        with self.assertRaisesRegex(ValueError, 'differ'):
+            jobs.prepare_harden_request(self.policy, str(self.inp), str(self.inp), str(self.tfm))
+        euler = self.tmp / 'euler.tfm'
+        euler.write_text('#Insight Transform File V1.0\n#Transform 0\n'
+                         'Transform: Euler3DTransform_double_3_3\n'
+                         'Parameters: 0 0 0 1 2 3\nFixedParameters: 0 0 0\n')
+        with self.assertRaisesRegex(ValueError, 'Pure-Python hardening cannot read'):
+            jobs.prepare_harden_request(self.policy, str(self.inp), str(self.out), str(euler))
+        empty = self.tmp / 'empty'
+        empty.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            jobs.prepare_harden_request(self.policy, str(empty), str(self.out), str(self.tfm))
+        with self.assertRaises(core.PathPolicyError):
+            jobs.prepare_harden_request(core.PathPolicy([str(self.inp)]), str(self.inp),
+                                        str(self.out), str(self.tfm))
+        # The script globs *.vtk and *.vtp, so an upper-case suffix is not an input.
+        (self.inp / 'C.VTP').write_bytes(b'x')
+        self.assertEqual(self._spec()['files'], ['a.vtp', 'b.vtp'])
+        self.out.mkdir()
+        (self.out / 'b.vtp').write_bytes(b'old')
+        with self.assertRaisesRegex(FileExistsError, 'b.vtp'):
+            self._spec()
+        self.assertTrue(self._spec(skip_existing=True)['skip_existing'])
+
+    def test_job_matches_in_process_hardening(self):
+        for inverse in (False, True):
+            with self.subTest(inverse=inverse):
+                self.out = self.tmp / f'out-{inverse}'
+                submitted = self.mgr.submit(self._spec(inverse=inverse, jobs=2))
+                self.assertEqual((submitted['kind'], submitted['file_count']), ('harden', 2))
+                self.assertTrue(self.mgr.wait(submitted['job_id'], 120))
+                status = self.mgr.status(submitted['job_id'], tail_log_lines=200)
+                self.assertEqual(status['status'], 'succeeded', status['log_tail'])
+                self.assertEqual((status['stage'], status['stage_index'], status['stage_count']),
+                                 ('harden', 1, 1))
+                self.assertEqual(status['result']['files'], ['a.vtp', 'b.vtp'])
+                self.assertTrue(Path(status['result']['marker_path']).is_file())
+                tx = wma.transform.read_itk_transform_ras(str(self.tfm), inverse=inverse)
+                for name in ('a.vtp', 'b.vtp'):
+                    expected = wma.transform.apply_transform_to_polydata(
+                        wma.io.read_polydata(str(self.inp / name)), tx)
+                    got = wma.io.read_polydata(str(self.out / name))
+                    exp_pts = [expected.GetPoint(i) for i in range(expected.GetNumberOfPoints())]
+                    got_pts = [got.GetPoint(i) for i in range(got.GetNumberOfPoints())]
+                    self.assertEqual(len(got_pts), len(exp_pts))
+                    for g, e in zip(got_pts, exp_pts):
+                        for gv, ev in zip(g, e):
+                            self.assertAlmostEqual(gv, ev, places=4)
+                    moved = wma.io.read_polydata(str(self.inp / name)).GetPoint(0)
+                    self.assertNotAlmostEqual(got_pts[0][0], moved[0], places=3)
+
+    def test_tensor_input_fails_the_job_with_the_script_error(self):
+        _write_vtp(_polydata(tensor=True), self.inp / 'c.vtp')
+        job_id = self.mgr.submit(self._spec())['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 120))
+        status = self.mgr.status(job_id)
+        self.assertEqual((status['status'], status['error']['type']), ('failed', 'RuntimeError'))
+        self.assertIn('exited with code', status['error']['message'])
+        self.assertIn('tensor', status['error']['message'])
+
+    def test_shutdown_stops_a_running_harden_child(self):
+        script = self.tmp / 'slow_harden.py'
+        script.write_text('import sys, time\nprint("child started", flush=True)\ntime.sleep(60)\n')
+        with mock.patch('whitematteranalysis.cli.resolve_script', return_value=str(script)):
+            job_id = self.mgr.submit(self._spec())['job_id']
+            for _ in range(200):
+                if 'child started' in self.mgr.status(job_id)['log_tail']:
+                    break
+                threading.Event().wait(0.05)
+            self.assertIn('child started', self.mgr.status(job_id)['log_tail'])
+            child = self.mgr._child
+            self.mgr.shutdown(timeout=10)
+        self.assertIsNotNone(child.poll())
+        status = self.mgr.status(job_id)
+        self.assertEqual(status['status'], 'failed')
+        self.assertIn('exited with code', status['error']['message'])
 
 
 class DoctorTests(unittest.TestCase):
