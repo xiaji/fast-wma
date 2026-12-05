@@ -862,7 +862,9 @@ def _discover_inputs(args):
     return is_batch, paths
 
 
-def _resolve_subject_transform(transform_arg, case_id):
+def resolve_subject_transform(transform_arg, case_id):
+    """Return the transform file a run uses for ``case_id``: the file itself, or
+    ``itk_txform_<case_id>.tfm`` / ``<case_id>.tfm`` in a directory."""
     if not transform_arg:
         return None
     t_path = Path(transform_arg).resolve()
@@ -1074,7 +1076,7 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path):
 
     pre_fwd_tx = None
     pre_inv_tx = None
-    pre_tfm_path = _resolve_subject_transform(args.transform, case_id)
+    pre_tfm_path = resolve_subject_transform(args.transform, case_id)
     if pre_tfm_path is not None:
         pre_fwd_tx = wma.transform.read_itk_transform_ras(str(pre_tfm_path), inverse=False)
         pre_inv_tx = wma.transform.read_itk_transform_ras(str(pre_tfm_path), inverse=True)

@@ -176,6 +176,60 @@ def _matrix_to_vtk_transform(matrix):
     return tx
 
 
+_HDF5_MAGIC = b'\x89HDF\r\n\x1a\n'
+
+
+def read_itk_transform_blocks(tfm_path):
+    """Parse an ITK transform file into blocks without building transforms.
+
+    Returns ``(file_format, blocks, reason)``. ``file_format`` is ``text``,
+    ``hdf5`` or ``binary``; ``blocks`` is ``[(tx_type, params, fixed_params), ...]``
+    or None, and then ``reason`` says why.
+    """
+    path = Path(tfm_path)
+    with open(path, 'rb') as handle:
+        is_hdf5 = handle.read(len(_HDF5_MAGIC)) == _HDF5_MAGIC
+    if is_hdf5:
+        try:
+            import h5py  # noqa: F401
+        except ImportError:
+            return 'hdf5', None, 'HDF5 transform needs h5py (pip install "whitematteranalysis[h5]")'
+        blocks = _parse_itk_h5_blocks(path)
+        return 'hdf5', blocks, None if blocks else 'no ITK TransformGroup could be read'
+    try:
+        text = path.read_text(encoding='utf-8')
+    except UnicodeDecodeError:
+        text = None
+    if text is None or '\x00' in text:
+        return 'binary', None, 'not an ITK text or HDF5 transform (a binary ANTs .mat is not read)'
+    blocks = _parse_itk_text_blocks(text)
+    return 'text', blocks, None if blocks else 'no ITK transform blocks could be parsed'
+
+
+def classify_itk_transform_block(tx_type, params, fixed_params):
+    """Return ``(kind, reason)`` for one ITK block, as ``read_itk_transform_ras`` sees it.
+
+    ``kind`` is ``composite``, ``linear``, ``bspline`` or ``other``; ``reason`` is
+    None when the block is supported, else why it is not.
+    """
+    if tx_type.startswith('CompositeTransform_'):
+        return 'composite', None
+    if _lps_matrix_from_linear_block(tx_type, params, fixed_params) is not None:
+        return 'linear', None
+    if tx_type.startswith('BSplineTransform_'):
+        identity = (1, 0, 0, 0, 1, 0, 0, 0, 1)
+        if (tx_type.endswith('_3_3') and len(fixed_params) == 18
+                and any(abs(v - e) > 1e-6 for v, e in zip(fixed_params[9:18], identity))):
+            return 'bspline', 'BSpline grid direction is not the identity'
+        if _vtk_bspline_from_lps_block(tx_type, params, fixed_params) is not None:
+            return 'bspline', None
+        return 'bspline', 'BSpline block is not a 3D cubic grid with matching parameter count'
+    if tx_type.startswith(('AffineTransform_', 'MatrixOffsetTransformBase_')):
+        return 'linear', 'linear block does not have 12 parameters and 0 or 3 fixed parameters'
+    return 'other', (f'{tx_type} is not supported (pure-Python hardening reads AffineTransform, '
+                     'MatrixOffsetTransformBase, BSplineTransform 3D and CompositeTransform)')
+
+
 def read_itk_affine_matrix_ras(tfm_path, inverse=False):
     """Parse a linear ITK .tfm file into a 4x4 RAS homogeneous matrix.
 

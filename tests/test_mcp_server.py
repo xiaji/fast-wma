@@ -433,6 +433,250 @@ class ReadQcTests(_TmpDirCase):
             core.read_qc(core.PathPolicy([str(empty)]), self.subject)
 
 
+class ListAtlasTractsTests(_TmpDirCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._atlas_tmp = tempfile.TemporaryDirectory()
+        cls.atlas = Path(cls._atlas_tmp.name).resolve() / 'atlas'
+        _build_synthetic_org_atlas(cls.atlas)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._atlas_tmp.cleanup()
+
+    def test_registry(self):
+        res = core.list_atlas_tracts(core.PathPolicy(), 'org')
+        self.assertEqual((res['source'], res['base_dir'], res['tract_files']), ('registry', None, 74))
+        self.assertEqual(res['files_per_folder'], {'tracts_commissural': 8,
+                                                   'tracts_left_hemisphere': 33,
+                                                   'tracts_right_hemisphere': 33})
+        files = {t['file']: t for t in res['tracts']}
+        self.assertEqual(files['T_AF_left.vtp'],
+                         {'file': 'T_AF_left.vtp', 'tract': 'T_AF_left',
+                          'folder': 'tracts_left_hemisphere'})
+        self.assertIn('T_CC1.vtp', files)
+        self.assertIn('T_CB_D_left.vtp', {t['file'] for t in core.list_atlas_tracts(
+            core.PathPolicy(), 'naba')['tracts']})
+
+    def test_atlas_dir_uses_pipeline_rule(self):
+        res = core.list_atlas_tracts(core.PathPolicy([str(self.atlas)]), 'auto', self.atlas)
+        self.assertEqual((res['source'], res['atlas_family'], res['base_dir']),
+                         ('atlas_dir', 'org', str(self.atlas)))
+        # The same three files the ORG pipeline writes (test_org_pipeline_cli).
+        self.assertEqual([t['file'] for t in res['tracts']],
+                         ['T_CC1.vtp', 'T_AF_left.vtp', 'T_AF_right.vtp'])
+        self.assertTrue(all(isinstance(t['clusters'], int) for t in res['tracts']))
+
+    def test_errors(self):
+        with self.assertRaises(ValueError):
+            core.list_atlas_tracts(core.PathPolicy(), 'auto')
+        with self.assertRaises(ValueError):
+            core.list_atlas_tracts(core.PathPolicy(), 'nope')
+        with self.assertRaises(core.PathPolicyError):
+            core.list_atlas_tracts(core.PathPolicy([str(self.tmp)]), 'org', self.atlas)
+
+
+_TFM_HEAD = '#Insight Transform File V1.0\n'
+_IDENTITY_AFFINE = ('Transform: AffineTransform_double_3_3\n'
+                    'Parameters: 1 0 0 0 1 0 0 0 1 2 3 4\nFixedParameters: 0 0 0\n')
+
+
+def _bspline_block(direction='1 0 0 0 1 0 0 0 1'):
+    params = ' '.join(['0.5'] * 192)  # 3 components x 4x4x4 grid
+    return ('Transform: BSplineTransform_double_3_3\n'
+            f'Parameters: {params}\n'
+            f'FixedParameters: 4 4 4 -100 -100 -100 50 50 50 {direction}\n')
+
+
+class InspectTransformTests(_TmpDirCase):
+    def setUp(self):
+        super().setUp()
+        self.policy = core.PathPolicy([str(self.tmp)])
+
+    def _tfm(self, name, body):
+        path = self.tmp / name
+        path.write_text(_TFM_HEAD + body)
+        return path
+
+    def test_affine_supported(self):
+        res = core.inspect_transform(self.policy, self._tfm('a.tfm', '# Transform 0\n' + _IDENTITY_AFFINE))
+        self.assertEqual((res['format'], res['overall_kind']), ('text', 'linear'))
+        self.assertTrue(res['pure_python_supported'])
+        self.assertFalse(res['needs_slicer'])
+        self.assertIsNone(res['unsupported_reason'])
+        self.assertEqual(res['blocks'], [{'index': 0, 'transform_type': 'AffineTransform_double_3_3',
+                                          'kind': 'linear', 'parameters': 12,
+                                          'fixed_parameters': 3}])
+
+    def test_composite_with_bspline_supported(self):
+        body = ('Transform: CompositeTransform_double_3\n' + _IDENTITY_AFFINE + _bspline_block())
+        res = core.inspect_transform(self.policy, self._tfm('c.tfm', body))
+        self.assertTrue(res['pure_python_supported'], res['unsupported_reason'])
+        self.assertEqual([b['kind'] for b in res['blocks']], ['composite', 'linear', 'bspline'])
+        self.assertEqual(res['overall_kind'], 'nonlinear')
+        self.assertEqual(res['blocks'][2]['parameters'], 192)
+        self.assertNotIn('Parameters', json.dumps(res))  # counts only, no values
+
+    def test_unsupported_files(self):
+        cases = {
+            'rotated.tfm': (_bspline_block('0 1 0 1 0 0 0 0 1'), 'direction is not the identity'),
+            'euler.tfm': ('Transform: Euler3DTransform_double_3_3\nParameters: 0 0 0 1 2 3\n'
+                          'FixedParameters: 0 0 0\n', 'Euler3DTransform_double_3_3 is not supported'),
+            'singular.tfm': ('Transform: AffineTransform_double_3_3\n'
+                             'Parameters: 0 0 0 0 0 0 0 0 0 0 0 0\nFixedParameters: 0 0 0\n',
+                             'Singular linear transform matrix'),
+            'short.tfm': ('Transform: BSplineTransform_double_3_3\nParameters: 0 0 0\n'
+                          'FixedParameters: 4 4 4 -100 -100 -100 50 50 50 1 0 0 0 1 0 0 0 1\n',
+                          'matching parameter count'),
+        }
+        for name, (body, reason) in cases.items():
+            with self.subTest(name):
+                res = core.inspect_transform(self.policy, self._tfm(name, body))
+                self.assertFalse(res['pure_python_supported'])
+                self.assertTrue(res['needs_slicer'])
+                self.assertIn(reason, res['unsupported_reason'])
+                self.assertIn('fails', res['job_outcome'])
+        mat = self.tmp / 'ants.mat'
+        mat.write_bytes(b'\x00\x01binary\xff')
+        res = core.inspect_transform(self.policy, mat, slicer_configured=True)
+        self.assertEqual((res['format'], res['pure_python_supported']), ('binary', False))
+        self.assertIn('Slicer', res['job_outcome'])
+        self.assertTrue(res['server_has_slicer'])
+
+    def test_hdf5(self):
+        try:
+            import h5py
+        except ImportError:
+            self.skipTest('h5py not installed')
+        path = self.tmp / 'affine.h5'
+        with h5py.File(str(path), 'w') as h5f:
+            sub = h5f.create_group('TransformGroup').create_group('0')
+            sub.create_dataset('TransformType', data=[b'AffineTransform_double_3_3'])
+            sub.create_dataset('TransformParameters', data=[1., 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
+            sub.create_dataset('TransformFixedParameters', data=[0., 0, 0])
+        res = core.inspect_transform(self.policy, path)
+        self.assertEqual((res['format'], res['pure_python_supported']), ('hdf5', True))
+        with mock.patch.dict(sys.modules, {'h5py': None}):
+            res = core.inspect_transform(self.policy, path)
+        self.assertFalse(res['pure_python_supported'])
+        self.assertIn('needs h5py', res['unsupported_reason'])
+
+    def test_directory_and_policy(self):
+        tdir = self.tmp / 'tfms'
+        tdir.mkdir()
+        (tdir / 'itk_txform_sub-01.tfm').write_text(_TFM_HEAD + _IDENTITY_AFFINE)
+        res = core.inspect_transform(self.policy, tdir, case_id='sub-01')
+        self.assertEqual(res['path'], str(tdir / 'itk_txform_sub-01.tfm'))
+        with self.assertRaises(ValueError):
+            core.inspect_transform(self.policy, tdir)
+        with self.assertRaises(FileNotFoundError):
+            core.inspect_transform(self.policy, tdir, case_id='sub-02')
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        secret = Path(outside.name) / 'x.tfm'
+        secret.write_text(_TFM_HEAD + _IDENTITY_AFFINE)
+        (tdir / 'sub-03.tfm').symlink_to(secret)
+        with self.assertRaises(core.PathPolicyError):
+            core.inspect_transform(self.policy, tdir, case_id='sub-03')
+        with self.assertRaises(core.PathPolicyError):
+            core.inspect_transform(self.policy, secret)
+        (self.tmp / 'x.vtp').write_text('x')
+        with self.assertRaises(ValueError):
+            core.inspect_transform(self.policy, self.tmp / 'x.vtp')
+
+
+class CompareQcTests(_TmpDirCase):
+    def setUp(self):
+        super().setUp()
+        self.policy = core.PathPolicy([str(self.tmp)])
+
+    def _subject(self, case_id, input_fibers=1000, retained=500, total=10.0,
+                 af_right=5, written=3, root=None, **extra):
+        d = (root or self.tmp) / case_id
+        d.mkdir(parents=True)
+        qc = {'case_id': case_id, 'atlas_family': 'org', 'reg_mode': 'rig',
+              'input_fibers': input_fibers, 'filtered_fibers': input_fibers - 100,
+              'retained_clustered_fibers': retained, 'anatomical_tracts_expected': 3,
+              'anatomical_tracts_written': written, 'stage_timings_s': {'total': total},
+              'tracts': {'T_AF_left.vtp': {'fibers': 4, 'points': 40},
+                         'T_AF_right.vtp': {'fibers': af_right, 'points': 10 * af_right},
+                         'T_CC1.vtp': {'fibers': 0, 'points': 0}}}
+        qc.update(extra)
+        (d / 'qc_summary.json').write_text(json.dumps(qc))
+        return d
+
+    def test_flags(self):
+        dirs = [self._subject('sub-01'), self._subject('sub-02'),
+                self._subject('sub-03', retained=200),        # 0.2 < 0.5 x median 0.5
+                self._subject('sub-04', total=25.0),          # 25 > 2 x median 10
+                self._subject('sub-05', af_right=0, written=2)]
+        res = core.compare_qc(self.policy, dirs, tract_filter='af_')
+        flags = {r['case_id']: r['flags'] for r in res['rows']}
+        self.assertEqual(flags, {'sub-01': [], 'sub-02': [], 'sub-03': ['low_retention'],
+                                 'sub-04': ['slow'],
+                                 'sub-05': ['empty_tracts_nonempty_elsewhere', 'tracts_incomplete']})
+        sub5 = res['rows'][4]
+        # T_CC1 is empty everywhere, so only T_AF_right counts as missing.
+        self.assertEqual(sub5['empty_tracts'], ['T_AF_right.vtp', 'T_CC1.vtp'])
+        self.assertEqual(sub5['empty_tracts_nonempty_elsewhere'], ['T_AF_right.vtp'])
+        self.assertEqual((res['subjects'], res['ok_subjects'], res['flagged_subjects']), (5, 5, 3))
+        self.assertEqual(res['cohort']['median_retained_fraction_of_input'], 0.5)
+        self.assertEqual(res['cohort']['median_total_seconds'], 10.0)
+        self.assertEqual(res['thresholds']['low_retention_fraction'], 0.5)
+        self.assertEqual(res['tract_fibers'], {'T_AF_left.vtp': [4] * 5,
+                                               'T_AF_right.vtp': [5, 5, 5, 5, 0]})
+
+    def test_small_cohort_has_no_relative_flags(self):
+        dirs = [self._subject('sub-01'), self._subject('sub-02', retained=10, total=99.0, af_right=0)]
+        res = core.compare_qc(self.policy, dirs)
+        self.assertEqual([r['flags'] for r in res['rows']], [[], []])
+
+    def test_missing_keys_and_zero_input(self):
+        bare = self.tmp / 'bare'
+        bare.mkdir()
+        (bare / 'qc_summary.json').write_text(json.dumps({'case_id': 'bare'}))
+        zero = self._subject('zero', input_fibers=0, retained=0)
+        res = core.compare_qc(self.policy, [bare, zero / 'qc_summary.json'])
+        for row in res['rows']:
+            self.assertIsNone(row['retained_fraction_of_input'])
+        self.assertIsNone(res['rows'][0]['empty_tracts'])
+
+    def test_batch_expands_and_checks_policy(self):
+        out = self.tmp / 'batch'
+        self._subject('sub-01', root=out)
+        batch = {'total_subjects': 3, 'subjects': [
+            {'case_id': 'sub-01', 'status': 'ok', 'output_dir': str(out / 'sub-01')},
+            {'case_id': 'sub-02', 'status': 'failed', 'output_dir': str(out / 'sub-02'),
+             'error': 'boom', 'total_seconds': 1.0},
+            {'case_id': 'sub-03', 'status': 'skipped', 'retained_clustered_fibers': None}]}
+        (out / 'batch_qc_summary.json').write_text(json.dumps(batch))
+        res = core.compare_qc(self.policy, [out])
+        self.assertEqual([(r['case_id'], r['status'], r['flags']) for r in res['rows']],
+                         [('sub-01', 'ok', []), ('sub-02', 'failed', ['failed']),
+                          ('sub-03', 'skipped', ['skipped'])])
+        self.assertEqual(res['rows'][1]['error'], 'boom')
+        self.assertIsNone(res['rows'][1]['qc_summary_path'])
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        batch['subjects'][0]['output_dir'] = outside.name
+        (out / 'batch_qc_summary.json').write_text(json.dumps(batch))
+        with self.assertRaises(core.PathPolicyError):
+            core.compare_qc(self.policy, [out / 'batch_qc_summary.json'])
+
+    def test_errors(self):
+        dirs = [self._subject('sub-01'), self._subject('sub-02')]
+        with self.assertRaises(ValueError):
+            core.compare_qc(self.policy, [])
+        with self.assertRaises(ValueError):
+            core.compare_qc(self.policy, dirs, max_subjects=1)
+        with self.assertRaises(ValueError):
+            core.compare_qc(self.policy, dirs, low_retention_fraction=0)
+        with self.assertRaises(ValueError):
+            core.compare_qc(self.policy, dirs, slow_factor=0.5)
+        with self.assertRaises(core.PathPolicyError):
+            core.compare_qc(core.PathPolicy([str(dirs[0])]), dirs)
+
+
 class _FakePipeline(object):
     """Stands in for ORGParcellationPipeline; behaviour is chosen per case_id."""
 
