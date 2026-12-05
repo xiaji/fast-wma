@@ -138,7 +138,8 @@ class _Fake(object):
     def __init__(self, **kwargs):
         self.kwargs = kwargs
 
-    def run(self, input_file, output_dir, case_id=None, transform=None, progress=None):
+    def run(self, input_file, output_dir, case_id=None, transform=None, progress=None,
+            **settings):
         action = self.actions.get(case_id)
         if action is not None:
             action()
@@ -151,11 +152,11 @@ class _Fake(object):
             qc_summary={'case_id': case_id, 'tracts': {'T_AF_left': {'fibers': 1, 'points': 9}}})
 
     def run_batch(self, inputs, output_dir, transform=None, continue_on_error=False,
-                  skip_existing=False, progress=None):
+                  skip_existing=False, progress=None, **settings):
         inputs = list(inputs)
         for cid, path in inputs:
             self.run(path, output_dir, case_id=cid, transform=transform,
-                     progress=lambda stage, cid=cid: progress(cid, stage))
+                     progress=lambda stage, cid=cid: progress(cid, stage), **settings)
         summary = {'total_subjects': len(inputs), 'succeeded_subjects': len(inputs),
                    'failed_subjects': 0, 'skipped_subjects': 0, 'total_wall_seconds': 0.1,
                    'subjects': [{'case_id': cid, 'status': 'ok'} for cid, _ in inputs]}
@@ -448,7 +449,7 @@ class ProtocolTests(unittest.TestCase):
             "    def __init__(self, **kw): pass\n"
             "    def close(self): pass\n"
             "    def run(self, input_file, output_dir, case_id=None, transform=None,\n"
-            "            progress=None):\n"
+            "            progress=None, **settings):\n"
             "        print('PY_PRINT_MARK')\n"
             "        os.write(1, b'FD1_MARK\\n')\n"
             "        subprocess.run(['echo', 'CHILD_MARK'])\n"

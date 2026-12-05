@@ -59,11 +59,14 @@ class BatchSubjectsFailed(RuntimeError):
         self.job_result = job_result
 _GPU_DEVICES_RE = re.compile(r'^\d+(,\d+)*$')
 
-# Request fields that change how ORGParcellationPipeline is built (§5.2).
-# Together with the resolved atlas directory and family they form the cache key.
-PIPELINE_FIELDS = ('reg_mode', 'fiber_length', 'fiber_length_max', 'jobs',
-                   'keep_intermediates', 'outlier_std', 'outlier_sigma',
-                   'gpu', 'gpu_float32', 'gpu_devices', 'verbose')
+# Request fields that change how ORGParcellationPipeline is built (§5.2): the GPU
+# tensors it keeps depend on them. Together with the resolved atlas directory and
+# family they form the cache key.
+PIPELINE_FIELDS = ('gpu', 'gpu_float32', 'gpu_devices')
+# Request fields passed to each run() / run_batch() call; a cached pipeline
+# serves every value of them.
+RUN_FIELDS = ('reg_mode', 'fiber_length', 'fiber_length_max', 'jobs',
+              'keep_intermediates', 'outlier_std', 'outlier_sigma', 'verbose')
 
 
 def _now():
@@ -350,6 +353,10 @@ def pipeline_key(spec):
     return (spec['atlas_dir'], spec['atlas_family']) + tuple(spec[f] for f in PIPELINE_FIELDS)
 
 
+def _run_settings(spec):
+    return {field: spec[field] for field in RUN_FIELDS}
+
+
 def _default_pipeline_factory(**kwargs):
     from ..pipelines.org import ORGParcellationPipeline
     return ORGParcellationPipeline(**kwargs)
@@ -403,7 +410,7 @@ class PipelineCache(object):
         """
         return self._use(spec, lambda pipe: pipe.run(
             spec['input_file'], spec['output_root'], case_id=spec['case_id'],
-            transform=spec['transform'], progress=progress))
+            transform=spec['transform'], progress=progress, **_run_settings(spec)))
 
     def run_batch(self, spec, progress=None):
         """Run a batch spec with a cached (or new) pipeline; return its ``BatchResult``.
@@ -417,7 +424,8 @@ class PipelineCache(object):
             lambda pipe: pipe.run_batch(
                 pairs, spec['output_root'], transform=spec['transform'],
                 continue_on_error=spec['continue_on_error'],
-                skip_existing=spec['skip_existing'], progress=progress),
+                skip_existing=spec['skip_existing'], progress=progress,
+                **_run_settings(spec)),
             reusable=lambda res: not any(_is_fatal_text(m) for m in res.errors.values()))
 
     def _use(self, spec, call, reusable=None):

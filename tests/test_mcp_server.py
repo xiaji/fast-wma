@@ -687,7 +687,9 @@ class _FakePipeline(object):
         self.registry = registry
         registry.built.append(self)
 
-    def run(self, input_file, output_dir, case_id=None, transform=None, progress=None):
+    def run(self, input_file, output_dir, case_id=None, transform=None, progress=None,
+            **settings):
+        self.registry.run_settings.append((case_id, settings))
         action = self.registry.actions.get(case_id)
         if action is not None:
             action()
@@ -704,7 +706,7 @@ class _FakePipeline(object):
                         'tracts': {'T_AF_left': {'fibers': 7, 'points': 70}}})
 
     def run_batch(self, inputs, output_dir, transform=None, continue_on_error=False,
-                  skip_existing=False, progress=None):
+                  skip_existing=False, progress=None, **settings):
         """Mimics run_batch: per-subject run(), errors absorbed with continue_on_error."""
         inputs = list(inputs)
         self.registry.batch_calls.append((inputs, transform, continue_on_error, skip_existing))
@@ -716,7 +718,7 @@ class _FakePipeline(object):
                     progress(cid, stage)
             try:
                 self.run(path, output_dir, case_id=cid, transform=transform,
-                         progress=subject_progress)
+                         progress=subject_progress, **settings)
                 records.append({'case_id': cid, 'status': 'ok'})
             except Exception as exc:
                 errors[cid] = f'{type(exc).__name__}: {exc}'
@@ -741,6 +743,7 @@ class _Registry(object):
         self.actions = {}
         self.stage_hooks = {}  # {case_id: {stage: fn}}, fn runs inside that stage
         self.batch_calls = []
+        self.run_settings = []  # [(case_id, per-run settings)]
 
     def factory(self, **kwargs):
         return _FakePipeline(self, **kwargs)
@@ -1033,10 +1036,20 @@ class JobManagerTests(_TmpDirCase):
         first = self.reg.built[0]
         self.assertEqual(first.kwargs['atlas_dir'], str(self.atlas))
         self.assertTrue(first.kwargs['atomic_publish'])
-        self._run('sub-03', jobs=2)
+        self.assertNotIn('jobs', first.kwargs)  # per-run settings are not build arguments
+        # Settings other than GPU ones go to each run: the pipeline is reused.
+        self._run('sub-03', jobs=2, reg_mode='nonrig', outlier_sigma=10.0, verbose=True)
+        self.assertEqual(len(self.reg.built), 1)
+        cid, settings = self.reg.run_settings[-1]
+        self.assertEqual((cid, settings['jobs'], settings['reg_mode'], settings['outlier_sigma'],
+                          settings['verbose'], settings['keep_intermediates']),
+                         ('sub-03', 2, 'nonrig', 10.0, True, 0))
+        self.assertEqual(sorted(settings), sorted(jobs.RUN_FIELDS))
+        # A GPU setting changes the resident tensors: a new pipeline replaces the old one.
+        self._run('sub-01', case_id='again', gpu_float32=True)
         self.assertEqual(len(self.reg.built), 2)
         self.assertTrue(first.closed)
-        self.assertEqual(self.reg.built[1].kwargs['jobs'], 2)
+        self.assertTrue(self.reg.built[1].kwargs['gpu_float32'])
 
     def test_cache_capacity_zero_and_fatal_errors(self):
         mgr = self._manager(max_cached_pipelines=0)
