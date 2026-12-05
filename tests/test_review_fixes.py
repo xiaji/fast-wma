@@ -337,7 +337,7 @@ class SkipExistingAndStagingTests(unittest.TestCase):
     """Level-3 fixes: batch skip_existing and the in-process staging guard."""
 
     def _fake_run_subject(self, calls):
-        def _run(case_id, input_path, args, session, workers, slicer_path):
+        def _run(case_id, input_path, args, session, workers, slicer_path, progress=None):
             from pathlib import Path
             calls.append(case_id)
             out = Path(args.output) / case_id

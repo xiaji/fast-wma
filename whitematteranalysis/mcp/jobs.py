@@ -30,6 +30,13 @@ TAIL_LOG_MAX = 200
 LIST_JOBS_MAX = 100
 LOG_LINES_KEPT = 500
 NONRIG_ENV = 'WMA_NONRIGID_ANALYTIC_GRAD'
+PREPARE_STAGE = 'prepare'  # stale staging cleanup, pipeline build and atlas load
+
+
+def job_stages():
+    """All stages of a job in order: ``prepare`` plus the pipeline's own stages."""
+    from ..pipelines.org import PIPELINE_STAGES  # lazy: keeps this module light
+    return (PREPARE_STAGE,) + tuple(PIPELINE_STAGES)
 _GPU_DEVICES_RE = re.compile(r'^\d+(,\d+)*$')
 
 # Request fields that change how ORGParcellationPipeline is built (§5.2).
@@ -180,8 +187,11 @@ class PipelineCache(object):
         kwargs.update((f, spec[f]) for f in PIPELINE_FIELDS)
         return self._factory(**kwargs)
 
-    def run(self, spec):
-        """Run one subject with a cached (or new) pipeline and return its result."""
+    def run(self, spec, progress=None):
+        """Run one subject with a cached (or new) pipeline and return its result.
+
+        ``progress`` is passed to this run only, never kept on the pipeline.
+        """
         key = pipeline_key(spec)
         with self._lock:
             generation = self._generation
@@ -198,7 +208,7 @@ class PipelineCache(object):
         keep = self.capacity > 0
         try:
             return pipe.run(spec['input_file'], spec['output_root'], case_id=spec['case_id'],
-                            transform=spec['transform'])
+                            transform=spec['transform'], progress=progress)
         except BaseException as exc:
             if _is_fatal(exc):
                 keep = False
@@ -288,6 +298,10 @@ class Job(object):
         self.result = None
         self.error = None
         self.done = threading.Event()
+        self.stage = None
+        # [{'stage', 'started_at', 'seconds'}]; 'seconds' is None while the stage runs.
+        self.stage_history = []
+        self._stage_t = None
 
     @property
     def elapsed_seconds(self):
@@ -358,6 +372,11 @@ class JobManager(object):
     def is_done(self, job_id):
         return self._get(job_id).done.is_set()
 
+    def stage_names(self, job_id):
+        """Names of the stages the job has entered, in order (for progress replay)."""
+        with self._lock:
+            return [entry['stage'] for entry in self._get(job_id).stage_history]
+
     def wait(self, job_id, timeout=None):
         """Block until the job ends or ``timeout`` passes; return is_done."""
         return self._get(job_id).done.wait(timeout)
@@ -371,6 +390,10 @@ class JobManager(object):
             job = self._get(job_id)
             out = self._summary(job)
             del out['reg_mode'], out['output_dir']
+            out['stage_elapsed_s'] = (round(time.monotonic() - job._stage_t, 2)
+                                      if job.status == 'running' and job._stage_t is not None
+                                      else None)
+            out['stage_history'] = [dict(entry) for entry in job.stage_history]
             out['log_tail'] = list(job.log)[-tail:] if tail else []
             out['result'] = self._result_view(job.result, include_tracts)
             out['error'] = dict(job.error) if job.error else None
@@ -465,12 +488,18 @@ class JobManager(object):
         return 1 + sum(1 for j in self._jobs.values() if j.status == 'queued' and j.seq < job.seq)
 
     def _summary(self, job):
+        stages = job_stages()
         return {
             'job_id': job.job_id,
             'status': job.status,
             'case_id': job.spec['case_id'],
             'reg_mode': job.spec['reg_mode'],
             'queue_position': self._queue_position(job),
+            # Running: the current stage. Ended: the last stage entered (where a
+            # failed job stopped). Queued or cancelled: None.
+            'stage': job.stage,
+            'stage_index': stages.index(job.stage) + 1 if job.stage in stages else None,
+            'stage_count': len(stages),
             'created_at': job.created_at,
             'started_at': job.started_at,
             'finished_at': job.finished_at,
@@ -497,7 +526,27 @@ class JobManager(object):
             del self._jobs[job_id]
             excess -= 1
 
+    def _set_stage(self, job, stage):
+        """Record that ``job`` entered ``stage`` (called on the worker thread)."""
+        with self._lock:
+            if job.done.is_set() or job.stage == stage:
+                return
+            now = time.monotonic()
+            self._close_stage(job, now)
+            job.stage = stage
+            job._stage_t = now
+            job.stage_history.append({'stage': stage, 'started_at': _now(), 'seconds': None})
+            stages = job_stages()
+            pos = f'{stages.index(stage) + 1}/{len(stages)}' if stage in stages else '?'
+            job.log.append(f'[wma-mcp] stage {pos}: {stage}')
+
+    @staticmethod
+    def _close_stage(job, now):
+        if job.stage_history and job.stage_history[-1]['seconds'] is None:
+            job.stage_history[-1]['seconds'] = round(now - job._stage_t, 3)
+
     def _finish(self, job, result=None, error=None, status=None):
+        self._close_stage(job, time.monotonic())
         job.result = result
         job.error = error
         job.status = status or ('failed' if error else 'succeeded')
@@ -544,6 +593,7 @@ class JobManager(object):
 
     def _execute(self, job):
         spec = job.spec
+        self._set_stage(job, PREPARE_STAGE)
         if self.staging_cleanup:
             for path in cleanup_stale_staging(spec['output_root'], spec['case_id']):
                 job.log.append(f'[wma-mcp] removed stale staging directory {path}')
@@ -552,7 +602,7 @@ class JobManager(object):
         if override is not None:
             os.environ[NONRIG_ENV] = '1' if override else '0'
         try:
-            res = self._cache.run(spec)
+            res = self._cache.run(spec, progress=lambda stage: self._set_stage(job, stage))
         finally:
             if override is not None:
                 if old_env is None:

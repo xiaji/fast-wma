@@ -173,7 +173,7 @@ def create_server(cfg, manager, policy):
     """Build the FastMCP instance with its 13 tools (§4, plus cancel, cache clear and
     three read-only helpers)."""
     import anyio
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.fastmcp import Context, FastMCP
     from mcp.types import ToolAnnotations
 
     host = cfg.host if cfg.transport == 'streamable-http' else '127.0.0.1'
@@ -233,11 +233,13 @@ def create_server(cfg, manager, policy):
             outlier_sigma: float = 20.0, gpu: Optional[bool] = None,
             gpu_float32: Optional[bool] = None, gpu_devices: Optional[str] = None,
             nonrigid_analytic_grad: Optional[bool] = None, async_mode: bool = True,
-            wait_timeout_s: float = 50.0) -> Dict[str, Any]:
+            wait_timeout_s: float = 50.0, ctx: Context = None) -> Dict[str, Any]:
         """Queue a whole-brain ORG parcellation (registration, clustering, outlier removal,
         anatomical tracts) of one subject into <output_dir>/<case_id>. Returns a job_id;
-        poll wma_job_status. With async_mode=False, waits up to wait_timeout_s (max 600)
-        and returns the job status. Existing non-empty outputs are never overwritten."""
+        poll wma_job_status (it reports the current stage). With async_mode=False, waits up
+        to wait_timeout_s (max 600), sends a progress notification per stage if the client
+        asked for progress, and returns the job status. Existing non-empty outputs are
+        never overwritten."""
         if not 0 <= wait_timeout_s <= jobs_mod.WAIT_TIMEOUT_MAX_S:
             raise ValueError(f'wait_timeout_s must be between 0 and '
                              f'{jobs_mod.WAIT_TIMEOUT_MAX_S}, got {wait_timeout_s}')
@@ -252,9 +254,25 @@ def create_server(cfg, manager, policy):
         if async_mode:
             return submitted
         job_id = submitted['job_id']
+        stages = jobs_mod.job_stages()
+        sent = 0
+
+        async def report_new_stages():
+            # Replay every stage entered since the last poll, so a fast stage is
+            # not skipped; progress only increases (one notification per stage).
+            nonlocal sent
+            names = manager.stage_names(job_id)
+            for name in names[sent:]:
+                if ctx is not None and name in stages:
+                    await ctx.report_progress(progress=stages.index(name) + 1,
+                                              total=len(stages), message=name)
+            sent = len(names)
+
         deadline = anyio.current_time() + wait_timeout_s
         while not manager.is_done(job_id) and anyio.current_time() < deadline:
+            await report_new_stages()
             await anyio.sleep(min(SYNC_POLL_S, max(deadline - anyio.current_time(), 0)))
+        await report_new_stages()
         return manager.status(job_id, include_tracts=False)
 
     async def wma_job_status(job_id: str, include_tracts: bool = False,
