@@ -128,6 +128,24 @@ class PipelinesSDKTests(unittest.TestCase):
                 self.assertEqual(res.qc_summary['retained_clustered_fibers'],
                                  plain.qc_summary['retained_clustered_fibers'])
 
+    def test_run_batch_progress_names_each_subject(self):
+        from whitematteranalysis.pipelines.org import PIPELINE_STAGES
+        with tempfile.TemporaryDirectory(prefix='wma_sdk_batch_progress_') as tmp:
+            root = Path(tmp)
+            atlas_dir = root / 'atlas'
+            _build_synthetic_org_atlas(atlas_dir)
+            inputs = []
+            for i, cid in enumerate(('sub-A', 'sub-B'), start=1):
+                _write_synthetic_subject(root / f'{cid}.vtp', seed_offset=i)
+                inputs.append((cid, root / f'{cid}.vtp'))
+            seen = []
+            with ORGParcellationPipeline(atlas_dir, gpu=False, jobs=1, keep_resident=True) as pipe:
+                batch = pipe.run_batch(inputs, root / 'out',
+                                       progress=lambda cid, stage: seen.append((cid, stage)))
+            self.assertEqual(batch.succeeded, 2)
+            self.assertEqual(seen, [(cid, stage) for cid in ('sub-A', 'sub-B')
+                                    for stage in PIPELINE_STAGES])
+
     def test_pipeline_reuses_resident_atlas_and_enforces_closed_state(self):
         with tempfile.TemporaryDirectory(prefix='wma_sdk_reuse_') as tmp:
             root = Path(tmp)

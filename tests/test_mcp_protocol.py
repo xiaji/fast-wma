@@ -150,6 +150,19 @@ class _Fake(object):
             output_dir=out, tracts_dir=out / 'AnatomicalTracts',
             qc_summary={'case_id': case_id, 'tracts': {'T_AF_left': {'fibers': 1, 'points': 9}}})
 
+    def run_batch(self, inputs, output_dir, transform=None, continue_on_error=False,
+                  skip_existing=False, progress=None):
+        inputs = list(inputs)
+        for cid, path in inputs:
+            self.run(path, output_dir, case_id=cid, transform=transform,
+                     progress=lambda stage, cid=cid: progress(cid, stage))
+        summary = {'total_subjects': len(inputs), 'succeeded_subjects': len(inputs),
+                   'failed_subjects': 0, 'skipped_subjects': 0, 'total_wall_seconds': 0.1,
+                   'subjects': [{'case_id': cid, 'status': 'ok'} for cid, _ in inputs]}
+        return types.SimpleNamespace(output_root=Path(output_dir), summary=summary,
+                                     summary_path=Path(output_dir) / 'batch_qc_summary.json',
+                                     errors={})
+
     def close(self):
         pass
 
@@ -211,7 +224,8 @@ class ProtocolTests(unittest.TestCase):
         srv = self._server()
         tools = {t.name: t for t in anyio.run(srv.list_tools)}
         self.assertEqual(sorted(tools), sorted(READ_ONLY_TOOLS + (
-            'wma_parcellate_subject', 'wma_cancel_job', 'wma_clear_pipeline_cache')))
+            'wma_parcellate_subject', 'wma_parcellate_batch', 'wma_harden_transform',
+            'wma_cancel_job', 'wma_clear_pipeline_cache')))
         for name, tool in tools.items():
             with self.subTest(name):
                 self.assertTrue(inspect.iscoroutinefunction(srv._tool_manager.get_tool(name).fn))
@@ -226,6 +240,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn('atomic_publish', submit.inputSchema['properties'])
         self.assertNotIn('slicer', submit.inputSchema['properties'])
         self.assertNotIn('ctx', submit.inputSchema['properties'])
+        batch, harden = tools['wma_parcellate_batch'], tools['wma_harden_transform']
+        self.assertEqual(sorted(batch.inputSchema['required']), ['atlas_dir', 'output_dir'])
+        self.assertEqual(sorted(harden.inputSchema['required']),
+                         ['input_dir', 'output_dir', 'transform'])
+        self.assertNotIn('ctx', harden.inputSchema['properties'])
+        self.assertFalse(batch.annotations.destructiveHint or harden.annotations.destructiveHint)
         cancel, clear = tools['wma_cancel_job'], tools['wma_clear_pipeline_cache']
         self.assertEqual(cancel.inputSchema['required'], ['job_id'])
         self.assertTrue(cancel.annotations.destructiveHint)
@@ -288,6 +308,45 @@ class ProtocolTests(unittest.TestCase):
                          (True, 'linear'))
         self.assertEqual((r['compare']['subjects'], r['compare']['tract_fibers']),
                          (1, {'T_AF_left': [3]}))
+        self.assertTrue(r['outside_error'])
+
+    def test_batch_and_harden_end_to_end(self):
+        out = self.root / 'out-batch'
+        hardened = self.root / 'out-harden'
+        tfm = self.root / 'shift.tfm'
+        tfm.write_text('#Insight Transform File V1.0\n# Transform 0\n'
+                       'Transform: AffineTransform_double_3_3\n'
+                       'Parameters: 1 0 0 0 1 0 0 0 1 4 0 0\nFixedParameters: 0 0 0\n')
+        harden_in = self.root / 'harden-in'
+        harden_in.mkdir()
+        _write_vtp(_polydata(), harden_in / 'sub-01.vtp')
+
+        async def scenario(session):
+            r = {}
+            r['batch'] = await self._call(session, 'wma_parcellate_batch', output_dir=str(out),
+                                          atlas_dir=str(self.atlas),
+                                          input_files=[str(self.data / 'sub-02.vtp'),
+                                                       str(self.data / 'sub-03.vtp')])
+            r['harden'] = await self._call(session, 'wma_harden_transform',
+                                           input_dir=str(harden_in), output_dir=str(hardened),
+                                           transform=str(tfm), async_mode=False,
+                                           wait_timeout_s=120)
+            r['batch_status'] = await self._call(session, 'wma_job_status',
+                                                 job_id=r['batch']['job_id'])
+            outside = await session.call_tool('wma_harden_transform', {
+                'input_dir': str(harden_in), 'output_dir': '/', 'transform': str(tfm)})
+            r['outside_error'] = outside.isError
+            return r
+
+        r = self._session(scenario)
+        self.assertEqual((r['batch']['kind'], r['batch']['case_ids']),
+                         ('batch', ['sub-02', 'sub-03']))
+        # The harden job ran after the batch in the one queue, so the batch is done.
+        self.assertEqual(r['batch_status']['status'], 'succeeded')
+        self.assertEqual(r['batch_status']['result']['succeeded_subjects'], 2)
+        self.assertEqual((r['harden']['status'], r['harden']['result']['files']),
+                         ('succeeded', ['sub-01.vtp']))
+        self.assertTrue((hardened / 'sub-01.vtp').is_file())
         self.assertTrue(r['outside_error'])
 
     def test_sync_submit_sends_one_progress_notification_per_stage(self):

@@ -2004,6 +2004,7 @@ class ORGParcellationPipeline:
         transform: Optional[PathLikeStr] = None,
         continue_on_error: bool = False,
         skip_existing: bool = False,
+        progress: Optional[Callable[[str, str], None]] = None,
     ) -> BatchResult:
         """Run parcellation across multiple subjects while reusing resident atlas state.
 
@@ -2011,13 +2012,21 @@ class ORGParcellationPipeline:
         (``qc_summary.json`` and ``anatomical_tracts_complete.log``) is not rerun;
         it is recorded with ``status: 'skipped'``. A complete output made with a
         different atlas family or registration mode counts as a failure.
+
+        ``progress``, if given, is called as ``progress(case_id, stage)`` at the
+        start of each stage of each subject that runs (see ``run()``).
         """
         self._ensure_open()
         input_paths = _normalize_batch_inputs(inputs)
         output_root = Path(output_dir).resolve()
 
         def run_one(case_id, subj_path):
-            res = self.run(subj_path, output_root, case_id=case_id, transform=transform)
+            subject_progress = None
+            if progress is not None:
+                def subject_progress(stage):
+                    progress(case_id, stage)
+            res = self.run(subj_path, output_root, case_id=case_id, transform=transform,
+                           progress=subject_progress)
             return res.output_dir, res.qc_summary, res
 
         batch_summary, summary_path, results, errors, _ = _run_batch_loop(
