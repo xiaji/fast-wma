@@ -533,6 +533,59 @@ class HardenWorkerTests(unittest.TestCase):
             self.assertIn('--keep-tensors-unrotated', command)
             self.assertLess(command.index('--keep-tensors-unrotated'), command.index('--python-code'))
 
+    def test_slicer_engine_refuses_a_composite_slicer_cannot_read(self):
+        with tempfile.TemporaryDirectory(prefix='wma composite ') as temporary:
+            root = Path(temporary)
+            fake_slicer = root / 'Slicer'
+            fake_slicer.write_text('#!/bin/sh\nexit 0\n')
+            composite = root / 'composite.tfm'
+            composite.write_text(
+                '#Insight Transform File V1.0\n#Transform 0\n'
+                'Transform: CompositeTransform_double_3_3\nParameters:\nFixedParameters:\n'
+                '#Transform 1\nTransform: AffineTransform_double_3_3\n'
+                'Parameters: 1 0 0 0 1 0 0 0 1 2 -3 4\nFixedParameters: 0 0 0\n')
+            src = root / 'in'
+            src.mkdir()
+            wma.io.write_polydata(self._make_cluster_polydata(
+                [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]], hemi_labels=[1.0]),
+                str(src / 'cluster_00001.vtp'))
+            tdir = root / 'tfms'
+            tdir.mkdir()
+            (tdir / 'a.tfm').write_text(composite.read_text())
+            worker = patch.object(launcher, '_run_slicer', side_effect=AssertionError('Slicer started'))
+            for transform in (['-t', str(composite)], ['-ts', str(tdir)]):
+                argv = ['wm_harden_transform.py', str(src), str(root / 'out'), str(fake_slicer)] + transform
+                with worker as slicer_mock, patch('sys.argv', argv):
+                    with self.assertRaisesRegex(RuntimeError, '3D Slicer cannot read .*FixedParameters line'):
+                        launcher.main()
+                slicer_mock.assert_not_called()
+            # auto hardens the same file with pure Python and never starts Slicer.
+            argv = ['wm_harden_transform.py', str(src), str(root / 'out_auto'), 'auto', '-t', str(composite)]
+            with patch.object(launcher.shutil, 'which', return_value=str(fake_slicer)), \
+                    worker as slicer_mock, patch('sys.argv', argv):
+                launcher.main()
+            slicer_mock.assert_not_called()
+            moved = vtk_to_numpy(wma.io.read_polydata(
+                str(root / 'out_auto' / 'cluster_00001.vtp')).GetPoints().GetData())
+            matrix = wma.transform.read_itk_transform_ras(str(composite))
+            np.testing.assert_allclose(moved[0], (matrix @ [-10.0, 0.0, 0.0, 1.0])[:3], atol=1e-5)
+            self.assertGreater(np.abs(moved[0] - [-10.0, 0.0, 0.0]).max(), 1.0)
+
+            # A worker that cannot load its transform: the launcher raises the helper's text.
+            def failing_worker(polydata, transform, inverse, slicer_path, helper, outdir,
+                               partition, partitions, log, *args, **kwargs):
+                log.write_text('Traceback (most recent call last):\n'
+                               'RuntimeError: Could not load transform file: x.tfm\n')
+                raise subprocess.CalledProcessError(1, ['Slicer'])
+
+            tx = vtk.vtkTransform()
+            linear_tfm = wma.io.write_transforms_to_itk_format([tx], str(root), ['lin'])[0]
+            argv = ['wm_harden_transform.py', str(src), str(root / 'out_fail'), str(fake_slicer),
+                    '-t', linear_tfm]
+            with patch.object(launcher, '_run_slicer', side_effect=failing_worker), patch('sys.argv', argv):
+                with self.assertRaisesRegex(RuntimeError, '^Could not load transform file: x.tfm$'):
+                    launcher.main()
+
     def test_drop_tensors_removes_tensor_data_before_hardening(self):
         with tempfile.TemporaryDirectory(prefix='wma drop tensors ') as temporary:
             root = Path(temporary)

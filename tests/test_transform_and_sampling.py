@@ -339,6 +339,32 @@ class TransformModuleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Singular linear transform matrix'):
                 wma.transform.read_itk_affine_matrix_ras(str(singular_tfm), inverse=False)
 
+    def test_slicer_transform_problem_flags_composite_fixed_parameters(self):
+        affine = ('Transform: AffineTransform_double_3_3\n'
+                  'Parameters: 1 0 0 0 1 0 0 0 1 2 -3 4\nFixedParameters: 0 0 0\n')
+        head = '#Insight Transform File V1.0\n#Transform 0\nTransform: CompositeTransform_double_3_3\n'
+        cases = {
+            # The form 3D Slicer 5.10.0 writes: no lines in the composite block.
+            'slicer_form.tfm': (head + '#Transform 1\n' + affine, False),
+            'parameters_only.tfm': (head + 'Parameters: \n#Transform 1\n' + affine, False),
+            'fixed_only.tfm': (head + 'FixedParameters: \n#Transform 1\n' + affine, True),
+            'both.tfm': (head + 'Parameters:\nFixedParameters:\n#Transform 1\n' + affine, True),
+            'affine.tfm': ('#Insight Transform File V1.0\n#Transform 0\n' + affine, False),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, (text, flagged) in cases.items():
+                (root / name).write_text(text)
+                problem = wma.transform.slicer_transform_problem(str(root / name))
+                self.assertEqual(problem is not None, flagged, name)
+                # Pure-Python hardening reads every one of these forms.
+                self.assertIsInstance(
+                    wma.transform.read_itk_transform_ras(str(root / name)), np.ndarray, name)
+            self.assertIn('FixedParameters line', wma.transform.slicer_transform_problem(str(root / 'both.tfm')))
+            (root / 'x.h5').write_bytes(b'\x89HDF\r\n\x1a\n\x00\x00')
+            self.assertIsNone(wma.transform.slicer_transform_problem(str(root / 'x.h5')))
+            self.assertIsNone(wma.transform.slicer_transform_problem(str(root / 'missing.tfm')))
+
 
 class DirectSamplingTests(unittest.TestCase):
     def _non_integer_float64_polydata(self):

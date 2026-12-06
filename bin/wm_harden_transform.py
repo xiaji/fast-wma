@@ -112,10 +112,10 @@ def _run_slicer(polydata, transform, inverse, slicer_path, helper, outdir, parti
 
 
 def _worker_refusal(logs):
-    """The helper's tensor-data refusal from a failed Slicer worker's log, if any."""
+    """The helper's refusal (tensor data, an unreadable transform) from a failed worker's log."""
     for log in sorted(Path(logs).glob('worker_*.log')):
         for line in reversed(log.read_text(errors='replace').splitlines()):
-            if 'has tensor data' in line:
+            if 'has tensor data' in line or 'Could not load transform file' in line:
                 return line.split('RuntimeError: ', 1)[-1].strip()
     return None
 
@@ -397,6 +397,11 @@ def main():
             raise RuntimeError('Slicer executable is required for transforms that pure Python '
                                'cannot read, or inputs with active vector/normal arrays.')
 
+    for tf_path in dict.fromkeys(str(path) for path in transform_list):
+        problem = wma.transform.slicer_transform_problem(tf_path)
+        if problem is not None:
+            raise RuntimeError('3D Slicer cannot read %s: %s. Pure-Python hardening '
+                               '(--pure-python) reads this form.' % (tf_path, problem))
     print('Harden %d files with %d Slicer worker(s).' % (len(inputs), workers), flush=True)
     logs = Path(tempfile.mkdtemp(prefix='wma-harden-', dir=str(outdir)))
     print('Slicer worker logs: ' + str(logs), flush=True)

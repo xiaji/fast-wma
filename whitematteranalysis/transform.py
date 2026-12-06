@@ -232,6 +232,38 @@ def _matrix_to_vtk_transform(matrix):
 _HDF5_MAGIC = b'\x89HDF\r\n\x1a\n'
 
 
+def slicer_transform_problem(tfm_path):
+    """Why 3D Slicer cannot read this ITK transform file, or None.
+
+    Measured with 3D Slicer 5.10.0 on Linux: a text CompositeTransform block with a
+    ``FixedParameters:`` line does not load, and with a ``Parameters:`` line as well
+    Slicer exits abnormally. Slicer writes a composite block without these lines.
+    Pure-Python hardening reads both forms. HDF5 files are not checked.
+    """
+    path = Path(tfm_path)
+    try:
+        with open(path, 'rb') as handle:
+            if handle.read(len(_HDF5_MAGIC)) == _HDF5_MAGIC:
+                return None
+        text = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        return None
+    in_composite = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith('#') or ':' not in line:
+            continue
+        key, value = (part.strip() for part in line.split(':', 1))
+        if key == 'Transform':
+            in_composite = value.startswith('CompositeTransform_')
+        elif key == 'FixedParameters' and in_composite:
+            return ('its CompositeTransform block has a FixedParameters line, and 3D Slicer '
+                    '5.10.0 does not load such a file (with a Parameters line as well, it '
+                    'exits). Delete both lines from that block; 3D Slicer writes a composite '
+                    'block without them')
+    return None
+
+
 def read_itk_transform_blocks(tfm_path):
     """Parse an ITK transform file into blocks without building transforms.
 
