@@ -1669,6 +1669,10 @@ class HardenJobTests(_TmpDirCase):
         (self.out / 'b.vtp').write_bytes(b'old')
         with self.assertRaisesRegex(FileExistsError, 'b.vtp'):
             self._spec()
+        # Without the marker the file is from an unfinished run: not even skip_existing.
+        with self.assertRaisesRegex(FileExistsError, 'no transform_complete.log.*b.vtp'):
+            self._spec(skip_existing=True)
+        (self.out / 'transform_complete.log').write_text('done\n')
         self.assertTrue(self._spec(skip_existing=True)['skip_existing'])
 
     def test_request_engine_transform_dir_and_split_checks(self):
@@ -1723,7 +1727,25 @@ class HardenJobTests(_TmpDirCase):
         (split / 'tracts_commissural' / 'a.vtp').write_bytes(b'old')
         with self.assertRaisesRegex(FileExistsError, 'tracts_commissural/a.vtp'):
             spec(self.tfm, split_output_dir=str(split))
+        with self.assertRaisesRegex(FileExistsError, 'no transform_complete.log'):
+            spec(self.tfm, split_output_dir=str(split), skip_existing=True)
+        self.out.mkdir(exist_ok=True)
+        (self.out / 'transform_complete.log').write_text('done\n')
         self.assertTrue(spec(self.tfm, split_output_dir=str(split), skip_existing=True)['skip_existing'])
+
+    def test_skip_existing_needs_the_marker_of_a_finished_run(self):
+        first = self.mgr.submit(self._spec())['job_id']
+        self.assertTrue(self.mgr.wait(first, 120))
+        self.assertEqual(self.mgr.status(first)['status'], 'succeeded')
+        _write_vtp(_polydata(n_fibers=3), self.inp / 'c.vtp')  # a new input
+        again = self.mgr.submit(self._spec(skip_existing=True))['job_id']
+        self.assertTrue(self.mgr.wait(again, 120))
+        self.assertEqual(self.mgr.status(again)['status'], 'succeeded')
+        # A run cut off mid-write leaves no marker and maybe a short file.
+        (self.out / 'transform_complete.log').unlink()
+        (self.out / 'c.vtp').write_bytes((self.out / 'c.vtp').read_bytes()[:100])
+        with self.assertRaisesRegex(FileExistsError, 'did not finish'):
+            self._spec(skip_existing=True)
 
     def test_transform_dir_hardens_each_input_with_its_transform(self):
         tdir = self.tmp / 'tfms'

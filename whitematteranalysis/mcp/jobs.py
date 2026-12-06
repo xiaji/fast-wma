@@ -405,10 +405,19 @@ def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=Fal
     if split_root is not None:
         existing += [f'{folder}/{name}' for folder in SPLIT_FOLDERS for name in names
                      if (split_root / folder / name).exists()]
+    shown = ', '.join(existing[:5]) + (' ...' if len(existing) > 5 else '')
     if existing and not skip_existing:
-        shown = ', '.join(existing[:5]) + (' ...' if len(existing) > 5 else '')
         raise FileExistsError(f'{len(existing)} output files already exist '
                               f'(pass skip_existing=True to keep them): {shown}')
+    # wm_harden_transform.py removes the marker as it starts and writes it last, so
+    # without it the files are from a run that failed or was cancelled: one may be
+    # cut short, and skip_existing would keep it as done.
+    if existing and not (output_root / HARDEN_MARKER).is_file():
+        raise FileExistsError(
+            f'{len(existing)} output files exist, but {output_root} has no {HARDEN_MARKER}: '
+            f'the run that wrote them did not finish (it failed or was cancelled), and a '
+            f'file may be cut short. skip_existing=True keeps only the files of a finished '
+            f'run; remove these, or use another output_dir: {shown}')
     targets = [str(output_root)]
     if split_root is not None and split_root != output_root:
         targets.append(str(split_root))
@@ -854,7 +863,7 @@ class JobManager(object):
                     message = ('The harden subprocess is being stopped. Files it wrote stay '
                                'in output_dir, and the last one may be cut short (there is '
                                f'no {HARDEN_MARKER}): remove them before you run the job '
-                               'again; skip_existing=True would keep them.')
+                               'again (skip_existing=True is refused until then).')
                 else:
                     message = ('The job stops when its current stage ends (no stop point '
                                'inside a stage); its staging directory is removed and '

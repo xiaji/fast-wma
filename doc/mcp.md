@@ -250,13 +250,18 @@ are checked against the allowed roots and fixed at submit time.
 - `split_output_dir` (`--split-output-directory`) also writes each hardened file
   as three files, one per folder: `tracts_left_hemisphere`, `tracts_right_hemisphere`
   and `tracts_commissural`. The inputs need the `HemisphereLocation` point array.
-  Without it the job fails after it wrote the hardened files; a new request then
-  needs `skip_existing=True`. `split_output_dir` must differ from `input_dir`; it
+  Without it the job fails after it wrote the hardened files; remove them before
+  a new request. `split_output_dir` must differ from `input_dir`; it
   can be `output_dir`. The job reserves it as well.
 - `output_dir` must differ from `input_dir`. If any output file already exists, also
   in the split folders, the request is refused, unless `skip_existing=True`, which
   keeps those files as they are. With `split_output_dir`, a kept output file that
   has no split files is split again.
+- `skip_existing=True` is refused too when `output_dir` has no
+  `transform_complete.log`. `wm_harden_transform.py` removes that file as it starts
+  and writes it last, so its absence means the run that wrote the files failed or
+  was cancelled, and a file may be cut short. Remove those files (or use another
+  `output_dir`) and submit again.
 
 ## Jobs
 
@@ -378,8 +383,8 @@ are checked against the allowed roots and fixed at submit time.
   - A harden job's subprocess (and its 3D Slicer workers) is stopped at once. The
     files it already wrote stay in `output_dir`, and the last one may be cut short.
     The run did not finish if `output_dir` has no `transform_complete.log`. Remove
-    those files before you run the job again: `skip_existing=true` keeps them as
-    they are.
+    those files before you run the job again; until then `skip_existing=true` is
+    refused.
 - On shutdown (end of stdio input; Ctrl-C or
   SIGTERM in HTTP mode) the server fails queued jobs and closes cached pipelines. A job cut off by the shutdown leaves its
   `.staging_*` directory; the next job for the same case removes it.
