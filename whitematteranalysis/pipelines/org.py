@@ -891,7 +891,8 @@ def resolve_subject_transform(transform_arg, case_id):
     return t_path
 
 
-def _resolve_slicer_executable(slicer_arg):
+def resolve_slicer_executable(slicer_arg):
+    """Return the 3D Slicer path of ``-s``/``--slicer`` (a file, or a name on PATH), or None."""
     if not slicer_arg:
         return None
     slicer_candidate = Path(slicer_arg)
@@ -1947,7 +1948,7 @@ class ORGParcellationPipeline:
                 verbose=verbose,
             )
         self._workers = _effective_workers(self.config.jobs)
-        self._slicer_path = _resolve_slicer_executable(
+        self._slicer_path = resolve_slicer_executable(
             str(self.config.slicer) if self.config.slicer is not None else None
         )
         self._session = _AtlasSession(
@@ -2146,7 +2147,7 @@ def _run_pipeline_with_status(args):
     is_batch, input_paths = _discover_inputs(args)
     wma.gpu.apply_gpu_arguments(args)
     workers = _effective_workers(args.jobs)
-    slicer_path = _resolve_slicer_executable(args.slicer)
+    slicer_path = resolve_slicer_executable(args.slicer)
     output_root = Path(args.output).resolve()
 
     with _AtlasSession(args, keep_resident=is_batch) as session:

@@ -1464,8 +1464,66 @@ class JobManagerTests(_TmpDirCase):
         self.assertEqual(len(self.mgr._cache), 1)
 
 
+# A stand-in for the 3D Slicer executable: stdlib only (the launcher drops
+# PYTHONPATH). It records its arguments, then copies its partition of the inputs
+# to the output directory and to each split folder. MODE 'fail' exits 1 after a
+# log line; 'hang' writes its pid and sleeps; 'straggle' fails partition 0 and
+# writes partition 1 after 3 s.
+_FAKE_SLICER = """#!{python}
+import glob, json, os, shutil, sys, time
+MODE = {mode!r}
+args = sys.argv[1:]
+i = args.index('--python-script')
+polydata, transform, inverse, outdir, part, parts = args[i + 2:i + 8]
+split = args[args.index('--split-output-directory') + 1] if '--split-output-directory' in args else None
+with open({calls!r}, 'a') as stream:
+    stream.write(json.dumps(args) + '\\n')
+if MODE == 'hang':
+    with open({calls!r} + '.pid', 'w') as stream:
+        stream.write(str(os.getpid()))
+    time.sleep(60)
+if MODE == 'fail' or (MODE == 'straggle' and part == '0'):
+    print('fake slicer: could not load transform ' + transform, flush=True)
+    sys.exit(1)
+if MODE == 'straggle':
+    time.sleep(3)
+if os.path.isfile(polydata):  # -ts: one file per worker, as the real helper
+    files = [polydata]
+else:
+    files = sorted(glob.glob(os.path.join(polydata, '*.vtk')) + glob.glob(os.path.join(polydata, '*.vtp')))
+for path in files[int(part)::int(parts)]:
+    shutil.copy(path, outdir)
+    for folder in ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural'):
+        if split:
+            shutil.copy(path, os.path.join(split, folder))
+"""
+
+
+def _run_line(status):
+    return next(line for line in status['log_tail'] if line.startswith('[wma-mcp] run: '))
+
+
+def _hemisphere_polydata(shift=0.0):
+    """Two fibers, left and right (HemisphereLocation 1 and 2), and one commissural (3)."""
+    points = vtk.vtkPoints()
+    lines = vtk.vtkCellArray()
+    hemi = vtk.vtkFloatArray()
+    hemi.SetName('HemisphereLocation')
+    for label, xs in ((1.0, (-10.0, -12.0)), (2.0, (10.0, 12.0)), (3.0, (-5.0, 5.0))):
+        lines.InsertNextCell(2)
+        for x in xs:
+            lines.InsertCellPoint(points.InsertNextPoint(x + shift, 1.0, 0.0))
+            hemi.InsertNextValue(label)
+    pd = vtk.vtkPolyData()
+    pd.SetPoints(points)
+    pd.SetLines(lines)
+    pd.GetPointData().AddArray(hemi)
+    return pd
+
+
 class HardenJobTests(_TmpDirCase):
-    """wma_harden_transform jobs; these run the real wm_harden_transform.py."""
+    """wma_harden_transform jobs; these run the real wm_harden_transform.py (3D Slicer
+    is a stand-in script)."""
 
     AFFINE = ('#Insight Transform File V1.0\n#Transform 0\n'
               'Transform: AffineTransform_double_3_3\n'
@@ -1501,7 +1559,7 @@ class HardenJobTests(_TmpDirCase):
         euler.write_text('#Insight Transform File V1.0\n#Transform 0\n'
                          'Transform: Euler3DTransform_double_3_3\n'
                          'Parameters: 0 0 0 1 2 3\nFixedParameters: 0 0 0\n')
-        with self.assertRaisesRegex(ValueError, 'Pure-Python hardening cannot read'):
+        with self.assertRaisesRegex(ValueError, 'Pure-Python hardening cannot read.*no 3D Slicer'):
             jobs.prepare_harden_request(self.policy, str(self.inp), str(self.out), str(euler))
         empty = self.tmp / 'empty'
         empty.mkdir()
@@ -1518,6 +1576,207 @@ class HardenJobTests(_TmpDirCase):
         with self.assertRaisesRegex(FileExistsError, 'b.vtp'):
             self._spec()
         self.assertTrue(self._spec(skip_existing=True)['skip_existing'])
+
+    def test_request_engine_transform_dir_and_split_checks(self):
+        euler = self.tmp / 'euler.tfm'
+        euler.write_text(self.AFFINE.replace('AffineTransform_double_3_3', 'Euler3DTransform_double_3_3'))
+        spec = lambda tfm, **kw: jobs.prepare_harden_request(  # noqa: E731
+            self.policy, str(self.inp), str(self.out), str(tfm), **kw)
+        self.assertEqual(spec(self.tfm)['engine'], 'pure_python')
+        self.assertEqual(spec(self.tfm, slicer_configured=True)['engine'], 'pure_python')
+        # auto falls back to Slicer only for a transform pure Python cannot read.
+        self.assertEqual(spec(euler, slicer_configured=True)['engine'], 'slicer')
+        self.assertEqual(spec(euler, engine='slicer', slicer_configured=True)['engine'], 'slicer')
+        self.assertEqual(spec(self.tfm, engine='slicer', slicer_configured=True)['engine'], 'slicer')
+        with self.assertRaisesRegex(ValueError, "engine='auto' or 'slicer'"):
+            spec(euler, engine='pure_python', slicer_configured=True)
+        with self.assertRaisesRegex(ValueError, 'has none'):
+            spec(self.tfm, engine='slicer')
+        with self.assertRaisesRegex(ValueError, 'engine must be one of'):
+            spec(self.tfm, engine='itk')
+
+        # A directory pairs its sorted *.tfm files with the sorted inputs (-ts).
+        tdir = self.tmp / 'tfms'
+        tdir.mkdir()
+        (tdir / 'itk_txform_a.tfm').write_text(self.AFFINE)
+        with self.assertRaisesRegex(ValueError, '1 .tfm files for 2 input files'):
+            spec(tdir)
+        (tdir / 'z.tfm').write_text(self.AFFINE)
+        (tdir / 'notes.txt').write_text('not a transform')
+        (tdir / 'x.TFM').write_text(self.AFFINE)  # the script's glob skips it, so do we
+        got = spec(tdir)
+        self.assertTrue(got['transform_is_dir'])
+        self.assertEqual(got['transform_pairs'], [['a.vtp', 'itk_txform_a.tfm'], ['b.vtp', 'z.tfm']])
+        self.assertEqual(len(got['warnings']), 1)
+        self.assertIn("'b'", got['warnings'][0])
+        (tdir / 'z.tfm').write_text(euler.read_text())
+        with self.assertRaisesRegex(ValueError, 'cannot read 1 transform'):
+            spec(tdir)
+        self.assertEqual(spec(tdir, slicer_configured=True)['engine'], 'slicer')
+        empty = self.tmp / 'no-tfms'
+        empty.mkdir()
+        with self.assertRaisesRegex(FileNotFoundError, 'No .tfm files'):
+            spec(empty)
+
+        split = self.tmp / 'split'
+        got = spec(self.tfm, split_output_dir=str(split))
+        self.assertEqual((got['split_output_dir'], got['targets']),
+                         (str(split), [str(self.out), str(split)]))
+        self.assertEqual(spec(self.tfm, split_output_dir=str(self.out))['targets'], [str(self.out)])
+        with self.assertRaisesRegex(ValueError, 'split_output_dir must differ'):
+            spec(self.tfm, split_output_dir=str(self.inp))
+        (split / 'tracts_commissural').mkdir(parents=True)
+        (split / 'tracts_commissural' / 'a.vtp').write_bytes(b'old')
+        with self.assertRaisesRegex(FileExistsError, 'tracts_commissural/a.vtp'):
+            spec(self.tfm, split_output_dir=str(split))
+        self.assertTrue(spec(self.tfm, split_output_dir=str(split), skip_existing=True)['skip_existing'])
+
+    def test_transform_dir_hardens_each_input_with_its_transform(self):
+        tdir = self.tmp / 'tfms'
+        tdir.mkdir()
+        (tdir / 'a.tfm').write_text(self.AFFINE)
+        (tdir / 'b.tfm').write_text(self.AFFINE.replace('5 -3 2', '-20 7 1'))
+        submitted = self.mgr.submit(jobs.prepare_harden_request(
+            self.policy, str(self.inp), str(self.out), str(tdir), jobs=2))
+        self.assertEqual(submitted['transform_pairs'], [['a.vtp', 'a.tfm'], ['b.vtp', 'b.tfm']])
+        self.assertTrue(self.mgr.wait(submitted['job_id'], 120))
+        status = self.mgr.status(submitted['job_id'], tail_log_lines=200)
+        self.assertEqual(status['status'], 'succeeded', status['log_tail'])
+        self.assertIn(' -ts ', _run_line(status))
+        for name, tfm in (('a.vtp', 'a.tfm'), ('b.vtp', 'b.tfm')):
+            tx = wma.transform.read_itk_transform_ras(str(tdir / tfm))
+            expected = wma.transform.apply_transform_to_polydata(
+                wma.io.read_polydata(str(self.inp / name)), tx)
+            got = wma.io.read_polydata(str(self.out / name))
+            for i in range(expected.GetNumberOfPoints()):
+                for gv, ev in zip(got.GetPoint(i), expected.GetPoint(i)):
+                    self.assertAlmostEqual(gv, ev, places=4)
+
+    def test_split_output_dir_writes_the_hemisphere_files(self):
+        hemi_in = self.tmp / 'hemi-in'
+        hemi_in.mkdir()
+        _write_vtp(_hemisphere_polydata(), hemi_in / 'c1.vtp')
+        _write_vtp(_hemisphere_polydata(shift=0.5), hemi_in / 'c2.vtp')
+        split = self.tmp / 'split'
+        job_id = self.mgr.submit(jobs.prepare_harden_request(
+            self.policy, str(hemi_in), str(self.out), str(self.tfm),
+            split_output_dir=str(split)))['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 120))
+        status = self.mgr.status(job_id, tail_log_lines=200)
+        self.assertEqual(status['status'], 'succeeded', status['log_tail'])
+        self.assertEqual(status['result']['split_output_dir'], str(split))
+        for folder in jobs.SPLIT_FOLDERS:
+            for name in ('c1.vtp', 'c2.vtp'):
+                self.assertEqual(wma.io.read_polydata(str(split / folder / name)).GetNumberOfLines(), 1)
+        # Without HemisphereLocation the split fails the job (after the hardened files).
+        out2 = self.tmp / 'out2'
+        job_id = self.mgr.submit(jobs.prepare_harden_request(
+            self.policy, str(self.inp), str(out2), str(self.tfm),
+            split_output_dir=str(self.tmp / 'split2')))['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 120))
+        status = self.mgr.status(job_id)
+        self.assertEqual(status['status'], 'failed')
+        self.assertIn('HemisphereLocation', status['error']['message'])
+
+    def _slicer_manager(self, mode='copy'):
+        calls = self.tmp / f'slicer-{mode}.jsonl'
+        fake = self.tmp / f'Slicer-{mode}'
+        fake.write_text(_FAKE_SLICER.format(python=sys.executable, mode=mode, calls=str(calls)))
+        fake.chmod(0o755)
+        self.mgr.shutdown(timeout=10)
+        # no_xvfb: Linux CI has no DISPLAY, and the fake needs no X server.
+        self.mgr = jobs.JobManager(pipeline_factory=lambda **kw: None, slicer=str(fake),
+                                   no_xvfb=True)
+        return calls
+
+    def test_slicer_engine_runs_one_worker_per_partition(self):
+        calls = self._slicer_manager()
+        split = self.tmp / 'split'
+        submitted = self.mgr.submit(jobs.prepare_harden_request(
+            self.policy, str(self.inp), str(self.out), str(self.tfm), inverse=True, jobs=2,
+            engine='slicer', split_output_dir=str(split), slicer_configured=True))
+        self.assertEqual(submitted['engine'], 'slicer')
+        self.assertTrue(self.mgr.wait(submitted['job_id'], 120))
+        status = self.mgr.status(submitted['job_id'], tail_log_lines=200)
+        self.assertEqual(status['status'], 'succeeded', status['log_tail'])
+        self.assertEqual(status['result']['engine'], 'slicer')
+        self.assertIn('--no-xvfb', _run_line(status))
+        self.assertNotIn('--pure-python', _run_line(status))
+        runs = sorted(json.loads(line) for line in calls.read_text().splitlines())
+        self.assertEqual(len(runs), 2)
+        for index, args in enumerate(runs):
+            i = args.index('--python-script')
+            self.assertEqual(args[i + 2:i + 8], [str(self.inp), str(self.tfm), '1',
+                                                 str(self.out), str(index), '2'])
+            self.assertEqual(args[args.index('--split-output-directory') + 1], str(split))
+        for name in ('a.vtp', 'b.vtp'):
+            self.assertTrue((self.out / name).is_file())
+            for folder in jobs.SPLIT_FOLDERS:
+                self.assertTrue((split / folder / name).is_file())
+        self.assertEqual(list(self.out.glob('wma-harden-*')), [])  # logs removed on success
+
+    def test_slicer_engine_with_a_transform_dir_pairs_each_file(self):
+        calls = self._slicer_manager()
+        tdir = self.tmp / 'tfms'
+        tdir.mkdir()
+        (tdir / 'a.tfm').write_text(self.AFFINE)
+        (tdir / 'b.tfm').write_text(self.AFFINE.replace('5 -3 2', '-20 7 1'))
+        job_id = self.mgr.submit(jobs.prepare_harden_request(
+            self.policy, str(self.inp), str(self.out), str(tdir), jobs=2, engine='slicer',
+            slicer_configured=True))['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 120))
+        status = self.mgr.status(job_id, tail_log_lines=200)
+        self.assertEqual(status['status'], 'succeeded', status['log_tail'])
+        runs = [json.loads(line) for line in calls.read_text().splitlines()]
+        pairs = sorted(tuple(args[args.index('--python-script') + 2:
+                                  args.index('--python-script') + 4]) for args in runs)
+        self.assertEqual(pairs, [(str(self.inp / 'a.vtp'), str(tdir / 'a.tfm')),
+                                 (str(self.inp / 'b.vtp'), str(tdir / 'b.tfm'))])
+
+    def test_slicer_failure_stops_the_other_workers(self):
+        self._slicer_manager('straggle')
+        job_id = self.mgr.submit(jobs.prepare_harden_request(
+            self.policy, str(self.inp), str(self.out), str(self.tfm), jobs=2, engine='slicer',
+            slicer_configured=True))['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 120))
+        self.assertEqual(self.mgr.status(job_id)['status'], 'failed')
+        # The job has ended and released output_dir: no worker may write there now.
+        threading.Event().wait(4)
+        self.assertEqual(sorted(p.name for p in self.out.glob('*.vtp')), [])
+
+    def test_slicer_failure_copies_the_worker_log_tail(self):
+        self._slicer_manager('fail')
+        job_id = self.mgr.submit(jobs.prepare_harden_request(
+            self.policy, str(self.inp), str(self.out), str(self.tfm), engine='slicer',
+            slicer_configured=True))['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 120))
+        status = self.mgr.status(job_id, tail_log_lines=200)
+        self.assertEqual(status['status'], 'failed')
+        self.assertIn('exited with code', status['error']['message'])
+        self.assertIn('fake slicer: could not load transform', '\n'.join(status['log_tail']))
+
+    def test_shutdown_stops_the_slicer_workers(self):
+        calls = self._slicer_manager('hang')
+        pid_file = Path(str(calls) + '.pid')
+        job_id = self.mgr.submit(jobs.prepare_harden_request(
+            self.policy, str(self.inp), str(self.out), str(self.tfm), engine='slicer',
+            slicer_configured=True))['job_id']
+        for _ in range(400):
+            if pid_file.is_file() and pid_file.read_text():
+                break
+            threading.Event().wait(0.05)
+        pid = int(pid_file.read_text())
+        self.mgr.shutdown(timeout=10)
+        self.assertEqual(self.mgr.status(job_id)['status'], 'failed')
+        for _ in range(100):  # the worker is a grandchild: init reaps it
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            threading.Event().wait(0.05)
+        else:
+            os.kill(pid, 9)
+            self.fail('the Slicer worker outlived the server shutdown')
 
     def test_job_matches_in_process_hardening(self):
         for inverse in (False, True):

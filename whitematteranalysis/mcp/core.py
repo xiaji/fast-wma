@@ -688,9 +688,10 @@ def inspect_transform(policy, path, case_id=None, slicer_configured=False):
         server_has_slicer=bool(slicer_configured),
     )
     if supported:
-        result['job_outcome'] = 'pure-Python hardening (unless the input has tensor arrays)'
+        result['job_outcome'] = ("pure-Python hardening (a file with tensor arrays needs "
+                                 "engine='slicer')")
     elif slicer_configured:
-        result['job_outcome'] = 'hardened with the server\'s 3D Slicer'
+        result['job_outcome'] = "hardened with the server's 3D Slicer (engine 'auto' or 'slicer')"
     else:
         result['job_outcome'] = ('a job with this transform fails: the server has no 3D Slicer '
                                  '(--slicer / WMA_MCP_SLICER)')
