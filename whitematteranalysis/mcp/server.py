@@ -199,7 +199,7 @@ def transport_security(cfg):
 
 def create_server(cfg, manager, policy):
     """Build the FastMCP instance with its 16 tools (§4, plus cancel, cache clear, three
-    read-only helpers, batch parcellation, pure-Python transform hardening and a
+    read-only helpers, batch parcellation, transform hardening (pure Python or 3D Slicer) and a
     wait with progress)."""
     import anyio
     from mcp.server.fastmcp import Context, FastMCP
@@ -325,20 +325,29 @@ def create_server(cfg, manager, policy):
 
     async def wma_harden_transform(
             input_dir: str, output_dir: str, transform: str, inverse: bool = False,
-            jobs: int = 1, skip_existing: bool = False, async_mode: bool = True,
+            jobs: int = 1, skip_existing: bool = False,
+            engine: Literal['auto', 'pure_python', 'slicer'] = 'auto',
+            split_output_dir: Optional[str] = None, async_mode: bool = True,
             wait_timeout_s: float = 50.0, ctx: Context = None) -> Dict[str, Any]:
-        """Queue a job that applies one ITK transform (linear, BSpline, or a composite of
-        them) to every .vtp/.vtk file in input_dir and writes them under the same names to
-        output_dir (wraps `wma harden --pure-python`; no 3D Slicer). inverse=True passes
-        -i, which inverts the transform. A file with tensor arrays fails: pure Python
-        cannot rotate them. Existing output files refuse the job unless
-        skip_existing=True, which keeps them. The job runs after earlier jobs in the
-        queue; async_mode=False waits up to wait_timeout_s (max 600) and returns its
-        status."""
+        """Queue a job that applies an ITK transform to every .vtp/.vtk file in input_dir
+        and writes them under the same names to output_dir (wraps `wma harden`).
+        transform is one file for all inputs (-t), or a directory whose *.tfm files pair
+        with the inputs by sorted name (-ts; the reply lists the pairs). engine:
+        'pure_python' (linear, BSpline or a composite of them; no tensor arrays),
+        'slicer' (the server's 3D Slicer; also tensor data and other transforms), or
+        'auto' (pure Python if it reads every transform, else Slicer if the server has
+        it). split_output_dir also writes each file's left, right and commissural fibers
+        to tracts_left_hemisphere/, tracts_right_hemisphere/ and tracts_commissural/
+        (needs the HemisphereLocation point array). inverse=True passes -i. Existing
+        output files refuse the job unless skip_existing=True, which keeps them. The job
+        runs after earlier jobs in the queue; async_mode=False waits up to
+        wait_timeout_s (max 600) and returns its status."""
         check_wait(wait_timeout_s)
         spec = await in_thread(jobs_mod.prepare_harden_request, policy, input_dir,
                                output_dir, transform, inverse=inverse, jobs=jobs,
-                               skip_existing=skip_existing)
+                               skip_existing=skip_existing, engine=engine,
+                               split_output_dir=split_output_dir,
+                               slicer_configured=bool(cfg.slicer))
         submitted = manager.submit(spec)
         if async_mode:
             return submitted

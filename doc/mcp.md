@@ -187,7 +187,7 @@ Docker volume. Without that, it is lost with the container. `wma_doctor` shows
 | `wma_inspect_tractogram` | read-only | Fiber and point counts and data arrays of one file. Legacy `.vtk` is read from its header only; `full_read=True` loads the whole file |
 | `wma_parcellate_subject` | queues work | Queues one subject's ORG parcellation into `<output_dir>/<case_id>`. Returns a `job_id`. `async_mode=False` waits up to `wait_timeout_s` (max 600 s) and sends a progress notification per stage |
 | `wma_parcellate_batch` | queues work | Queues several subjects as one job (wraps `ORGParcellationPipeline.run_batch()`; the atlas loads once). Inputs are `input_dir` or `input_files`; each subject goes to `<output_dir>/<case_id>`, plus `<output_dir>/batch_qc_summary.json`. Options `continue_on_error` and `skip_existing`. Returns a `job_id`; `async_mode=False` waits, as for one subject, with a progress notification per subject stage |
-| `wma_harden_transform` | queues work | Queues a job that applies one ITK transform to every `.vtk` / `.vtp` file in `input_dir` and writes the results under the same names to `output_dir` (wraps `wma harden --pure-python`, no 3D Slicer). `inverse=True` passes `-i`. `async_mode=False` waits, as for one subject |
+| `wma_harden_transform` | queues work | Queues a job that applies an ITK transform to every `.vtk` / `.vtp` file in `input_dir` and writes the results under the same names to `output_dir` (wraps `wma harden`). `transform` is one file (`-t`) or a directory of per-subject `.tfm` files (`-ts`). `engine` is `auto`, `pure_python` or `slicer` (the server's 3D Slicer). `split_output_dir` also writes the left, right and commissural fibers of each file. `inverse=True` passes `-i`. `async_mode=False` waits, as for one subject |
 | `wma_job_status` | read-only | Status, current stage (`stage`, `stage_index` of `stage_count`, `stage_elapsed_s`), per-stage times, log tail and, when finished, the result of one job (a subject's QC summary, a batch's counts, or the hardened files) |
 | `wma_wait_job` | read-only | Waits up to `wait_timeout_s` (max 600 s) for any job, also one submitted with `async_mode=True`, and returns its status. While it waits it sends a progress notification per stage. A timeout leaves the job running |
 | `wma_list_jobs` | read-only | Queued, running and recent jobs of this server process |
@@ -224,14 +224,39 @@ The subject list, and the per-subject transform when `transform` is a directory,
 are checked against the allowed roots and fixed at submit time.
 
 `wma_harden_transform` takes `input_dir`, `output_dir`, `transform`, `inverse`,
-`jobs` (threads) and `skip_existing`.
+`jobs`, `skip_existing`, `engine` and `split_output_dir`.
 
-- The transform must be linear, BSpline, or a composite of them. Otherwise the request
-  is refused; `wma_inspect_transform` tells you this in advance. Other transforms
-  need `wma harden` with 3D Slicer, outside the server.
-- A file with tensor arrays fails the job: pure Python cannot rotate tensors.
-- `output_dir` must differ from `input_dir`. If any output file already exists, the
-  request is refused, unless `skip_existing=True`, which keeps those files as they are.
+- `transform` is one transform file for all inputs (`wma harden -t`), or a directory
+  (`-ts`). A directory must hold exactly one `.tfm` file per input. Only `*.tfm`
+  counts (lower case, as the script's glob). The inputs and the transforms pair by
+  position, both sorted by name, as in `wma harden -ts`.
+  - The submit reply and the result list the pairs in `transform_pairs`.
+  - A pair whose transform name does not contain the input name (without suffix)
+    adds an item to `warnings`. The job still runs: check the pairs.
+  - Each transform file is checked against the allowed roots.
+- `engine` picks the tool when the request is checked:
+  - `pure_python`: linear, BSpline, or a composite of them. Another transform
+    refuses the request; `wma_inspect_transform` tells you this in advance. A file
+    with tensor arrays fails the job: pure Python cannot rotate tensors.
+  - `slicer`: the server's 3D Slicer (`--slicer`). Use it for tensor data and for
+    other transforms. Without a server Slicer the request is refused.
+  - `auto` (default): `pure_python` if it reads every transform, else `slicer` if
+    the server has it, else the request is refused. The inputs are not read at
+    submit time, so `auto` does not find tensor arrays: use `engine='slicer'` for
+    them.
+  - The submit reply and the result give the chosen `engine`.
+- `jobs` is the number of threads (`pure_python`) or Slicer processes (`slicer`).
+  With one transform file, each Slicer process takes every `jobs`-th file.
+- `split_output_dir` (`--split-output-directory`) also writes each hardened file
+  as three files, one per folder: `tracts_left_hemisphere`, `tracts_right_hemisphere`
+  and `tracts_commissural`. The inputs need the `HemisphereLocation` point array.
+  Without it the job fails after it wrote the hardened files; a new request then
+  needs `skip_existing=True`. `split_output_dir` must differ from `input_dir`; it
+  can be `output_dir`. The job reserves it as well.
+- `output_dir` must differ from `input_dir`. If any output file already exists, also
+  in the split folders, the request is refused, unless `skip_existing=True`, which
+  keeps those files as they are. With `split_output_dir`, a kept output file that
+  has no split files is split again.
 
 ## Jobs
 
@@ -274,8 +299,15 @@ are checked against the allowed roots and fixed at submit time.
   still records the subjects that ran.
 - A harden job has one stage, `harden`. The output of `wm_harden_transform.py` goes
   to the job log. The job succeeds only if the script exits 0, every output file
-  exists, and `transform_complete.log` was written. On shutdown, the server stops a
-  running harden subprocess.
+  (and every split file) exists, and `transform_complete.log` was written.
+- With the Slicer engine, each Slicer process writes its own log to
+  `<output_dir>/wma-harden-*/worker_*.log`. The script removes that directory after
+  a good run. After a failed run it stays, and the job log gets the last 20 lines
+  of each worker log.
+- On Linux without `DISPLAY`, the script runs Slicer under `xvfb-run` if it is
+  installed. The server option `--no-xvfb` turns that off.
+- On shutdown, the server stops a running harden subprocess and the processes it
+  started (Slicer, `xvfb-run`): it runs in its own process group.
 - Progress notifications: MCP ties a progress notification to an open request that
   carries a progress token. The server sends them while a call waits for a job:
   - `async_mode=False` on `wma_parcellate_subject`, `wma_parcellate_batch` or
@@ -356,8 +388,8 @@ are checked against the allowed roots and fixed at submit time.
   headers in `--allowed-host` (default: `127.0.0.1:*`, `localhost:*`, `[::1]:*`)
   and the browser `Origin` headers in `--allowed-origin`. Desktop and CLI clients
   send no `Origin`.
-- 3D Slicer (`--slicer`, `--no-xvfb`) is a server setting only; clients cannot
-  choose an executable.
+- 3D Slicer (`--slicer`, `--no-xvfb`) is a server setting only. A client picks only
+  `engine` of `wma_harden_transform`; it cannot choose an executable.
 
 ## Options
 
@@ -567,10 +599,10 @@ echoes them; they are starting values, not validated limits:
 
 Open items, in planned order:
 
-- `wma_harden_transform` with 3D Slicer (`wma harden` without `--pure-python`) for
-  transforms and tensor data that pure Python cannot handle, and with a
-  per-subject transform directory (`-ts`). Splitting by hemisphere
-  (`--split-output-directory`) is not offered either.
+- Not tested: `wma_harden_transform` with the Slicer engine on tensor data
+  (SlicerDMRI), and under `xvfb-run` on Linux. It ran with 3D Slicer on macOS:
+  affine transforms, both directions, one file and a per-subject directory, with
+  split; the points matched pure Python. The tests in CI use a stand-in for Slicer.
 - Not tested: the GPU image under Docker with the NVIDIA Container Toolkit. The GPU
   image ran under udocker and Apptainer; the Docker check in CI uses the CPU image.
 - Cancelling a running job. The pipeline has no stop point between its stages.

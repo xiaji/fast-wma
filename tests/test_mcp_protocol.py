@@ -261,6 +261,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(sorted(harden.inputSchema['required']),
                          ['input_dir', 'output_dir', 'transform'])
         self.assertNotIn('ctx', harden.inputSchema['properties'])
+        self.assertEqual(harden.inputSchema['properties']['engine']['enum'],
+                         ['auto', 'pure_python', 'slicer'])
+        self.assertIn('split_output_dir', harden.inputSchema['properties'])
         self.assertNotIn('ctx', batch.inputSchema['properties'])
         self.assertIn('async_mode', batch.inputSchema['properties'])
         wait = tools['wma_wait_job']

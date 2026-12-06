@@ -1,7 +1,7 @@
 """Serial job queue and pipeline cache for the MCP server (no ``mcp`` SDK, no ``torch``).
 
 One worker thread runs jobs in FIFO order (one subject, a batch of subjects,
-or a pure-Python transform hardening), an output-target table rejects two live
+or a transform hardening, in pure Python or with 3D Slicer), an output-target table rejects two live
 jobs for the same ``<output_dir>/<case_id>``, a queued job can be cancelled, an
 LRU cache keeps ``ORGParcellationPipeline`` instances (and can be cleared to free
 GPU memory), a stdout tee feeds each job's log, stale
@@ -16,6 +16,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -40,6 +41,9 @@ PREPARE_STAGE = 'prepare'  # stale staging cleanup, pipeline build and atlas loa
 HARDEN_STAGE = 'harden'
 HARDEN_SCRIPT = 'wm_harden_transform.py'
 HARDEN_MARKER = 'transform_complete.log'
+HARDEN_ENGINES = ('auto', 'pure_python', 'slicer')
+SPLIT_FOLDERS = ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural')
+SLICER_LOG_TAIL = 20  # lines of each Slicer worker log copied to a failed job's log
 BATCH_SUMMARY = 'batch_qc_summary.json'
 
 
@@ -121,10 +125,10 @@ def _list_input_dir(policy, directory, name='input_dir', exact_suffix=False):
     return base, found
 
 
-def _resolve_output_root(policy, output_dir):
-    output_root = policy.resolve(output_dir, 'output_dir')
+def _resolve_output_root(policy, output_dir, name='output_dir'):
+    output_root = policy.resolve(output_dir, name)
     if output_root.exists() and not output_root.is_dir():
-        raise NotADirectoryError(f'output_dir is not a directory: {output_root}')
+        raise NotADirectoryError(f'{name} is not a directory: {output_root}')
     return output_root
 
 
@@ -310,46 +314,113 @@ def prepare_batch_request(policy, output_dir, atlas_dir, input_dir=None, input_f
     return spec
 
 
+def _list_transform_dir(policy, transform_dir, names):
+    """Pair the inputs with the ``*.tfm`` files of ``transform_dir`` as ``wma harden -ts``
+    does: both sorted by name, by position. Return ``(paths, pairs, warnings)``."""
+    # Same files as the script's glob('*.tfm'): lower-case suffix, no hidden names.
+    found = sorted(p for p in transform_dir.iterdir()
+                   if p.suffix == '.tfm' and not p.name.startswith('.') and p.is_file())
+    if not found:
+        raise FileNotFoundError(f'No .tfm files in the transform directory {transform_dir} '
+                                f'(a directory transform reads only *.tfm, as wma harden -ts)')
+    if len(found) != len(names):
+        raise ValueError(f'The transform directory {transform_dir} has {len(found)} .tfm files '
+                         f'for {len(names)} input files; they pair by sorted name, so the '
+                         f'counts must match')
+    # Resolve each one again: a link may point out of the allowed roots.
+    paths = [str(policy.resolve(p, 'transform')) for p in found]
+    pairs = [[name, p.name] for name, p in zip(names, found)]
+    warnings = [f'{tfm} does not contain the input name {Path(name).stem!r}: check the pairing'
+                for name, tfm in pairs if Path(name).stem not in tfm]
+    return paths, pairs, warnings
+
+
 def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=False, jobs=1,
-                           skip_existing=False):
+                           skip_existing=False, engine='auto', split_output_dir=None,
+                           slicer_configured=False):
     """Check a ``wma_harden_transform`` request and return a normalized spec dict.
 
-    The transform must be one that pure-Python hardening reads (linear,
-    BSpline or a composite of them); otherwise the request is refused here.
+    ``transform`` is one file for every input (``wma harden -t``) or a directory
+    of ``*.tfm`` files that pair with the inputs by sorted name (``-ts``).
+    ``engine`` picks the hardening tool, fixed here: ``pure_python`` needs
+    transforms that ``read_itk_transform_ras`` reads, ``slicer`` needs the
+    server's 3D Slicer (``slicer_configured``), and ``auto`` uses pure Python if
+    it reads every transform, else Slicer if the server has it. The inputs are
+    not read here, so a file with tensor arrays needs ``engine='slicer'``.
     """
     from ..transform import read_itk_transform_ras
 
+    if engine not in HARDEN_ENGINES:
+        raise ValueError(f'engine must be one of {HARDEN_ENGINES}, got {engine!r}')
     input_root, found = _list_input_dir(policy, input_dir, exact_suffix=True)
     output_root = _resolve_output_root(policy, output_dir)
     if output_root == input_root:
         raise ValueError('output_dir must differ from input_dir')
-    transform_path = policy.resolve(transform, 'transform')
-    if not transform_path.is_file():
-        raise FileNotFoundError(f'Transform file does not exist: {transform_path}')
+    split_root = None
+    if split_output_dir is not None:
+        split_root = _resolve_output_root(policy, split_output_dir, 'split_output_dir')
+        if split_root == input_root:
+            raise ValueError('split_output_dir must differ from input_dir')
     jobs = _check_jobs(jobs)
     names = [name for name, _ in found]
+    transform_path = policy.resolve(transform, 'transform')
+    pairs, warnings = None, []
+    if transform_path.is_dir():
+        transform_files, pairs, warnings = _list_transform_dir(policy, transform_path, names)
+    elif transform_path.is_file():
+        transform_files = [str(transform_path)]
+    else:
+        raise FileNotFoundError(f'Transform file does not exist: {transform_path}')
+
+    if engine == 'slicer':
+        if not slicer_configured:
+            raise ValueError("engine='slicer' needs the server's 3D Slicer "
+                             "(--slicer / WMA_MCP_SLICER); this server has none")
+        resolved_engine = 'slicer'
+    else:
+        unreadable = [path for path in transform_files
+                      if read_itk_transform_ras(path, inverse=bool(inverse)) is None]
+        if not unreadable:
+            resolved_engine = 'pure_python'
+        elif engine == 'auto' and slicer_configured:
+            resolved_engine = 'slicer'
+        else:
+            shown = ', '.join(unreadable[:3]) + (' ...' if len(unreadable) > 3 else '')
+            hint = ("engine='auto' or 'slicer' uses the server's 3D Slicer" if slicer_configured
+                    else 'the server has no 3D Slicer (--slicer / WMA_MCP_SLICER)')
+            raise ValueError(f'Pure-Python hardening cannot read {len(unreadable)} transform '
+                             f'file(s) (only linear, BSpline, or a composite of them): {shown}. '
+                             f'Check them with wma_inspect_transform; {hint}.')
+
     existing = [name for name in names if (output_root / name).exists()]
+    if split_root is not None:
+        existing += [f'{folder}/{name}' for folder in SPLIT_FOLDERS for name in names
+                     if (split_root / folder / name).exists()]
     if existing and not skip_existing:
         shown = ', '.join(existing[:5]) + (' ...' if len(existing) > 5 else '')
-        raise FileExistsError(f'{len(existing)} output files already exist in {output_root} '
+        raise FileExistsError(f'{len(existing)} output files already exist '
                               f'(pass skip_existing=True to keep them): {shown}')
-    if read_itk_transform_ras(str(transform_path), inverse=bool(inverse)) is None:
-        raise ValueError(f'Pure-Python hardening cannot read this transform (only linear, '
-                         f'BSpline, or a composite of them): {transform_path}. Check it with '
-                         f'wma_inspect_transform; other transforms need wma harden with 3D Slicer.')
+    targets = [str(output_root)]
+    if split_root is not None and split_root != output_root:
+        targets.append(str(split_root))
     return {
         'kind': 'harden',
         'input_dir': str(input_root),
         'files': names,
         'output_root': str(output_root),
         'target': str(output_root),
-        'targets': [str(output_root)],
+        'targets': targets,
         'case_id': None,
         'reg_mode': None,
         'transform': str(transform_path),
+        'transform_is_dir': pairs is not None,
+        'transform_pairs': pairs,
         'inverse': bool(inverse),
         'jobs': jobs,
         'skip_existing': bool(skip_existing),
+        'engine': resolved_engine,
+        'split_output_dir': str(split_root) if split_root is not None else None,
+        'warnings': warnings,
     }
 
 
@@ -607,10 +678,13 @@ class JobManager(object):
                  staging_cleanup=True, slicer=None, no_xvfb=False, gpu_strict=None,
                  job_store=None):
         """``job_store`` is the path of the job-table file, or None to keep jobs
-        in memory only (see ``JobStore``)."""
+        in memory only (see ``JobStore``). ``slicer`` and ``no_xvfb`` go to the
+        pipelines and to harden jobs with the Slicer engine."""
         if int(max_jobs) < 1:
             raise ValueError('max_jobs must be >= 1')
         self.max_jobs = int(max_jobs)
+        self.slicer = slicer
+        self.no_xvfb = bool(no_xvfb)
         self.staging_cleanup = bool(staging_cleanup)
         self._cache = PipelineCache(
             max_cached_pipelines, pipeline_factory,
@@ -676,7 +750,13 @@ class JobManager(object):
                 out.update(subject_count=len(spec['inputs']), case_ids=list(spec['case_ids']))
             else:
                 out.update(input_dir=spec['input_dir'], file_count=len(spec['files']),
-                           transform=spec['transform'], inverse=spec['inverse'])
+                           transform=spec['transform'], inverse=spec['inverse'],
+                           engine=spec.get('engine', 'pure_python'),
+                           split_output_dir=spec.get('split_output_dir'))
+                if spec.get('transform_pairs'):
+                    out['transform_pairs'] = spec['transform_pairs']
+                if spec.get('warnings'):
+                    out['warnings'] = list(spec['warnings'])
             out.update(output_dir=spec['target'], reg_mode=spec['reg_mode'],
                        submitted_at=job.created_at)
             return out
@@ -786,7 +866,7 @@ class JobManager(object):
             self._closed = True
             child = self._child
             if child is not None and child.poll() is None:
-                child.terminate()  # the worker thread is a daemon: do not orphan the child
+                _stop_process_tree(child)  # the worker is a daemon: do not orphan the child
             for job in self._jobs.values():
                 if job.status == 'queued':
                     self._finish(job, error={'type': 'RuntimeError',
@@ -1043,20 +1123,37 @@ class JobManager(object):
             'qc_summary': dict(res.qc_summary),
         }
 
-    def _execute_harden(self, job):
-        """Run ``wm_harden_transform.py --pure-python`` and stream its output to the log."""
+    def _harden_command(self, spec):
+        """The ``wm_harden_transform.py`` command line of a harden job."""
         from ..cli import resolve_script
 
-        spec = job.spec
-        self._set_stage(job, HARDEN_STAGE)
         script = resolve_script(HARDEN_SCRIPT)
         if script is None:
             raise FileNotFoundError(f'Could not locate {HARDEN_SCRIPT}')
-        cmd = [sys.executable, script, '--pure-python', '-j', str(spec['jobs']),
-               '-t', spec['transform']]
+        cmd = [sys.executable, script, '-j', str(spec['jobs']),
+               '-ts' if spec.get('transform_is_dir') else '-t', spec['transform']]
         if spec['inverse']:
             cmd.append('-i')
-        cmd += [spec['input_dir'], spec['output_root']]
+        if spec.get('split_output_dir'):
+            cmd += ['--split-output-directory', spec['split_output_dir']]
+        if spec.get('engine', 'pure_python') != 'slicer':
+            return cmd + ['--pure-python', spec['input_dir'], spec['output_root']]
+        from ..pipelines.org import resolve_slicer_executable
+
+        slicer = resolve_slicer_executable(self.slicer)
+        if slicer is None or not slicer.is_file():
+            raise FileNotFoundError(f'3D Slicer executable not found: {self.slicer!r} '
+                                    f'(--slicer / WMA_MCP_SLICER)')
+        if self.no_xvfb:
+            cmd.append('--no-xvfb')
+        return cmd + [spec['input_dir'], spec['output_root'], str(slicer)]
+
+    def _execute_harden(self, job):
+        """Run ``wm_harden_transform.py`` (pure Python or 3D Slicer) and stream its
+        output to the log."""
+        spec = job.spec
+        self._set_stage(job, HARDEN_STAGE)
+        cmd = self._harden_command(spec)
         env = os.environ.copy()
         repo_root = Path(__file__).resolve().parents[2]
         if (repo_root / 'pyproject.toml').is_file():  # source checkout, as in `wma <cmd>`
@@ -1065,15 +1162,16 @@ class JobManager(object):
                 env['PYTHONPATH'] = os.pathsep.join([str(repo_root)] + parts)
         job.log.append('[wma-mcp] run: ' + ' '.join(cmd))
         # fds 0 and 1 may carry JSON-RPC (stdio): the child gets /dev/null and a pipe.
+        # Its own session, so a stop reaches the Slicer workers and xvfb-run too.
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, env=env, text=True,
-                                errors='replace')
+                                errors='replace', start_new_session=(os.name == 'posix'))
         with self._lock:
             self._child = proc
             stopping = self._closed
         try:
             if stopping:
-                proc.terminate()
+                _stop_process_tree(proc)
             for line in proc.stdout:
                 job.log.append(line.rstrip('\n'))
             returncode = proc.wait()
@@ -1081,26 +1179,95 @@ class JobManager(object):
             with self._lock:
                 self._child = None
             if proc.poll() is None:
-                proc.kill()
+                _stop_process_tree(proc, getattr(signal, 'SIGKILL', signal.SIGTERM))
                 proc.wait()
             proc.stdout.close()
+            # A failed Slicer worker ends the launcher while the other workers still
+            # run: stop them before the job ends and releases its outputs.
+            _end_process_group(proc)
+        output_root = Path(spec['output_root'])
         if returncode != 0:
             last = next((line for line in reversed(job.log) if line.strip()), '')
+            if spec.get('engine') == 'slicer':
+                _append_slicer_logs(job)
+            if 'tensor' in last and spec.get('engine', 'pure_python') == 'pure_python':
+                last += (" (engine='slicer' hardens tensor data" if self.slicer
+                         else ' (tensor data needs a server with 3D Slicer')
+                last += ')'
             raise RuntimeError(f'{HARDEN_SCRIPT} exited with code {returncode}: {last}')
-        output_root = Path(spec['output_root'])
         marker = output_root / HARDEN_MARKER
         missing = [name for name in spec['files'] if not (output_root / name).is_file()]
+        split_dir = spec.get('split_output_dir')
+        if split_dir:
+            missing += [f'{folder}/{name}' for folder in SPLIT_FOLDERS for name in spec['files']
+                        if not (Path(split_dir) / folder / name).is_file()]
         if missing or not marker.is_file():
             raise RuntimeError(f'{HARDEN_SCRIPT} ended without all outputs: '
                                f'{len(missing)} missing, marker present: {marker.is_file()}')
-        return {
+        result = {
             'output_dir': str(output_root),
             'transform': spec['transform'],
             'inverse': spec['inverse'],
+            'engine': spec.get('engine', 'pure_python'),
             'file_count': len(spec['files']),
             'files': list(spec['files']),
             'marker_path': str(marker),
         }
+        if split_dir:
+            result['split_output_dir'] = split_dir
+            result['split_folders'] = list(SPLIT_FOLDERS)
+        if spec.get('transform_pairs'):
+            result['transform_pairs'] = spec['transform_pairs']
+        return result
+
+
+def _stop_process_tree(proc, sig=signal.SIGTERM):
+    """Signal a child started with ``start_new_session`` and everything it started."""
+    try:
+        if hasattr(os, 'killpg'):
+            os.killpg(proc.pid, sig)
+        else:
+            proc.send_signal(sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _end_process_group(proc, grace_s=5.0):
+    """Stop what a child started with ``start_new_session`` left in its process
+    group after it exited, and wait until the group is empty (SIGTERM, then SIGKILL)."""
+    if os.name != 'posix':
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return  # the group is empty
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(proc.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(0.05)
+
+
+def _append_slicer_logs(job):
+    """Copy the tail of each Slicer worker log of a failed run into the job log.
+
+    ``wm_harden_transform.py`` prints ``Slicer worker logs: <dir>`` (a
+    ``wma-harden-*`` directory in ``output_dir``) and keeps it when a run fails."""
+    prefix = 'Slicer worker logs: '
+    log_dir = next((line[len(prefix):].strip() for line in reversed(job.log)
+                    if line.startswith(prefix)), None)
+    if not log_dir:
+        return
+    for log in sorted(Path(log_dir).glob('worker_*.log')):
+        try:
+            lines = log.read_text(errors='replace').splitlines()[-SLICER_LOG_TAIL:]
+        except OSError:
+            continue
+        job.log.append(f'[wma-mcp] tail of {log}:')
+        job.log.extend(lines)
 
 
 def _targets(spec):
