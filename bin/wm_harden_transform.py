@@ -221,10 +221,11 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                     'use 3D Slicer with SlicerDMRI: ' + str(pd_path))
             is_lps = _is_lps_polydata(pd)
             if pd.GetNumberOfCells() == 0 and not is_lps:
-                if os.path.splitext(str(out_name))[1] == os.path.splitext(str(pd_path))[1]:
-                    shutil.copyfile(str(pd_path), str(out_name))
-                else:
-                    wma.io.write_polydata(pd, str(out_name))
+                with wma.io.atomic_output(out_name) as tmp:
+                    if os.path.splitext(str(out_name))[1] == os.path.splitext(str(pd_path))[1]:
+                        shutil.copyfile(str(pd_path), tmp)
+                    else:
+                        wma.io.write_polydata(pd, tmp)
                 hardened = pd
             else:
                 tx = transform_cache[str(tf_path)]
@@ -233,7 +234,8 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                 hardened = wma.transform.apply_transform_to_polydata(pd, tx)
                 if out_name.suffix.lower() == '.vtp' or is_lps:
                     _set_ras_space_field(hardened)
-                wma.io.write_polydata(hardened, str(out_name))
+                with wma.io.atomic_output(out_name) as tmp:
+                    wma.io.write_polydata(hardened, tmp)
             if split_output_dir is not None:
                 _split_hardened_polydata(hardened, out_name, split_output_dir)
 
@@ -283,6 +285,15 @@ def main():
     if split_output_dir is not None:
         for folder in ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural'):
             (split_output_dir / folder).mkdir(parents=True, exist_ok=True)
+    # Each output is written under a hidden temporary name and then renamed, so an
+    # existing output is complete and is skipped. A killed run leaves only its
+    # temporary files: remove them.
+    stale = wma.io.remove_stale_partials(outdir)
+    if split_output_dir is not None:
+        for folder in ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural'):
+            stale += wma.io.remove_stale_partials(split_output_dir / folder)
+    if stale:
+        print('Removed %d partial file(s) of an earlier run.' % len(stale), flush=True)
     inputs = [str(inputdir / Path(path).name) for path in wma.io.list_vtk_files(str(catalogue))]
     if args.prepare_command and not inputs:
         parser.error('The preparation catalogue must contain input VTK/VTP files.')

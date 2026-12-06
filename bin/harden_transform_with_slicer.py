@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 
 import argparse
+import contextlib
+import threading
 import time
 
 _ENTRY_TIME = time.perf_counter()
@@ -103,6 +105,24 @@ def _wait_for_input(status):
         raise RuntimeError('Input preparation failed; no files were processed.')
 
 
+@contextlib.contextmanager
+def _atomic_output(filename):
+    """Same as ``whitematteranalysis.io.atomic_output`` (same temporary names);
+    kept here so a run without split does not import whitematteranalysis."""
+    head, name = os.path.split(filename)
+    stem, ext = os.path.splitext(name)
+    tmp = os.path.join(head, '.%s.partial-%d-%d%s' % (stem, os.getpid(), threading.get_ident(), ext))
+    try:
+        yield tmp
+        os.replace(tmp, filename)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def split_polydata(polydata, polydata_path, split_output_dir):
     _, separation = _prepare_split_modules()
     found, labels = separation.read_mask_location_from_vtk(polydata)
@@ -145,20 +165,22 @@ def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
             'Cannot harden polydata containing 9-component tensor/vector/normal arrays '
             'without SlicerDMRI (vtkSlicerTractographyDisplayModuleLogicPython): ' + str(polydata))
     if data.GetNumberOfCells() == 0:
-        _timed('write', shutil.copyfile, polydata, output_name)
+        with _atomic_output(output_name) as tmp:
+            _timed('write', shutil.copyfile, polydata, tmp)
     else:
         fiber_node.SetAndObserveTransformNodeID(transform_node.GetID())
         if not _timed('harden', logic.hardenTransform, fiber_node):
             raise RuntimeError('Could not harden transform: ' + polydata)
         data = fiber_node.GetPolyData()
         if split_output_dir is None or os.path.splitext(output_name)[1] != '.vtp':
-            storage_node.SetFileName(output_name)
-            # The GUI file writer selects RAS even if the input was LPS.
-            if hasattr(storage_node, 'SetCoordinateSystem') and hasattr(storage_node, 'CoordinateSystemRAS'):
-                storage_node.SetCoordinateSystem(storage_node.CoordinateSystemRAS)
-            saved = _timed('write', storage_node.WriteData, fiber_node)
-            if not saved:
-                raise RuntimeError('Could not save transformed polydata: ' + output_name)
+            with _atomic_output(output_name) as tmp:
+                storage_node.SetFileName(tmp)
+                # The GUI file writer selects RAS even if the input was LPS.
+                if hasattr(storage_node, 'SetCoordinateSystem') and hasattr(storage_node, 'CoordinateSystemRAS'):
+                    storage_node.SetCoordinateSystem(storage_node.CoordinateSystemRAS)
+                saved = _timed('write', storage_node.WriteData, fiber_node)
+                if not saved:
+                    raise RuntimeError('Could not save transformed polydata: ' + output_name)
         else:
             # Match Slicer's RAS output metadata while using the same fast,
             # lossless writer as the split files. Tensor hardening stays native.
@@ -167,7 +189,8 @@ def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
             space.InsertNextValue('RAS')
             data.GetFieldData().AddArray(space)
             wma, _ = _prepare_split_modules()
-            _timed('write', wma.io.write_polydata, data, output_name)
+            with _atomic_output(output_name) as tmp:
+                _timed('write', wma.io.write_polydata, data, tmp)
     if split_output_dir is not None:
         _timed('split', split_polydata, data, output_name, split_output_dir)
 

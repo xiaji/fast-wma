@@ -20,11 +20,13 @@ This function reads in the laterality data for further analysis.
 
 """
 
+import contextlib
 import os
 import pickle
 import glob
+import re
 import time
-from threading import local
+from threading import get_ident, local
 import numpy
 import vtk
 from joblib import Parallel, delayed
@@ -129,6 +131,59 @@ def read_polydata(filename, progress_callback=None, geometry_only=False):
         print("Number of lines found:", outpd.GetNumberOfLines())
 
     return outpd
+
+_PARTIAL_RE = re.compile(r'^\..+\.partial-(\d+)-\d+\.(vtk|vtp)$', re.IGNORECASE)
+
+
+@contextlib.contextmanager
+def atomic_output(filename):
+    """Yield a hidden temporary path next to ``filename``; rename it to
+    ``filename`` once the block ends without an error, else remove it.
+
+    A reader (or a later run that skips existing files) then never sees a file
+    cut short: ``filename`` is either absent or complete. The temporary name
+    keeps the extension, so writers that pick a format by extension work, and
+    starts with a dot, so ``list_vtk_files`` does not list it.
+    """
+    head, name = os.path.split(str(filename))
+    stem, ext = os.path.splitext(name)
+    tmp = os.path.join(head, '.%s.partial-%d-%d%s' % (stem, os.getpid(), get_ident(), ext))
+    try:
+        yield tmp
+        os.replace(tmp, str(filename))
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def remove_stale_partials(directory):
+    """Remove ``atomic_output`` temporary files in ``directory`` whose process
+    no longer exists (a run that was killed). POSIX only; returns the paths."""
+    removed = []
+    if os.name != 'posix' or not os.path.isdir(str(directory)):
+        return removed
+    for name in os.listdir(str(directory)):
+        match = _PARTIAL_RE.match(name)
+        if match is None:
+            continue
+        try:
+            os.kill(int(match.group(1)), 0)
+            continue  # still running
+        except ProcessLookupError:
+            pass
+        except OSError:
+            continue  # exists, owned by someone else
+        path = os.path.join(str(directory), name)
+        try:
+            os.remove(path)
+            removed.append(path)
+        except OSError:
+            pass
+    return removed
+
 
 def list_vtk_files(input_dir):
     # Find input files

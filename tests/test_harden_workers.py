@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -248,6 +249,97 @@ class HardenWorkerTests(unittest.TestCase):
                                     str(root / 'out_tensor'), 'none', '-t', str(tfm), '-i']):
                 with self.assertRaisesRegex(RuntimeError, 'tensor|Slicer'):
                     launcher.main()
+
+    def test_atomic_output_renames_only_a_complete_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            final = Path(temporary) / 'a.vtp'
+            with wma.io.atomic_output(final) as tmp:
+                self.assertTrue(Path(tmp).name.startswith('.a.partial-'))
+                self.assertTrue(tmp.endswith('.vtp'))
+                Path(tmp).write_text('whole')
+            self.assertEqual(final.read_text(), 'whole')
+            with self.assertRaises(OSError):
+                with wma.io.atomic_output(final) as tmp:
+                    Path(tmp).write_text('half')
+                    raise OSError('disk full')
+            self.assertEqual(final.read_text(), 'whole')  # the old file is untouched
+            self.assertEqual(sorted(p.name for p in Path(temporary).iterdir()), ['a.vtp'])
+
+    @unittest.skipUnless(os.name == 'posix', 'stale cleanup is POSIX only')
+    def test_remove_stale_partials_keeps_files_of_a_live_process(self):
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stale = root / ('.a.partial-%d-1.vtp' % dead.pid)
+            live = root / ('.b.partial-%d-1.vtk' % os.getpid())
+            for path in (stale, live, root / 'c.vtp', root / '.c.partial-x-1.vtp'):
+                path.write_text('x')
+            self.assertEqual(wma.io.remove_stale_partials(root), [str(stale)])
+            self.assertEqual(sorted(p.name for p in root.iterdir()),
+                             sorted([live.name, 'c.vtp', '.c.partial-x-1.vtp']))
+            self.assertEqual(wma.io.list_vtk_files(str(root)), [str(root / 'c.vtp')])
+            # wma org lists an input directory the same way.
+            from types import SimpleNamespace
+            from whitematteranalysis.pipelines.org import _discover_inputs
+            is_batch, paths = _discover_inputs(SimpleNamespace(input=str(root)))
+            self.assertEqual((is_batch, [cid for cid, _ in paths]), (True, ['c']))
+
+    def test_a_cut_off_run_leaves_only_complete_outputs_and_resumes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'input'
+            source.mkdir()
+            clusters = {
+                'cluster_00001.vtp': self._make_cluster_polydata(
+                    [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]],
+                     [[10.0, 0.0, 0.0], [10.0, 5.0, 0.0]]], hemi_labels=[1.0, 2.0]),
+                'cluster_00002.vtp': self._make_cluster_polydata(
+                    [[[-5.0, 1.0, 0.0], [5.0, 1.0, 0.0]]], hemi_labels=[3.0]),
+            }
+            for name, pd in clusters.items():
+                wma.io.write_polydata(pd, str(source / name))
+            tx = vtk.vtkTransform()
+            tx.Translate(2.0, -3.0, 4.0)
+            tfm = Path(wma.io.write_transforms_to_itk_format([tx], str(root), ['case'])[0])
+            outdir, splitdir = root / 'out', root / 'split'
+            argv = ['wm_harden_transform.py', str(source), str(outdir), '-t', str(tfm),
+                    '-j', '1', '--pure-python', '--split-output-directory', str(splitdir)]
+            folders = ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural')
+            real_write = wma.io.write_polydata
+
+            def fail_on_second_cluster(polydata, filename):
+                if Path(filename).name.startswith('.cluster_00002.partial-'):
+                    Path(filename).write_bytes(b'<?xml')  # cut short
+                    raise IOError('disk full')
+                return real_write(polydata, filename)
+
+            with patch.object(wma.io, 'write_polydata', side_effect=fail_on_second_cluster), \
+                    patch('sys.argv', argv):
+                with self.assertRaisesRegex(OSError, 'disk full'):
+                    launcher.main()
+            dirs = [outdir] + [splitdir / f for f in folders]
+            self.assertEqual(sorted(p.name for p in outdir.iterdir()), ['cluster_00001.vtp'])
+            for d in dirs:
+                self.assertFalse([p.name for p in d.iterdir() if p.name.startswith('.')], d)
+            kept = (outdir / 'cluster_00001.vtp').stat().st_mtime_ns
+
+            # A killed run leaves its temporary files; the next run removes them.
+            dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+            dead.wait()
+            for d in (outdir, splitdir / 'tracts_commissural'):
+                (d / ('.cluster_00002.partial-%d-7.vtp' % dead.pid)).write_bytes(b'<?xml')
+            with patch('sys.argv', argv):
+                launcher.main()
+            self.assertTrue((outdir / 'transform_complete.log').is_file())
+            self.assertEqual((outdir / 'cluster_00001.vtp').stat().st_mtime_ns, kept)  # skipped
+            for d in dirs:
+                self.assertFalse([p.name for p in d.iterdir() if p.name.startswith('.')], d)
+            out2 = wma.io.read_polydata(str(outdir / 'cluster_00002.vtp'))
+            np.testing.assert_allclose(vtk_to_numpy(out2.GetPoints().GetData())[0],
+                                       [-5.0 + 2.0, 1.0 - 3.0, 4.0], atol=1e-5)
+            self.assertEqual(wma.io.read_polydata(
+                str(splitdir / 'tracts_commissural' / 'cluster_00002.vtp')).GetNumberOfLines(), 1)
 
     def test_slicer_auto_prepare_command_runs_once_and_avoids_redundant_reads(self):
         with tempfile.TemporaryDirectory(prefix='wma auto prepare ') as temporary:

@@ -610,6 +610,11 @@ class ORGPipelineCLITests(unittest.TestCase):
                     helper.main()
 
             self.assertEqual(scene.GetNumberOfNodes(), 0)
+            # Written under a temporary name, then renamed: nothing else is left.
+            self.assertEqual(sorted(p.name for p in out_free.iterdir()), ['cluster_00001.vtp'])
+            for sub in ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural'):
+                self.assertFalse([p.name for p in (split_free / sub).iterdir()
+                                  if p.name.startswith('.')])
             hardened = wma.io.read_polydata(str(out_free / 'cluster_00001.vtp'))
             np.testing.assert_allclose(
                 vtk_to_numpy(hardened.GetPoints().GetData())[0],

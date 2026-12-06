@@ -139,4 +139,5 @@ def split_polydata(pd, mask_location, fname_base, outdir):
     subsets = split_polydata_subsets(pd, mask_location)
     folders = ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural')
     for folder, output in zip(folders, subsets):
-        wma.io.write_polydata(output, os.path.join(outdir, folder, fname_base))
+        with wma.io.atomic_output(os.path.join(outdir, folder, fname_base)) as tmp:
+            wma.io.write_polydata(output, tmp)
