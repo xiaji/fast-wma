@@ -45,7 +45,7 @@ def _build_arg_parser():
     parser.add_argument('--split-output-directory', default=None,
                         help='Also write hemisphere subsets from each hardened file.')
     parser.add_argument('--pure-python', action='store_true', dest='pure_python',
-                        help='Apply ITK affine, BSpline, or Composite (.tfm/.h5) transforms directly in Python (tensor-free polydatas only).')
+                        help='Apply ITK affine, BSpline, or Composite (.tfm/.h5) transforms directly in Python (no vector, normal or tensor arrays; see --drop-tensors).')
     tensors = parser.add_mutually_exclusive_group()
     tensors.add_argument('--drop-tensors', action='store_true',
                          help='Remove tensor data (active tensors and 9-component arrays) '
@@ -54,7 +54,8 @@ def _build_arg_parser():
     tensors.add_argument('--keep-tensors-unrotated', action='store_true',
                         help='Harden files with tensor data (active tensors or 9-component '
                              'arrays) with 3D Slicer and keep the tensor values as they are '
-                             '(Slicer does not rotate them). Without it such files are refused. '
+                             '(Slicer does not rotate them). Without it (or --drop-tensors) '
+                             'such files are refused. '
                              'wma org uses it: it hardens clusters back to subject space, '
                              'where the unrotated tensors are right.')
     parser.add_argument('-no_xvfb', '--no-xvfb', action='store_true', dest='no_xvfb',
@@ -205,7 +206,6 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                      split_output_dir=None, allow_fallback=False, keep_tensors_unrotated=False,
                      drop_tensors=False):
     cached_polydatas = {}
-    cached_dropped = {}  # tensor arrays already removed from a cached polydata
     if allow_fallback:
         for pd_path in inputs:
             out_name = outdir / Path(pd_path).name
@@ -213,7 +213,7 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                 continue
             pd = wma.io.read_polydata(str(pd_path))
             if drop_tensors:
-                cached_dropped[str(pd_path)] = wma.transform.drop_tensor_data(pd)
+                wma.transform.drop_tensor_data(pd)
             if not keep_tensors_unrotated and wma.transform.has_tensor_data(pd):
                 raise RuntimeError(wma.transform.tensor_data_error(pd_path, pd))
             if wma.transform.has_tensor_arrays(pd):
@@ -247,8 +247,8 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
             pd = cached_polydatas.pop(str(pd_path), None)
             if pd is None:
                 pd = wma.io.read_polydata(str(pd_path))
-            dropped = ((cached_dropped.pop(str(pd_path), []) + wma.transform.drop_tensor_data(pd))
-                       if drop_tensors else [])
+            if drop_tensors:
+                wma.transform.drop_tensor_data(pd)
             if wma.transform.has_tensor_data(pd):
                 raise RuntimeError(wma.transform.tensor_data_error(pd_path, pd))
             if wma.transform.has_tensor_arrays(pd):
@@ -258,7 +258,7 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
             is_lps = _is_lps_polydata(pd)
             if pd.GetNumberOfCells() == 0 and not is_lps:
                 with wma.io.atomic_output(out_name) as tmp:
-                    if (not dropped and os.path.splitext(str(out_name))[1]
+                    if (not drop_tensors and os.path.splitext(str(out_name))[1]
                             == os.path.splitext(str(pd_path))[1]):
                         shutil.copyfile(str(pd_path), tmp)
                     else:

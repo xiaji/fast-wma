@@ -205,7 +205,8 @@ def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
     if not _timed('read', storage_node.ReadData, fiber_node):
         raise RuntimeError('Could not load polydata file: ' + polydata)
     data = fiber_node.GetPolyData()
-    dropped = _drop_tensor_data(data) if drop_tensors else []
+    if drop_tensors:
+        _drop_tensor_data(data)
     if not keep_tensors_unrotated:
         names = _tensor_data_arrays(data)
         if names:
@@ -214,7 +215,9 @@ def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
         raise RuntimeError(
             'Cannot harden polydata containing 9-component tensor/vector/normal arrays '
             'without SlicerDMRI (vtkSlicerTractographyDisplayModuleLogicPython): ' + str(polydata))
-    if data.GetNumberOfCells() == 0 and dropped:
+    # With --drop-tensors an empty file is rewritten, never copied: its tensor
+    # arrays must go even if the reader did not report them.
+    if data.GetNumberOfCells() == 0 and drop_tensors:
         wma, _ = _prepare_split_modules()
         with _atomic_output(output_name) as tmp:
             _timed('write', wma.io.write_polydata, data, tmp)

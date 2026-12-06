@@ -184,7 +184,7 @@ Docker volume. Without that, it is lost with the container. `wma_doctor` shows
 | `wma_doctor` | read-only | Runtime report (same as `wma doctor --json`) plus an `mcp_server` block (number of allowed roots, pipeline cache size) |
 | `wma_detect_atlas` | read-only | Checks an atlas directory; returns its family (ORG, East-West, NABA), resolved paths and expected outputs |
 | `wma_list_tractograms` | read-only | Lists `.vtk` / `.vtp` files in a directory (optionally recursive) with the inferred `case_id` |
-| `wma_inspect_tractogram` | read-only | Fiber and point counts and data arrays of one file, and `has_tensor_data` (a harden job refuses such a file). Legacy `.vtk` is read from its header only; `full_read=True` loads the whole file |
+| `wma_inspect_tractogram` | read-only | Fiber and point counts and data arrays of one file, and `has_tensor_data` (a harden job refuses such a file unless `drop_tensors=True`). Legacy `.vtk` is read from its header only; `full_read=True` loads the whole file |
 | `wma_parcellate_subject` | queues work | Queues one subject's ORG parcellation into `<output_dir>/<case_id>`. Returns a `job_id`. `async_mode=False` waits up to `wait_timeout_s` (max 600 s) and sends a progress notification per stage |
 | `wma_parcellate_batch` | queues work | Queues several subjects as one job (wraps `ORGParcellationPipeline.run_batch()`; the atlas loads once). Inputs are `input_dir` or `input_files`; each subject goes to `<output_dir>/<case_id>`, plus `<output_dir>/batch_qc_summary.json`. Options `continue_on_error` and `skip_existing`. Returns a `job_id`; `async_mode=False` waits, as for one subject, with a progress notification per subject stage |
 | `wma_harden_transform` | queues work | Queues a job that applies an ITK transform to every `.vtk` / `.vtp` file in `input_dir` and writes the results under the same names to `output_dir` (wraps `wma harden`). `transform` is one file (`-t`) or a directory of per-subject `.tfm` files (`-ts`). `engine` is `auto`, `pure_python` or `slicer` (the server's 3D Slicer). `split_output_dir` also writes the left, right and commissural fibers of each file. `drop_tensors=True` removes tensor data before hardening (else such files fail the job). `inverse=True` passes `-i`. `async_mode=False` waits, as for one subject |
@@ -685,7 +685,7 @@ Open items, in planned order:
 - Not done: rotating tensors. Neither engine rotates them (Slicer 5.10.0 with
   SlicerDMRI keeps their values; see the
   [Linux check](#hardening-with-3d-slicer-on-linux)), so a harden job refuses tensor
-  data. To harden such a file now, pass `drop_tensors=True`: the outputs then have
+  data by default. To harden such a file now, pass `drop_tensors=True`: the outputs then have
   no tensors.
 - Not tested: a BSpline or composite transform with the Slicer engine, and a
   per-subject transform directory (`-ts`) with Slicer on Linux. The tests in CI

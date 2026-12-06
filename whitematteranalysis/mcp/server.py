@@ -252,7 +252,8 @@ def create_server(cfg, manager, policy):
     async def wma_inspect_tractogram(path: str, full_read: bool = False) -> Dict[str, Any]:
         """Report fiber/point counts, arrays and whether 3D Slicer is needed for a .vtp/.vtk
         file. has_tensor_data marks tensors (active tensors or 9-component arrays):
-        wma_harden_transform refuses such a file, as no engine rotates tensors, while
+        wma_harden_transform refuses such a file, as no engine rotates tensors, unless
+        drop_tensors=True removes those arrays, while
         wma_parcellate_subject runs it with 3D Slicer (its outputs are hardened back to
         subject space, where the input tensors are right). Reads only the header when it
         can; full_read=True also returns bounds_ras."""
