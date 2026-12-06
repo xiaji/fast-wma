@@ -340,7 +340,9 @@ def create_server(cfg, manager, policy):
         it). split_output_dir also writes each file's left, right and commissural fibers
         to tracts_left_hemisphere/, tracts_right_hemisphere/ and tracts_commissural/
         (needs the HemisphereLocation point array). inverse=True passes -i. Existing
-        output files refuse the job unless skip_existing=True, which keeps them. The job
+        output files refuse the job unless skip_existing=True, which keeps them; that
+        needs output_dir's transform_complete.log, the sign that the run that wrote
+        them finished (remove the files of a failed or cancelled run). The job
         runs after earlier jobs in the queue; async_mode=False waits up to
         wait_timeout_s (max 600) and returns its status."""
         check_wait(wait_timeout_s)
