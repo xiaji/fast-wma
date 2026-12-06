@@ -362,9 +362,9 @@ are checked against the allowed roots and fixed at submit time.
   The outputs and `qc_summary.json` stay on disk either way; read them with
   `wma_read_qc`, or compare several subjects with `wma_compare_qc`.
 - `wma_cancel_job` cancels a queued job of any kind (status `cancelled`). On a
-  running job it sets `cancel_requested: true` (also in `wma_job_status`); the job
-  then ends with status `cancelled`, `error: null`, and its `stage` is the stage it
-  stopped in.
+  running job it sets `cancel_requested: true` (also in `wma_job_status` while the
+  job runs). The job then ends with status `cancelled` and `error: null`; its
+  `stage` is the stage it stopped in.
   - Subject and batch jobs stop at the next stage boundary. There is no stop point
     inside a stage or during the atlas load (`prepare`), so the stop can take as long
     as the current stage. A cancel in the last stage (`output`) comes too late: the
@@ -376,8 +376,10 @@ are checked against the allowed roots and fixed at submit time.
     counts. To finish the batch, submit it again with `skip_existing=true`.
   - The cached pipeline is kept: the next job does not load the atlas again.
   - A harden job's subprocess (and its 3D Slicer workers) is stopped at once. The
-    files it already wrote stay in `output_dir`, and the last one may be cut short:
-    remove them before you run the job again.
+    files it already wrote stay in `output_dir`, and the last one may be cut short.
+    The run did not finish if `output_dir` has no `transform_complete.log`. Remove
+    those files before you run the job again: `skip_existing=true` keeps them as
+    they are.
 - On shutdown (end of stdio input; Ctrl-C or
   SIGTERM in HTTP mode) the server fails queued jobs and closes cached pipelines. A job cut off by the shutdown leaves its
   `.staging_*` directory; the next job for the same case removes it.

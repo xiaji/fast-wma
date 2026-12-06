@@ -1899,10 +1899,13 @@ class HardenJobTests(_TmpDirCase):
         res = self.mgr.cancel(job_id)
         self.assertEqual((res['cancel_requested'], res['status']), (True, 'running'))
         self.assertIn('remove them', res['message'])
+        self.assertIn('transform_complete.log', res['message'])
         self.assertTrue(self.mgr.wait(job_id, 30))
         self.assertLess(time.monotonic() - t0, 20)  # the fake sleeps 60 s
         st = self.mgr.status(job_id)
         self.assertEqual((st['status'], st['stage'], st['error']), ('cancelled', 'harden', None))
+        self.assertNotIn('cancel_requested', st)  # shown only while the job runs
+        self.assertFalse((self.out / 'transform_complete.log').exists())
         self._assert_gone(pid)
         # The output target is free again.
         self.mgr.submit(self._spec(skip_existing=True))

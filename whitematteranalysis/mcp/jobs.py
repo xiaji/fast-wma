@@ -834,6 +834,7 @@ class JobManager(object):
         """Cancel a job. A queued job ends at once. A running harden job's
         subprocess is stopped at once; a running subject or batch job stops at
         its next stage boundary (the pipeline has no stop point inside a stage)."""
+        child = None
         with self._lock:
             self._ensure_worker()
             job = self._get(job_id)
@@ -850,11 +851,10 @@ class JobManager(object):
                     job.log.append(f'[wma-mcp] cancel requested in stage {job.stage}')
                 if job.kind == 'harden':
                     child = self._child if self._current is job else None
-                    if child is not None and child.poll() is None:
-                        _stop_process_tree(child)
                     message = ('The harden subprocess is being stopped. Files it wrote stay '
-                               'in output_dir, and the last one may be cut short: remove '
-                               'them before you run the job again.')
+                               'in output_dir, and the last one may be cut short (there is '
+                               f'no {HARDEN_MARKER}): remove them before you run the job '
+                               'again; skip_existing=True would keep them.')
                 else:
                     message = ('The job stops when its current stage ends (no stop point '
                                'inside a stage); its staging directory is removed and '
@@ -863,7 +863,7 @@ class JobManager(object):
                                'wma_job_status to see it end.')
             else:
                 message = f'The job already ended ({previous}).'
-            return {
+            reply = {
                 'job_id': job.job_id,
                 'cancelled': previous == 'queued',
                 'cancel_requested': requested,
@@ -871,6 +871,10 @@ class JobManager(object):
                 'status': job.status,
                 'message': message,
             }
+        # Outside the lock: the stop can wait up to 10 s for the process group.
+        if child is not None and child.poll() is None:
+            _stop_process_tree(child)
+        return reply
 
     def clear_pipeline_cache(self):
         """Close the cached pipelines to free their GPU and host memory."""
@@ -982,7 +986,7 @@ class JobManager(object):
             'elapsed_seconds': job.elapsed_seconds,
             'output_dir': job.spec['target'],
         }
-        if job.cancel_requested:
+        if job.cancel_requested and job.status == 'running':
             out['cancel_requested'] = True
         if job.kind == 'batch':
             case_ids = job.spec['case_ids']
