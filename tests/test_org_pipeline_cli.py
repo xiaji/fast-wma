@@ -646,9 +646,26 @@ class ORGPipelineCLITests(unittest.TestCase):
                 argv = [str(SLICER_HELPER_PATH), str(in_tensor), str(tfm_path), '1', str(out_tensor)]
                 with patch.object(builtins, '__import__', side_effect=mocked_import), \
                         patch.object(sys, 'argv', argv):
-                    with self.assertRaisesRegex(RuntimeError, 'tensor|SlicerDMRI|9-component'):
+                    with self.assertRaisesRegex(RuntimeError, r'cluster_00001\.vtp has tensor data \(tensors\)'):
+                        helper.main()
+                # wma org keeps tensors unrotated, but stock Slicer (model node)
+                # cannot carry them: the SlicerDMRI guard still refuses.
+                with patch.object(builtins, '__import__', side_effect=mocked_import), \
+                        patch.object(sys, 'argv', argv + ['--keep-tensors-unrotated']):
+                    with self.assertRaisesRegex(RuntimeError, 'SlicerDMRI'):
                         helper.main()
             self.assertEqual(scene.GetNumberOfNodes(), 0)
+
+    def test_org_slicer_hardening_keeps_tensors_unrotated(self):
+        # ORG hardens clusters back to subject space, where the input tensors are
+        # right, so it tells wm_harden_transform.py not to refuse tensor data.
+        from whitematteranalysis.pipelines import org as org_mod
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(org_mod.subprocess, 'run') as run:
+            org_mod._invoke_slicer_hardening(tmp, tmp, 'a.tfm', 'Slicer', 1)
+        cmd = run.call_args.args[0]
+        self.assertIn('--keep-tensors-unrotated', cmd)
+        self.assertEqual(cmd[-3:], [tmp, tmp, 'Slicer'])
 
     def test_org_pipeline_never_forks_after_threads_and_writes_serially_at_j1(self):
         org_cli = _load_module('wm_apply_ORG_atlas_nofork', ORG_CLI_PATH)

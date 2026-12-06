@@ -46,6 +46,12 @@ def _build_arg_parser():
                         help='Also write hemisphere subsets from each hardened file.')
     parser.add_argument('--pure-python', action='store_true', dest='pure_python',
                         help='Apply ITK affine, BSpline, or Composite (.tfm/.h5) transforms directly in Python (tensor-free polydatas only).')
+    parser.add_argument('--keep-tensors-unrotated', action='store_true',
+                        help='Harden files with tensor data (active tensors or 9-component '
+                             'arrays) with 3D Slicer and keep the tensor values as they are '
+                             '(Slicer does not rotate them). Without it such files are refused. '
+                             'wma org uses it: it hardens clusters back to subject space, '
+                             'where the unrotated tensors are right.')
     parser.add_argument('-no_xvfb', '--no-xvfb', action='store_true', dest='no_xvfb',
                         help='Disable automatic xvfb-run wrapper on headless Linux.')
     parser.add_argument('--profile', action='store_true',
@@ -59,7 +65,7 @@ def _build_arg_parser():
 
 def _run_slicer(polydata, transform, inverse, slicer_path, helper, outdir, partition,
                 partitions, log, split_output_dir=None, profile_output=None, input_status=None,
-                no_xvfb=False):
+                no_xvfb=False, keep_tensors_unrotated=False):
     command = [str(slicer_path), '--no-main-window', '--disable-modules',
                '--python-script', helper,
                str(polydata), str(transform), str(int(inverse)), str(outdir),
@@ -70,6 +76,8 @@ def _run_slicer(polydata, transform, inverse, slicer_path, helper, outdir, parti
         command.extend(['--profile-output', str(profile_output)])
     if input_status is not None:
         command.extend(['--input-status', str(input_status)])
+    if keep_tensors_unrotated:
+        command.append('--keep-tensors-unrotated')
     command.extend(['--python-code', 'slicer.app.quit()'])
     use_xvfb = (
         not no_xvfb
@@ -93,6 +101,15 @@ def _run_slicer(polydata, transform, inverse, slicer_path, helper, outdir, parti
     with log.open('w') as stream:
         subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True,
                        env=environment)
+
+
+def _worker_refusal(logs):
+    """The helper's tensor-data refusal from a failed Slicer worker's log, if any."""
+    for log in sorted(Path(logs).glob('worker_*.log')):
+        for line in reversed(log.read_text(errors='replace').splitlines()):
+            if 'has tensor data' in line:
+                return line.split('RuntimeError: ', 1)[-1].strip()
+    return None
 
 
 def _publish_status(path, value):
@@ -178,7 +195,7 @@ def _set_ras_space_field(polydata):
 
 
 def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
-                     split_output_dir=None, allow_fallback=False):
+                     split_output_dir=None, allow_fallback=False, keep_tensors_unrotated=False):
     cached_polydatas = {}
     if allow_fallback:
         for pd_path in inputs:
@@ -186,6 +203,8 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
             if out_name.exists():
                 continue
             pd = wma.io.read_polydata(str(pd_path))
+            if not keep_tensors_unrotated and wma.transform.has_tensor_data(pd):
+                raise RuntimeError(wma.transform.tensor_data_error(pd_path, pd))
             if wma.transform.has_tensor_arrays(pd):
                 cached_polydatas.clear()
                 return False
@@ -217,10 +236,12 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
             pd = cached_polydatas.pop(str(pd_path), None)
             if pd is None:
                 pd = wma.io.read_polydata(str(pd_path))
+            if wma.transform.has_tensor_data(pd):
+                raise RuntimeError(wma.transform.tensor_data_error(pd_path, pd))
             if wma.transform.has_tensor_arrays(pd):
                 raise RuntimeError(
-                    'Pure-Python hardening cannot rotate tensor/vector/normal arrays; '
-                    'use 3D Slicer with SlicerDMRI: ' + str(pd_path))
+                    'Pure-Python hardening cannot transform active vector/normal arrays; '
+                    'use 3D Slicer (with SlicerDMRI for fiber bundles): ' + str(pd_path))
             is_lps = _is_lps_polydata(pd)
             if pd.GetNumberOfCells() == 0 and not is_lps:
                 with wma.io.atomic_output(out_name) as tmp:
@@ -341,7 +362,8 @@ def main():
                 if actual != expected:
                     raise RuntimeError('Prepared input filenames do not match the catalogue.')
             if _run_pure_python(inputs, transform_list, transform_cache, outdir,
-                                workers, split_output_dir, allow_fallback=auto_requested):
+                                workers, split_output_dir, allow_fallback=auto_requested,
+                                keep_tensors_unrotated=args.keep_tensors_unrotated):
                 actual = {Path(path).name for path in wma.io.list_vtk_files(str(outdir))}
                 if not expected.issubset(actual):
                     raise RuntimeError('Transformed files are missing in ' + str(outdir))
@@ -354,7 +376,8 @@ def main():
                 print('Transforms completed for %d files.' % len(inputs), flush=True)
                 return
         if slicer_path is None or not slicer_path.is_file():
-            raise RuntimeError('Slicer executable is required for non-linear transforms or tensor-bearing inputs.')
+            raise RuntimeError('Slicer executable is required for transforms that pure Python '
+                               'cannot read, or inputs with active vector/normal arrays.')
 
     print('Harden %d files with %d Slicer worker(s).' % (len(inputs), workers), flush=True)
     logs = Path(tempfile.mkdtemp(prefix='wma-harden-', dir=str(outdir)))
@@ -362,19 +385,29 @@ def main():
     run_prepare_via_gate = bool(args.prepare_command and not prepare_already_ran)
     status = logs / 'input.status' if run_prepare_via_gate else None
     xvfb_kw = {'no_xvfb': True} if args.no_xvfb else {}
+    if args.keep_tensors_unrotated:
+        xvfb_kw['keep_tensors_unrotated'] = True
     runs = [partial(_run_slicer, polydata, transform, args.inverse_transform, slicer_path, helper,
             outdir, index, count, logs/('worker_%04d.log' % task), split_output_dir,
             logs/('worker_%04d.json' % task) if args.profile else None, status, **xvfb_kw)
         for task, (polydata, transform, index, count) in enumerate(tasks)]
     started = time.perf_counter()
+    try:
+        if run_prepare_via_gate:
+            prepare_seconds = _run_prepared(runs, workers, args.prepare_command, status, inputdir, expected)
+        else:
+            Parallel(n_jobs=workers, prefer='threads')(delayed(run)() for run in runs)
+    except subprocess.CalledProcessError:
+        refused = _worker_refusal(logs)
+        if refused is None:
+            raise
+        raise RuntimeError(refused) from None
     if run_prepare_via_gate:
-        prepare_seconds = _run_prepared(runs, workers, args.prepare_command, status, inputdir, expected)
         if args.profile:
             (logs / 'preparation.json').write_text(json.dumps({
                 'prepare_s': prepare_seconds, 'combined_s': time.perf_counter() - started,
                 'command': args.prepare_command}, indent=2) + '\n')
     else:
-        Parallel(n_jobs=workers, prefer='threads')(delayed(run)() for run in runs)
         if args.profile and prepare_already_ran:
             (logs / 'preparation.json').write_text(json.dumps({
                 'prepare_s': prepare_seconds,

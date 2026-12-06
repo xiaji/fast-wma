@@ -66,6 +66,27 @@ def _prepare_native_modules():
     return fiber_logic, vtkSlicerTransformLogic()
 
 
+def _tensor_data_arrays(polydata):
+    # Same rule and message as whitematteranalysis.transform.tensor_data_arrays,
+    # kept here so a run without split does not import whitematteranalysis.
+    names = []
+    for data in (polydata.GetPointData(), polydata.GetCellData()):
+        if data is None:
+            continue
+        tensors = data.GetTensors()
+        if tensors is not None:
+            names.append(tensors.GetName() or '(active tensors)')
+        for idx in range(data.GetNumberOfArrays()):
+            arr = data.GetAbstractArray(idx)
+            if (arr is not None and isinstance(arr, vtk.vtkDataArray)
+                    and arr.GetNumberOfComponents() == 9 and arr is not tensors):
+                names.append(arr.GetName() or '(unnamed)')
+    return names
+
+
+_TENSOR_DATA_MESSAGE = ('{path} has tensor data ({names}). ' + '3D Slicer hardening moves the points but keeps tensor values as they are (measured with Slicer 5.10 and SlicerDMRI), and pure-Python hardening does not handle them, so the hardened file would have wrong tensors. Remove the tensor arrays first.')
+
+
 def _has_tensor_arrays(polydata):
     if polydata is None:
         return False
@@ -137,7 +158,8 @@ def split_polydata(polydata, polydata_path, split_output_dir):
 
 
 def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
-                     outdir, split_output_dir=None, require_tensor_free=False):
+                     outdir, split_output_dir=None, require_tensor_free=False,
+                     keep_tensors_unrotated=False):
     
     output_name = os.path.join(outdir, os.path.basename(polydata))
     
@@ -163,6 +185,10 @@ def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
     if not _timed('read', storage_node.ReadData, fiber_node):
         raise RuntimeError('Could not load polydata file: ' + polydata)
     data = fiber_node.GetPolyData()
+    if not keep_tensors_unrotated:
+        names = _tensor_data_arrays(data)
+        if names:
+            raise RuntimeError(_TENSOR_DATA_MESSAGE.format(path=polydata, names=', '.join(names)))
     if require_tensor_free and _has_tensor_arrays(data):
         raise RuntimeError(
             'Cannot harden polydata containing 9-component tensor/vector/normal arrays '
@@ -186,7 +212,7 @@ def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
                     raise RuntimeError('Could not save transformed polydata: ' + output_name)
         else:
             # Match Slicer's RAS output metadata while using the same fast,
-            # lossless writer as the split files. Tensor hardening stays native.
+            # lossless writer as the split files.
             space = vtk.vtkStringArray()
             space.SetName('SPACE')
             space.InsertNextValue('RAS')
@@ -238,6 +264,7 @@ def _build_arg_parser():
     parser.add_argument('--split-output-directory', default=None)
     parser.add_argument('--profile-output', default=None)
     parser.add_argument('--input-status', default=None)
+    parser.add_argument('--keep-tensors-unrotated', action='store_true')
 
     return parser
 
@@ -290,7 +317,8 @@ def main():
         for polydata in input_polydatas:
             harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
                              args.outdir, args.split_output_directory,
-                             require_tensor_free=not use_fiber_bundle)
+                             require_tensor_free=not use_fiber_bundle,
+                             keep_tensors_unrotated=args.keep_tensors_unrotated)
     finally:
         _remove_fiber_node(fiber_node)
         storage = transform_node.GetStorageNode()

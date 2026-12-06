@@ -251,7 +251,11 @@ def create_server(cfg, manager, policy):
 
     async def wma_inspect_tractogram(path: str, full_read: bool = False) -> Dict[str, Any]:
         """Report fiber/point counts, arrays and whether 3D Slicer is needed for a .vtp/.vtk
-        file. Reads only the header when it can; full_read=True also returns bounds_ras."""
+        file. has_tensor_data marks tensors (active tensors or 9-component arrays):
+        wma_harden_transform refuses such a file, as no engine rotates tensors, while
+        wma_parcellate_subject runs it with 3D Slicer (its outputs are hardened back to
+        subject space, where the input tensors are right). Reads only the header when it
+        can; full_read=True also returns bounds_ras."""
         return await in_thread(core.inspect_tractogram, policy, path, full_read)
 
     async def wma_parcellate_subject(
@@ -334,10 +338,12 @@ def create_server(cfg, manager, policy):
         and writes them under the same names to output_dir (wraps `wma harden`).
         transform is one file for all inputs (-t), or a directory whose *.tfm files pair
         with the inputs by sorted name (-ts; the reply lists the pairs). engine:
-        'pure_python' (linear, BSpline or a composite of them; no tensor arrays),
-        'slicer' (the server's 3D Slicer; also tensor data and other transforms), or
-        'auto' (pure Python if it reads every transform, else Slicer if the server has
-        it). split_output_dir also writes each file's left, right and commissural fibers
+        'pure_python' (linear, BSpline or a composite of them; no vector, normal or tensor
+        arrays), 'slicer' (the server's 3D Slicer; also other transforms, and active vector
+        and normal arrays), or 'auto' (pure Python if it reads every transform, else Slicer
+        if the server has it). A file with tensor data (active tensors or 9-component
+        arrays; has_tensor_data in wma_inspect_tractogram) fails the job with either engine:
+        neither rotates tensors. split_output_dir also writes each file's left, right and commissural fibers
         to tracts_left_hemisphere/, tracts_right_hemisphere/ and tracts_commissural/
         (needs the HemisphereLocation point array). inverse=True passes -i. Existing
         output files refuse the job unless skip_existing=True, which keeps them (each
