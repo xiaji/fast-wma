@@ -1595,7 +1595,7 @@ if MODE == 'straggle':
 if MODE == 'tensor':  # the real helper's refusal, as its traceback ends
     print('Traceback (most recent call last):', flush=True)
     print('RuntimeError: ' + polydata + ' has tensor data (tensor1). Remove the tensor '
-          'arrays first.', flush=True)
+          'arrays first, or pass --drop-tensors to leave them out of the outputs.', flush=True)
     sys.exit(1)
 if os.path.isfile(polydata):  # -ts: one file per worker, as the real helper
     files = [polydata]
@@ -1897,6 +1897,7 @@ class HardenJobTests(_TmpDirCase):
         # The MCP job never keeps tensors unrotated: that flag is only for wma org.
         for line in calls.read_text().splitlines():
             self.assertNotIn('--keep-tensors-unrotated', json.loads(line))
+        self.assertIn('drop_tensors=True', message)
 
     def test_shutdown_stops_the_slicer_workers(self):
         calls = self._slicer_manager('hang')
@@ -2013,8 +2014,24 @@ class HardenJobTests(_TmpDirCase):
         message = status['error']['message']
         self.assertIn('exited with code', message)
         self.assertIn('has tensor data (tensor1)', message)
-        self.assertIn('Remove the tensor arrays first', message)
+        self.assertIn('Remove the tensor arrays first, or pass drop_tensors=True', message)
         self.assertNotIn("engine='slicer'", message)
+
+    def test_drop_tensors_hardens_tensor_input_without_tensors(self):
+        _write_vtp(_polydata(tensor=True, active_tensor=True), self.inp / 'c.vtp')
+        submitted = self.mgr.submit(self._spec(drop_tensors=True))
+        self.assertTrue(submitted['drop_tensors'])
+        self.assertTrue(self.mgr.wait(submitted['job_id'], 120))
+        status = self.mgr.status(submitted['job_id'], tail_log_lines=200)
+        self.assertEqual(status['status'], 'succeeded', status.get('error'))
+        self.assertTrue(status['result']['drop_tensors'])
+        self.assertIn('--drop-tensors', _run_line(status))
+        out = wma.io.read_polydata(str(self.out / 'c.vtp'))
+        self.assertEqual(wma.transform.tensor_data_arrays(out), [])
+        self.assertIsNotNone(out.GetPointData().GetArray('FA1'))
+        self.assertEqual(out.GetNumberOfLines(), 3)
+        self.assertNotIn('--drop-tensors', jobs.JobManager._harden_command(
+            self.mgr, self._spec(skip_existing=True)))
 
     def test_shutdown_stops_a_running_harden_child(self):
         script = self.tmp / 'slow_harden.py'

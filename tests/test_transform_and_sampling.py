@@ -70,7 +70,35 @@ class TransformModuleTests(unittest.TestCase):
         self.assertTrue(wma.transform.has_tensor_data(pd))
         message = wma.transform.tensor_data_error('/d/a.vtp', pd)
         self.assertTrue(message.startswith('/d/a.vtp has tensor data (tensor1, cell9). '))
-        self.assertIn('Remove the tensor arrays first.', message)
+        self.assertIn('Remove the tensor arrays first, or pass --drop-tensors', message)
+
+    def test_drop_tensor_data_keeps_vectors_normals_and_scalars(self):
+        coords = [np.column_stack([np.arange(5, dtype=np.float64), np.zeros(5), np.zeros(5)])]
+        pd = _build_polydata(coords)
+        self.assertEqual(wma.transform.drop_tensor_data(pd), [])
+        def add(data, name, values, active=None):
+            arr = numpy_to_vtk(values, deep=True)
+            arr.SetName(name)
+            data.AddArray(arr)
+            if active:
+                getattr(data, active)(name)
+        point = pd.GetPointData()
+        add(point, 'FA', np.ones(5))
+        add(point, 'dirs', np.ones((5, 3)), 'SetActiveVectors')
+        add(point, 'nrm', np.ones((5, 3)), 'SetActiveNormals')
+        add(point, 'tensor1', np.zeros((5, 9)), 'SetActiveTensors')
+        add(point, 'tensor2', np.zeros((5, 9)))
+        add(pd.GetCellData(), 'cell9', np.zeros((1, 9)))
+        add(pd.GetCellData(), 'cluster', np.ones(1))
+        self.assertEqual(wma.transform.drop_tensor_data(pd), ['tensor1', 'tensor2', 'cell9'])
+        self.assertFalse(wma.transform.has_tensor_data(pd))
+        self.assertIsNone(point.GetTensors())
+        self.assertEqual(point.GetVectors().GetName(), 'dirs')
+        self.assertEqual(point.GetNormals().GetName(), 'nrm')
+        self.assertEqual(sorted(point.GetArrayName(i) for i in range(point.GetNumberOfArrays())),
+                         ['FA', 'dirs', 'nrm'])
+        self.assertEqual(pd.GetCellData().GetArrayName(0), 'cluster')
+        self.assertEqual(pd.GetCellData().GetNumberOfArrays(), 1)
 
     def test_has_tensor_arrays_detection(self):
         empty = vtk.vtkPolyData()

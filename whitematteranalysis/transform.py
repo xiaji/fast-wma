@@ -52,7 +52,27 @@ def has_tensor_data(polydata):
     return bool(tensor_data_arrays(polydata))
 
 
-TENSOR_DATA_MESSAGE = ('{path} has tensor data ({names}). ' + '3D Slicer hardening moves the points but keeps tensor values as they are (measured with Slicer 5.10 and SlicerDMRI), and pure-Python hardening does not handle them, so the hardened file would have wrong tensors. Remove the tensor arrays first.')
+TENSOR_DATA_MESSAGE = ('{path} has tensor data ({names}). ' + '3D Slicer hardening moves the points but keeps tensor values as they are (measured with Slicer 5.10 and SlicerDMRI), and pure-Python hardening does not handle them, so the hardened file would have wrong tensors. Remove the tensor arrays first, or pass --drop-tensors to leave them out of the outputs.')
+
+
+def drop_tensor_data(polydata):
+    """Remove the arrays ``tensor_data_arrays`` names, in place, and return their names."""
+    names = []
+    for data in (polydata.GetPointData(), polydata.GetCellData()):
+        if data is None:
+            continue
+        tensors = data.GetTensors()
+        removed = []
+        for idx in reversed(range(data.GetNumberOfArrays())):
+            arr = data.GetAbstractArray(idx)
+            if arr is not None and (arr is tensors or (
+                    isinstance(arr, vtk.vtkDataArray) and arr.GetNumberOfComponents() == 9)):
+                removed.insert(0, arr.GetName() or '(unnamed)')
+                data.RemoveArray(idx)
+        names.extend(removed)
+    if names:
+        polydata.Modified()
+    return names
 
 
 def tensor_data_error(path, polydata):

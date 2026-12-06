@@ -696,7 +696,8 @@ def inspect_transform(policy, path, case_id=None, slicer_configured=False):
     )
     if supported:
         result['job_outcome'] = ("pure-Python hardening (a file with active vector or normal "
-                                 "arrays needs engine='slicer'; one with tensor data is refused)")
+                                 "arrays needs engine='slicer'; one with tensor data is refused "
+                                 "unless drop_tensors=True)")
     elif slicer_configured:
         result['job_outcome'] = "hardened with the server's 3D Slicer (engine 'auto' or 'slicer')"
     else:

@@ -346,7 +346,7 @@ def _list_transform_dir(policy, transform_dir, names):
 
 def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=False, jobs=1,
                            skip_existing=False, engine='auto', split_output_dir=None,
-                           slicer_configured=False):
+                           slicer_configured=False, drop_tensors=False):
     """Check a ``wma_harden_transform`` request and return a normalized spec dict.
 
     ``transform`` is one file for every input (``wma harden -t``) or a directory
@@ -357,7 +357,8 @@ def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=Fal
     it reads every transform, else Slicer if the server has it. The inputs are
     not read here, so a file with active vector or normal arrays needs
     ``engine='slicer'``. A file with tensor data (active tensors or 9-component
-    arrays) fails the job with either engine: neither rotates tensors.
+    arrays) fails the job with either engine, as neither rotates tensors, unless
+    ``drop_tensors`` removes those arrays from the outputs (``--drop-tensors``).
     """
     from ..transform import read_itk_transform_ras
 
@@ -434,6 +435,7 @@ def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=Fal
         'skip_existing': bool(skip_existing),
         'engine': resolved_engine,
         'split_output_dir': str(split_root) if split_root is not None else None,
+        'drop_tensors': bool(drop_tensors),
         'warnings': warnings,
     }
 
@@ -769,7 +771,8 @@ class JobManager(object):
                 out.update(input_dir=spec['input_dir'], file_count=len(spec['files']),
                            transform=spec['transform'], inverse=spec['inverse'],
                            engine=spec.get('engine', 'pure_python'),
-                           split_output_dir=spec.get('split_output_dir'))
+                           split_output_dir=spec.get('split_output_dir'),
+                           drop_tensors=bool(spec.get('drop_tensors')))
                 if spec.get('transform_pairs'):
                     out['transform_pairs'] = spec['transform_pairs']
                 if spec.get('warnings'):
@@ -1193,6 +1196,8 @@ class JobManager(object):
             cmd.append('-i')
         if spec.get('split_output_dir'):
             cmd += ['--split-output-directory', spec['split_output_dir']]
+        if spec.get('drop_tensors'):
+            cmd.append('--drop-tensors')
         if spec.get('engine', 'pure_python') != 'slicer':
             return cmd + ['--pure-python', spec['input_dir'], spec['output_root']]
         from ..pipelines.org import resolve_slicer_executable
@@ -1256,7 +1261,7 @@ class JobManager(object):
             refused = next((line.strip() for line in reversed(job.log)
                             if 'has tensor data' in line), None)
             if refused is not None:
-                last = refused
+                last = refused.replace('pass --drop-tensors', 'pass drop_tensors=True')
             elif 'vector/normal' in last and spec.get('engine', 'pure_python') == 'pure_python':
                 last += (" (engine='slicer' transforms them" if self.slicer
                          else ' (they need a server with 3D Slicer')
@@ -1276,6 +1281,7 @@ class JobManager(object):
             'transform': spec['transform'],
             'inverse': spec['inverse'],
             'engine': spec.get('engine', 'pure_python'),
+            'drop_tensors': bool(spec.get('drop_tensors')),
             'file_count': len(spec['files']),
             'files': list(spec['files']),
             'marker_path': str(marker),

@@ -533,6 +533,84 @@ class HardenWorkerTests(unittest.TestCase):
             self.assertIn('--keep-tensors-unrotated', command)
             self.assertLess(command.index('--keep-tensors-unrotated'), command.index('--python-code'))
 
+    def test_drop_tensors_removes_tensor_data_before_hardening(self):
+        with tempfile.TemporaryDirectory(prefix='wma drop tensors ') as temporary:
+            root = Path(temporary)
+            tx = vtk.vtkTransform()
+            tx.Translate(2.0, -3.0, 4.0)
+            tfm = wma.io.write_transforms_to_itk_format([tx], str(root), ['lin'])[0]
+            src = root / 'in'
+            src.mkdir()
+            coords = [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]], [[10.0, 0.0, 0.0], [10.0, 5.0, 0.0]]]
+            wma.io.write_polydata(self._make_cluster_polydata(coords, [1.0, 2.0], tensors=True),
+                                  str(src / 'cluster_00001.vtp'))
+            wma.io.write_polydata(self._make_cluster_polydata([], [], tensors=True),
+                                  str(src / 'cluster_00002.vtp'))
+            self.assertTrue(wma.transform.has_tensor_data(
+                wma.io.read_polydata(str(src / 'cluster_00002.vtp'))))
+
+            # Pure Python, with split; the empty file is rewritten, not copied.
+            out, split = root / 'out', root / 'split'
+            stdout = io.StringIO()
+            with patch('sys.stdout', stdout), \
+                    patch('sys.argv', ['wm_harden_transform.py', str(src), str(out), 'none',
+                                       '-t', tfm, '-i', '--drop-tensors',
+                                       '--split-output-directory', str(split)]):
+                launcher.main()
+            self.assertIn('--drop-tensors', stdout.getvalue())
+            outputs = [out / 'cluster_00001.vtp', out / 'cluster_00002.vtp',
+                       split / 'tracts_left_hemisphere' / 'cluster_00001.vtp',
+                       split / 'tracts_right_hemisphere' / 'cluster_00001.vtp']
+            for path in outputs:
+                pd = wma.io.read_polydata(str(path))
+                self.assertEqual(wma.transform.tensor_data_arrays(pd), [], path)
+                self.assertIsNotNone(pd.GetPointData().GetArray('HemisphereLocation'), path)
+            hardened = wma.io.read_polydata(str(out / 'cluster_00001.vtp'))
+            np.testing.assert_allclose(vtk_to_numpy(hardened.GetPoints().GetData())[0],
+                                       [-10.0 - 2.0, 3.0, -4.0], atol=1e-5)
+
+            # Auto: tensors alone stay on pure Python; with active vectors too,
+            # the file goes to Slicer, which gets --drop-tensors.
+            fake_slicer = root / 'Slicer'
+            fake_slicer.write_text('#!/bin/sh\nexit 0\n')
+            calls = []
+
+            def fake_worker(polydata, transform, inverse, slicer_path, helper, outdir,
+                            partition, partitions, log, *args, **kwargs):
+                calls.append(kwargs)
+                for path in sorted(Path(polydata).glob('*.vtp'))[partition::partitions]:
+                    (outdir / path.name).write_bytes(b'hardened')
+                log.write_text('ok')
+
+            with patch.object(launcher.shutil, 'which', return_value=str(fake_slicer)), \
+                    patch.object(launcher, '_run_slicer', side_effect=fake_worker):
+                with patch('sys.argv', ['wm_harden_transform.py', str(src), str(root / 'out_auto'),
+                                        'auto', '-t', tfm, '-i', '--drop-tensors']):
+                    launcher.main()
+                self.assertEqual(calls, [])
+                src_vec = root / 'in_vec'
+                src_vec.mkdir()
+                wma.io.write_polydata(self._make_cluster_polydata(
+                    coords, [1.0, 2.0], tensors=True, vectors=True), str(src_vec / 'c.vtp'))
+                with patch('sys.argv', ['wm_harden_transform.py', str(src_vec), str(root / 'out_vec'),
+                                        'auto', '-t', tfm, '-i', '--drop-tensors']):
+                    launcher.main()
+            self.assertEqual(calls, [{'drop_tensors': True}])
+            self.assertEqual(wma.transform.tensor_data_arrays(
+                wma.io.read_polydata(str(root / 'out_auto' / 'cluster_00001.vtp'))), [])
+
+            with patch.object(launcher.subprocess, 'run') as run:
+                launcher._run_slicer(src, tfm, True, fake_slicer, 'helper.py', root, 0, 1,
+                                     root / 'log.txt', no_xvfb=True, drop_tensors=True)
+            command = run.call_args.args[0]
+            self.assertLess(command.index('--drop-tensors'), command.index('--python-code'))
+
+            with patch('sys.argv', ['wm_harden_transform.py', str(src), str(root / 'x'), 'none',
+                                    '-t', tfm, '--drop-tensors', '--keep-tensors-unrotated']), \
+                    patch('sys.stderr', io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    launcher.main()
+
     def test_pure_python_converts_space_lps_before_hardening(self):
         with tempfile.TemporaryDirectory(prefix='wma lps harden ') as temporary:
             root = Path(temporary)

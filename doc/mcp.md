@@ -184,10 +184,10 @@ Docker volume. Without that, it is lost with the container. `wma_doctor` shows
 | `wma_doctor` | read-only | Runtime report (same as `wma doctor --json`) plus an `mcp_server` block (number of allowed roots, pipeline cache size) |
 | `wma_detect_atlas` | read-only | Checks an atlas directory; returns its family (ORG, East-West, NABA), resolved paths and expected outputs |
 | `wma_list_tractograms` | read-only | Lists `.vtk` / `.vtp` files in a directory (optionally recursive) with the inferred `case_id` |
-| `wma_inspect_tractogram` | read-only | Fiber and point counts and data arrays of one file, and `has_tensor_data` (a harden job refuses such a file). Legacy `.vtk` is read from its header only; `full_read=True` loads the whole file |
+| `wma_inspect_tractogram` | read-only | Fiber and point counts and data arrays of one file, and `has_tensor_data` (a harden job refuses such a file unless `drop_tensors=True`). Legacy `.vtk` is read from its header only; `full_read=True` loads the whole file |
 | `wma_parcellate_subject` | queues work | Queues one subject's ORG parcellation into `<output_dir>/<case_id>`. Returns a `job_id`. `async_mode=False` waits up to `wait_timeout_s` (max 600 s) and sends a progress notification per stage |
 | `wma_parcellate_batch` | queues work | Queues several subjects as one job (wraps `ORGParcellationPipeline.run_batch()`; the atlas loads once). Inputs are `input_dir` or `input_files`; each subject goes to `<output_dir>/<case_id>`, plus `<output_dir>/batch_qc_summary.json`. Options `continue_on_error` and `skip_existing`. Returns a `job_id`; `async_mode=False` waits, as for one subject, with a progress notification per subject stage |
-| `wma_harden_transform` | queues work | Queues a job that applies an ITK transform to every `.vtk` / `.vtp` file in `input_dir` and writes the results under the same names to `output_dir` (wraps `wma harden`). `transform` is one file (`-t`) or a directory of per-subject `.tfm` files (`-ts`). `engine` is `auto`, `pure_python` or `slicer` (the server's 3D Slicer). `split_output_dir` also writes the left, right and commissural fibers of each file. `inverse=True` passes `-i`. `async_mode=False` waits, as for one subject |
+| `wma_harden_transform` | queues work | Queues a job that applies an ITK transform to every `.vtk` / `.vtp` file in `input_dir` and writes the results under the same names to `output_dir` (wraps `wma harden`). `transform` is one file (`-t`) or a directory of per-subject `.tfm` files (`-ts`). `engine` is `auto`, `pure_python` or `slicer` (the server's 3D Slicer). `split_output_dir` also writes the left, right and commissural fibers of each file. `drop_tensors=True` removes tensor data before hardening (else such files fail the job). `inverse=True` passes `-i`. `async_mode=False` waits, as for one subject |
 | `wma_job_status` | read-only | Status, current stage (`stage`, `stage_index` of `stage_count`, `stage_elapsed_s`), per-stage times, log tail and, when finished, the result of one job (a subject's QC summary, a batch's counts, or the hardened files) |
 | `wma_wait_job` | read-only | Waits up to `wait_timeout_s` (max 600 s) for any job, also one submitted with `async_mode=True`, and returns its status. While it waits it sends a progress notification per stage. A timeout leaves the job running |
 | `wma_list_jobs` | read-only | Queued, running and recent jobs of this server process |
@@ -249,13 +249,18 @@ are checked against the allowed roots and fixed at submit time.
     `engine='slicer'` for them. `slicer_required_for_arrays` in
     `wma_inspect_tractogram` is true for vector, normal and tensor arrays.
   - Tensor data (active tensors, or any 9-component array in point or cell data)
-    fails the job with every engine, with an error that names the arrays. Slicer
-    keeps tensor values as they are, and pure Python does not handle them, so the
-    output would have wrong tensors. `wma_inspect_tractogram` reports such a file
+    fails the job with every engine, with an error that names the arrays, unless
+    `drop_tensors=True` (below). Slicer keeps tensor values as they are, and pure
+    Python does not handle them, so the output would have wrong tensors. `wma_inspect_tractogram` reports such a file
     with `has_tensor_data`. `wma_parcellate_subject` still runs files with tensor
     data (with the server's Slicer): it hardens its outputs back to subject space,
     where the input tensors are right.
   - The submit reply and the result give the chosen `engine`.
+- `drop_tensors=True` (`--drop-tensors`) removes the tensor data (active tensors
+  and 9-component arrays) from each file before hardening, so the outputs, and
+  the split files, have no tensors. Other arrays are kept; active vectors and
+  normals still need `engine='slicer'`. Use it when only the fibers and scalar
+  arrays matter. The submit reply and the result give `drop_tensors`.
 - `jobs` is the number of threads (`pure_python`) or Slicer processes (`slicer`).
   With one transform file, each Slicer process takes every `jobs`-th file.
 - `split_output_dir` (`--split-output-directory`) also writes each hardened file
@@ -643,7 +648,8 @@ installed) on Ubuntu 22.04 without `DISPLAY`, so it started Slicer under
   of A (error 1e-7). The active tensors and the plain 9-component array were not
   changed at all. So `wm_harden_transform.py` and `wma_harden_transform` now
   refuse tensor data with both engines; ORG passes `--keep-tensors-unrotated`,
-  as its outputs return to subject space.
+  as its outputs return to subject space. `--drop-tensors` (`drop_tensors=True`)
+  removes the tensor arrays first, so such files can still be hardened.
 - With split, the first run failed: the Slicer helper imported joblib, which
   Slicer's own Python does not have (the macOS Slicer of the earlier check had it
   installed). The split no longer imports joblib; it uses the numpy, scipy and
@@ -679,7 +685,8 @@ Open items, in planned order:
 - Not done: rotating tensors. Neither engine rotates them (Slicer 5.10.0 with
   SlicerDMRI keeps their values; see the
   [Linux check](#hardening-with-3d-slicer-on-linux)), so a harden job refuses tensor
-  data. To harden such a file now, remove its tensor arrays first.
+  data by default. To harden such a file now, pass `drop_tensors=True`: the outputs then have
+  no tensors.
 - Not tested: a BSpline or composite transform with the Slicer engine, and a
   per-subject transform directory (`-ts`) with Slicer on Linux. The tests in CI
   use a stand-in for Slicer.
