@@ -33,6 +33,7 @@ _INSTRUCTIONS = (
     'server-side and must lie inside the allowed roots. Typical flow: wma_doctor, '
     'wma_detect_atlas, wma_list_tractograms, wma_inspect_tractogram, then '
     'wma_parcellate_subject (async) and wma_job_status / wma_read_qc. '
+    'wma_wait_job waits for any job and sends MCP progress per stage while it waits. '
     'wma_parcellate_batch runs several subjects in one job with the atlas loaded once; '
     'wma_harden_transform applies an ITK transform to a directory of tractograms. '
     'wma_cancel_job cancels a queued job; wma_clear_pipeline_cache frees the GPU '
@@ -197,8 +198,9 @@ def transport_security(cfg):
 
 
 def create_server(cfg, manager, policy):
-    """Build the FastMCP instance with its 15 tools (§4, plus cancel, cache clear, three
-    read-only helpers, batch parcellation and pure-Python transform hardening)."""
+    """Build the FastMCP instance with its 16 tools (§4, plus cancel, cache clear, three
+    read-only helpers, batch parcellation, pure-Python transform hardening and a
+    wait with progress)."""
     import anyio
     from mcp.server.fastmcp import Context, FastMCP
     from mcp.types import ToolAnnotations
@@ -279,7 +281,7 @@ def create_server(cfg, manager, policy):
         submitted = manager.submit(spec)
         if async_mode:
             return submitted
-        return await wait_for(submitted['job_id'], 'subject', wait_timeout_s, ctx)
+        return await wait_for(submitted['job_id'], wait_timeout_s, ctx, since=0)
 
     async def wma_parcellate_batch(
             output_dir: str, atlas_dir: str, input_dir: Optional[str] = None,
@@ -291,17 +293,22 @@ def create_server(cfg, manager, policy):
             outlier_sigma: float = 20.0, gpu: Optional[bool] = None,
             gpu_float32: Optional[bool] = None, gpu_devices: Optional[str] = None,
             nonrigid_analytic_grad: Optional[bool] = None, continue_on_error: bool = False,
-            skip_existing: bool = False) -> Dict[str, Any]:
+            skip_existing: bool = False, async_mode: bool = True,
+            wait_timeout_s: float = 50.0, ctx: Context = None) -> Dict[str, Any]:
         """Queue an ORG parcellation of several subjects as one job (wraps
         ORGParcellationPipeline.run_batch: the atlas loads once). Give input_dir (its
         .vtp/.vtk files, sorted by name; case_id = file stem) or input_files. Each subject
         goes to <output_dir>/<case_id>; the job also writes
         <output_dir>/batch_qc_summary.json. transform: one file for all subjects, or a
-        directory with itk_txform_<case_id>.tfm or <case_id>.tfm. Returns a job_id at once;
+        directory with itk_txform_<case_id>.tfm or <case_id>.tfm. Returns a job_id;
         wma_job_status shows the subject in progress (subject_index of subject_count) and
-        its stage. continue_on_error=True runs the other subjects after a failure; the job
-        then ends 'failed' with the counts in its result. skip_existing=True skips subjects
-        whose output is complete; without it, existing non-empty outputs refuse the job."""
+        its stage, and wma_wait_job waits with progress. With async_mode=False, waits up to
+        wait_timeout_s (max 600) with a progress notification per subject stage, and
+        returns the job status. continue_on_error=True runs the other subjects after a
+        failure; the job then ends 'failed' with the counts in its result.
+        skip_existing=True skips subjects whose output is complete; without it, existing
+        non-empty outputs refuse the job."""
+        check_wait(wait_timeout_s)
         spec = await in_thread(
             jobs_mod.prepare_batch_request, policy, output_dir, atlas_dir,
             input_dir=input_dir, input_files=input_files, atlas_family=atlas_family,
@@ -311,7 +318,10 @@ def create_server(cfg, manager, policy):
             outlier_sigma=outlier_sigma, gpu=gpu, gpu_float32=gpu_float32,
             gpu_devices=gpu_devices, nonrigid_analytic_grad=nonrigid_analytic_grad,
             continue_on_error=continue_on_error, skip_existing=skip_existing)
-        return manager.submit(spec)
+        submitted = manager.submit(spec)
+        if async_mode:
+            return submitted
+        return await wait_for(submitted['job_id'], wait_timeout_s, ctx, since=0)
 
     async def wma_harden_transform(
             input_dir: str, output_dir: str, transform: str, inverse: bool = False,
@@ -332,35 +342,51 @@ def create_server(cfg, manager, policy):
         submitted = manager.submit(spec)
         if async_mode:
             return submitted
-        return await wait_for(submitted['job_id'], 'harden', wait_timeout_s, ctx)
+        return await wait_for(submitted['job_id'], wait_timeout_s, ctx, since=0)
 
     def check_wait(wait_timeout_s):
         if not 0 <= wait_timeout_s <= jobs_mod.WAIT_TIMEOUT_MAX_S:
             raise ValueError(f'wait_timeout_s must be between 0 and '
                              f'{jobs_mod.WAIT_TIMEOUT_MAX_S}, got {wait_timeout_s}')
 
-    async def wait_for(job_id, kind, wait_timeout_s, ctx):
-        """Wait for a job (async_mode=False), sending a progress notification per stage."""
-        stages = jobs_mod.job_stages(kind)
-        sent = 0
+    async def wait_for(job_id, wait_timeout_s, ctx, since=None):
+        """Wait for a job, sending a progress notification per stage it enters.
+
+        ``since=0`` (a job submitted by this call) replays every stage from the start;
+        ``since=None`` (wma_wait_job) starts at the job's current stage. Waiting only
+        polls: a timeout or a cancelled call leaves the job running.
+        """
+        cursor = since
 
         async def report_new_stages():
-            # Replay every stage entered since the last poll, so a fast stage is
-            # not skipped; progress only increases (one notification per stage).
-            nonlocal sent
-            names = manager.stage_names(job_id)
-            for name in names[sent:]:
-                if ctx is not None and name in stages:
-                    await ctx.report_progress(progress=stages.index(name) + 1,
-                                              total=len(stages), message=name)
-            sent = len(names)
+            # Send every event since the last poll, so a fast stage is not skipped;
+            # progress only increases (the manager keeps the events increasing).
+            nonlocal cursor
+            events, cursor = manager.progress_events(job_id, cursor)
+            for progress, total, message in events:
+                if ctx is not None:
+                    await ctx.report_progress(progress=progress, total=total, message=message)
 
+        if since is None and manager.is_done(job_id):  # wma_wait_job on an ended job
+            return manager.status(job_id, include_tracts=False)
         deadline = anyio.current_time() + wait_timeout_s
         while not manager.is_done(job_id) and anyio.current_time() < deadline:
             await report_new_stages()
             await anyio.sleep(min(SYNC_POLL_S, max(deadline - anyio.current_time(), 0)))
         await report_new_stages()
         return manager.status(job_id, include_tracts=False)
+
+    async def wma_wait_job(job_id: str, wait_timeout_s: float = 50.0,
+                           ctx: Context = None) -> Dict[str, Any]:
+        """Wait up to wait_timeout_s (max 600) for a queued or running job of any kind
+        (also one submitted with async_mode=True), then return its status, as
+        wma_job_status does. While it waits it sends an MCP progress notification per
+        stage, if the client asked for progress: first the stage the job is in, then
+        each new one. A batch counts 1 + 5 x subjects steps, with messages like
+        'sub-02 (2/5): registration'. A timeout leaves the job running: call again."""
+        check_wait(wait_timeout_s)
+        manager.status(job_id, tail_log_lines=0)  # unknown job_id: KeyError now
+        return await wait_for(job_id, wait_timeout_s, ctx)
 
     async def wma_job_status(job_id: str, include_tracts: bool = False,
                              tail_log_lines: int = 40) -> Dict[str, Any]:
@@ -420,7 +446,7 @@ def create_server(cfg, manager, policy):
                                low_retention_fraction, slow_factor, max_subjects)
 
     for fn in (wma_doctor, wma_detect_atlas, wma_list_tractograms, wma_inspect_tractogram,
-               wma_job_status, wma_list_jobs, wma_read_qc, wma_list_atlas_tracts,
+               wma_job_status, wma_wait_job, wma_list_jobs, wma_read_qc, wma_list_atlas_tracts,
                wma_inspect_transform, wma_compare_qc):
         server.add_tool(fn, annotations=read_only)
     for fn in (wma_parcellate_subject, wma_parcellate_batch, wma_harden_transform):

@@ -3,7 +3,7 @@
 `wma mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server.
 AI clients (Claude Desktop, Claude Code, Cursor and others) can then inspect
 tractograms and atlases, queue ORG parcellations and transform hardening, and read
-QC results through 15 tools. The server is an optional extra: without it, the `wma` CLI and the
+QC results through 16 tools. The server is an optional extra: without it, the `wma` CLI and the
 Python SDK are unchanged.
 
 ## Install
@@ -186,9 +186,10 @@ Docker volume. Without that, it is lost with the container. `wma_doctor` shows
 | `wma_list_tractograms` | read-only | Lists `.vtk` / `.vtp` files in a directory (optionally recursive) with the inferred `case_id` |
 | `wma_inspect_tractogram` | read-only | Fiber and point counts and data arrays of one file. Legacy `.vtk` is read from its header only; `full_read=True` loads the whole file |
 | `wma_parcellate_subject` | queues work | Queues one subject's ORG parcellation into `<output_dir>/<case_id>`. Returns a `job_id`. `async_mode=False` waits up to `wait_timeout_s` (max 600 s) and sends a progress notification per stage |
-| `wma_parcellate_batch` | queues work | Queues several subjects as one job (wraps `ORGParcellationPipeline.run_batch()`; the atlas loads once). Inputs are `input_dir` or `input_files`; each subject goes to `<output_dir>/<case_id>`, plus `<output_dir>/batch_qc_summary.json`. Options `continue_on_error` and `skip_existing`. Returns a `job_id` at once |
+| `wma_parcellate_batch` | queues work | Queues several subjects as one job (wraps `ORGParcellationPipeline.run_batch()`; the atlas loads once). Inputs are `input_dir` or `input_files`; each subject goes to `<output_dir>/<case_id>`, plus `<output_dir>/batch_qc_summary.json`. Options `continue_on_error` and `skip_existing`. Returns a `job_id`; `async_mode=False` waits, as for one subject, with a progress notification per subject stage |
 | `wma_harden_transform` | queues work | Queues a job that applies one ITK transform to every `.vtk` / `.vtp` file in `input_dir` and writes the results under the same names to `output_dir` (wraps `wma harden --pure-python`, no 3D Slicer). `inverse=True` passes `-i`. `async_mode=False` waits, as for one subject |
 | `wma_job_status` | read-only | Status, current stage (`stage`, `stage_index` of `stage_count`, `stage_elapsed_s`), per-stage times, log tail and, when finished, the result of one job (a subject's QC summary, a batch's counts, or the hardened files) |
+| `wma_wait_job` | read-only | Waits up to `wait_timeout_s` (max 600 s) for any job, also one submitted with `async_mode=True`, and returns its status. While it waits it sends a progress notification per stage. A timeout leaves the job running |
 | `wma_list_jobs` | read-only | Queued, running and recent jobs of this server process |
 | `wma_read_qc` | read-only | Reads a subject `qc_summary.json` or a `batch_qc_summary.json` (file or its directory), with tract filters |
 | `wma_list_atlas_tracts` | read-only | Lists the tract files a parcellation writes (`T_AF_left.vtp` and so on), per hemisphere folder. Each name is also the tract key in `qc_summary.json`. Without `atlas_dir`, the names come from the built-in list of the family (ORG 74, East-West 76, NABA 78). With `atlas_dir`, they come from the atlas itself, with extra `T_*.mrml` tracts and cluster counts |
@@ -275,12 +276,22 @@ are checked against the allowed roots and fixed at submit time.
   to the job log. The job succeeds only if the script exits 0, every output file
   exists, and `transform_complete.log` was written. On shutdown, the server stops a
   running harden subprocess.
-- Progress notifications: with `async_mode=False`, `wma_parcellate_subject` sends one
-  MCP progress notification per stage (`progress` 1–6, `total` 6, `message` the
-  stage name), if the client sent a progress token with the call. The server checks
-  every 0.5 s and sends any stage it missed, in order. With the default
-  `async_mode=True` the call returns at once, and MCP has no request left to attach
-  progress to: poll `wma_job_status`.
+- Progress notifications: MCP ties a progress notification to an open request that
+  carries a progress token. The server sends them while a call waits for a job:
+  - `async_mode=False` on `wma_parcellate_subject`, `wma_parcellate_batch` or
+    `wma_harden_transform`: one notification per stage, from the first stage on.
+  - `wma_wait_job(job_id)`, for a job submitted with the default `async_mode=True`
+    (or by another client): first the stage the job is in now, then each new stage.
+    A job that already ended returns its status at once, with no notification. A
+    queued job sends nothing until it starts.
+  - The server checks every 0.5 s and sends any stage it missed, in order, so
+    `progress` only increases. A wait ends at `wait_timeout_s` (max 600 s); the job
+    goes on, and another `wma_wait_job` call continues the progress.
+  - Values: a subject job counts `progress` 1–6 of `total` 6, with the stage name as
+    `message`. A batch job counts `prepare` as 1, then 5 steps per subject, so
+    `total` is 1 + 5 × subjects, and `message` is like `sub-02 (2/5): registration`.
+    A subject that `skip_existing` skips has no stages, so `progress` jumps past it
+    and can end below `total`. A harden job counts 1 of 1.
 - In the Python SDK, `ORGParcellationPipeline.run(..., progress=fn)` calls `fn(stage)`
   for stages 2–6 (`whitematteranalysis.pipelines.org.PIPELINE_STAGES`). An exception
   in `fn` is printed and does not stop the run. `run_batch(..., progress=fn)` calls
@@ -556,9 +567,6 @@ echoes them; they are starting values, not validated limits:
 
 Open items, in planned order:
 
-- Progress notifications for jobs submitted with `async_mode=True`, and for batch
-  jobs, which are always async. MCP ties a progress notification to an open request,
-  so these jobs can only be polled.
 - `wma_harden_transform` with 3D Slicer (`wma harden` without `--pure-python`) for
   transforms and tensor data that pure Python cannot handle, and with a
   per-subject transform directory (`-ts`). Splitting by hemisphere
