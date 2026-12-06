@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 _WMA = None
-_SEPARATION = None
+_HEMISPHERE = None
 _TIMINGS = {}
 _PROFILE_OUTPUT = None
 _FILE_COUNT = 0
@@ -37,16 +37,17 @@ def _timed(name, function, *args):
 
 
 def _prepare_split_modules():
-    global _WMA, _SEPARATION
+    # Slicer's own Python has numpy and vtk but often not joblib: import only
+    # modules that need no more (not the wm_separate_clusters_by_hemisphere script).
+    global _WMA, _HEMISPHERE
     if _WMA is None:
         repo_root = str(Path(__file__).resolve().parents[1])
-        for path in (repo_root, str(Path(__file__).resolve().parent)):
-            if path not in sys.path:
-                sys.path.insert(0, path)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
         import whitematteranalysis as wma
-        import wm_separate_clusters_by_hemisphere as separation
-        _WMA, _SEPARATION = wma, separation
-    return _WMA, _SEPARATION
+        from whitematteranalysis import _hemisphere
+        _WMA, _HEMISPHERE = wma, _hemisphere
+    return _WMA, _HEMISPHERE
 
 
 def _prepare_native_modules():
@@ -124,13 +125,15 @@ def _atomic_output(filename):
 
 
 def split_polydata(polydata, polydata_path, split_output_dir):
-    _, separation = _prepare_split_modules()
-    found, labels = separation.read_mask_location_from_vtk(polydata)
-    if not found:
+    _, hemisphere = _prepare_split_modules()
+    found, labels = hemisphere.read_mask_location_from_vtk(polydata)
+    # An empty .vtk file has no point arrays at all (the legacy writer drops empty
+    # ones): it splits into three empty files.
+    if not found and polydata.GetNumberOfLines() > 0:
         raise RuntimeError('HemisphereLocation is missing from transformed file: ' + str(polydata_path))
     if (labels == 0).sum() > 1:
         raise RuntimeError('Hemisphere labels are incomplete: ' + str(polydata_path))
-    separation.split_polydata(polydata, labels, os.path.basename(polydata_path), split_output_dir)
+    hemisphere.split_polydata(polydata, labels, os.path.basename(polydata_path), split_output_dir)
 
 
 def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,

@@ -238,8 +238,11 @@ are checked against the allowed roots and fixed at submit time.
   - `pure_python`: linear, BSpline, or a composite of them. Another transform
     refuses the request; `wma_inspect_transform` tells you this in advance. A file
     with tensor arrays fails the job: pure Python cannot rotate tensors.
-  - `slicer`: the server's 3D Slicer (`--slicer`). Use it for tensor data and for
-    other transforms. Without a server Slicer the request is refused.
+  - `slicer`: the server's 3D Slicer (`--slicer`). Use it for other transforms,
+    and for files with tensor arrays. Without a server Slicer the request is
+    refused. Slicer moves the points and keeps the arrays, but in the check below
+    it did not rotate the tensors: their values stayed as in the input (see
+    [Hardening with 3D Slicer on Linux](#hardening-with-3d-slicer-on-linux)).
   - `auto` (default): `pure_python` if it reads every transform, else `slicer` if
     the server has it, else the request is refused. The inputs are not read at
     submit time, so `auto` does not find tensor arrays: use `engine='slicer'` for
@@ -250,7 +253,11 @@ are checked against the allowed roots and fixed at submit time.
 - `split_output_dir` (`--split-output-directory`) also writes each hardened file
   as three files, one per folder: `tracts_left_hemisphere`, `tracts_right_hemisphere`
   and `tracts_commissural`. The inputs need the `HemisphereLocation` point array.
-  Without it the job fails after it wrote the hardened files; a new request then
+  An input with no fibers is split into three empty files: a `.vtk` file keeps no
+  empty arrays, so it needs none. With the Slicer engine, the split runs in
+  Slicer's own Python. It needs no joblib there: it uses the numpy, scipy and VTK
+  that Slicer ships.
+  Without the array the job fails after it wrote the hardened files; a new request then
   needs `skip_existing=True`. `split_output_dir` must differ from `input_dir`; it
   can be `output_dir`. The job reserves it as well.
 - `output_dir` must differ from `input_dir`. If any output file already exists, also
@@ -600,6 +607,34 @@ commit `644dde2` (`ghcr.io/xiaji/fast-wma:cu124-644dde2`, amd64 manifest
 - Peak GPU memory of the server process was 686 MiB, and SIGTERM gave a clean
   shutdown.
 
+### Hardening with 3D Slicer on Linux
+
+On 2026-12-06 `wm_harden_transform.py` ran with 3D Slicer 5.10.0 (SlicerDMRI
+installed) on Ubuntu 22.04 without `DISPLAY`, so it started Slicer under
+`xvfb-run`. Two Slicer workers each time. The same inputs were hardened with
+`--pure-python` and compared:
+
+- Inputs: three clusters and an empty one, as `.vtk` and as `.vtp`, with
+  `HemisphereLocation` and `FA` point arrays. An affine ITK transform, forward
+  and inverse, with and without `--split-output-directory`.
+- In every case the points, lines and point arrays were the same as with pure
+  Python (largest point difference 0 mm; the transform moved points by up to
+  27.8 mm). No temporary files were left.
+- Two of these runs went through `wma_harden_transform` (`engine='slicer'`,
+  with split, `.vtk` and `.vtp`) over stdio, on a server started with
+  `--slicer`. Both jobs succeeded with the same files.
+- Tensor data (a 9-component `tensor1` array, active as tensors), with a rigid
+  transform and split: Slicer loaded it as a fiber bundle (backend
+  `slicer_fiber_bundle`). The points were right to 2e-6 mm, but in every output
+  file, `.vtk` (written by Slicer) and `.vtp`, with and without split, the tensor
+  values were the same as in the input: they were not rotated with the points.
+- With split, the first run failed: the Slicer helper imported joblib, which
+  Slicer's own Python does not have (the macOS Slicer of the earlier check had it
+  installed). The split no longer imports joblib; it uses the numpy, scipy and
+  VTK that Slicer ships.
+- An earlier check with 3D Slicer 5.12.4 on macOS also ran a per-subject
+  transform directory (`-ts`); its points matched pure Python as well.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -625,10 +660,13 @@ echoes them; they are starting values, not validated limits:
 
 Open items, in planned order:
 
-- Not tested: `wma_harden_transform` with the Slicer engine on tensor data
-  (SlicerDMRI), and under `xvfb-run` on Linux. It ran with 3D Slicer on macOS:
-  affine transforms, both directions, one file and a per-subject directory, with
-  split; the points matched pure Python. The tests in CI use a stand-in for Slicer.
+- Open: the Slicer engine does not rotate tensor arrays. In the
+  [Linux check](#hardening-with-3d-slicer-on-linux) (Slicer 5.10.0, SlicerDMRI), the
+  points moved and the tensor values stayed as in the input. Decide whether a job
+  with tensor data should rotate them, or refuse, or warn.
+- Not tested: a BSpline or composite transform with the Slicer engine, and a
+  per-subject transform directory (`-ts`) with Slicer on Linux. The tests in CI
+  use a stand-in for Slicer.
 - Not tested: the GPU image under Docker with the NVIDIA Container Toolkit. The GPU
   image ran under udocker and Apptainer; the Docker check in CI uses the CPU image.
 - Not planned: OAuth or multi-user access, and Slurm or Kubernetes scheduling.
