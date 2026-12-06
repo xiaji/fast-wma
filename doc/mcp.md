@@ -246,7 +246,8 @@ are checked against the allowed roots and fixed at submit time.
   - `auto` (default): `pure_python` if it reads every transform, else `slicer` if
     the server has it, else the request is refused. The inputs are not read at
     submit time, so `auto` does not find vector or normal arrays: use
-    `engine='slicer'` for them.
+    `engine='slicer'` for them. `slicer_required_for_arrays` in
+    `wma_inspect_tractogram` is true for vector, normal and tensor arrays.
   - Tensor data (active tensors, or any 9-component array in point or cell data)
     fails the job with every engine, with an error that names the arrays. Slicer
     keeps tensor values as they are, and pure Python does not handle them, so the

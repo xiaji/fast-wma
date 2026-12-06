@@ -248,7 +248,7 @@ class InspectTractogramTests(_TmpDirCase):
                 self.assertEqual(full['inspection_mode'], 'full')
                 self.assertEqual(head['has_tensor_arrays'], name != 'scalar')
                 self.assertEqual(head['has_tensor_data'], 'tensor' in name)
-                self.assertEqual(head['slicer_required_for_arrays'], name == 'vectors')
+                self.assertEqual(head['slicer_required_for_arrays'], name != 'scalar')
                 for key in ('has_tensor_arrays', 'has_tensor_data', 'slicer_required_for_arrays'):
                     self.assertEqual(full[key], head[key], key)
                 for key in ('num_fibers', 'num_points', 'point_arrays', 'cell_arrays',
@@ -301,7 +301,7 @@ class InspectTractogramTests(_TmpDirCase):
                     self.assertIsNone(head['bounds_ras'])
                     self.assertEqual(head['has_tensor_arrays'], name != 'scalar')
                     self.assertEqual(head['has_tensor_data'], 'tensor' in name)
-                    self.assertEqual(head['slicer_required_for_arrays'], name == 'vectors')
+                    self.assertEqual(head['slicer_required_for_arrays'], name != 'scalar')
                     for key in ('has_tensor_arrays', 'has_tensor_data', 'slicer_required_for_arrays'):
                         self.assertEqual(full[key], head[key], key)
                     self.assertEqual((head['num_fibers'], head['num_points']), (3, 15))

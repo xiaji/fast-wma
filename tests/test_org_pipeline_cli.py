@@ -648,6 +648,12 @@ class ORGPipelineCLITests(unittest.TestCase):
                         patch.object(sys, 'argv', argv):
                     with self.assertRaisesRegex(RuntimeError, r'cluster_00001\.vtp has tensor data \(tensors\)'):
                         helper.main()
+                # wma org keeps tensors unrotated, but stock Slicer (model node)
+                # cannot carry them: the SlicerDMRI guard still refuses.
+                with patch.object(builtins, '__import__', side_effect=mocked_import), \
+                        patch.object(sys, 'argv', argv + ['--keep-tensors-unrotated']):
+                    with self.assertRaisesRegex(RuntimeError, 'SlicerDMRI'):
+                        helper.main()
             self.assertEqual(scene.GetNumberOfNodes(), 0)
 
     def test_org_slicer_hardening_keeps_tensors_unrotated(self):

@@ -520,10 +520,9 @@ def inspect_tractogram(policy, path, full_read=False):
             has_tensor_arrays=has_tensor,
             has_tensor_data=tensor_data,
         )
-    # Slicer transforms active vectors and normals; tensor data is refused by
-    # every harden engine (see has_tensor_data), so Slicer does not help there.
-    result['slicer_required_for_arrays'] = bool(
-        result['has_tensor_arrays'] and not result['has_tensor_data'])
+    # Slicer is needed for active vectors/normals, and by wma org for tensor
+    # data too; wma harden refuses tensor data with any engine (has_tensor_data).
+    result['slicer_required_for_arrays'] = result['has_tensor_arrays']
     return result
 
 

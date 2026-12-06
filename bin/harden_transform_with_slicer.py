@@ -212,7 +212,7 @@ def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
                     raise RuntimeError('Could not save transformed polydata: ' + output_name)
         else:
             # Match Slicer's RAS output metadata while using the same fast,
-            # lossless writer as the split files. Tensor hardening stays native.
+            # lossless writer as the split files.
             space = vtk.vtkStringArray()
             space.SetName('SPACE')
             space.InsertNextValue('RAS')

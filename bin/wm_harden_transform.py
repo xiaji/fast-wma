@@ -103,6 +103,15 @@ def _run_slicer(polydata, transform, inverse, slicer_path, helper, outdir, parti
                        env=environment)
 
 
+def _worker_refusal(logs):
+    """The helper's tensor-data refusal from a failed Slicer worker's log, if any."""
+    for log in sorted(Path(logs).glob('worker_*.log')):
+        for line in reversed(log.read_text(errors='replace').splitlines()):
+            if 'has tensor data' in line:
+                return line.split('RuntimeError: ', 1)[-1].strip()
+    return None
+
+
 def _publish_status(path, value):
     temporary = path.with_suffix('.tmp')
     temporary.write_text(value)
@@ -383,14 +392,22 @@ def main():
             logs/('worker_%04d.json' % task) if args.profile else None, status, **xvfb_kw)
         for task, (polydata, transform, index, count) in enumerate(tasks)]
     started = time.perf_counter()
+    try:
+        if run_prepare_via_gate:
+            prepare_seconds = _run_prepared(runs, workers, args.prepare_command, status, inputdir, expected)
+        else:
+            Parallel(n_jobs=workers, prefer='threads')(delayed(run)() for run in runs)
+    except subprocess.CalledProcessError:
+        refused = _worker_refusal(logs)
+        if refused is None:
+            raise
+        raise RuntimeError(refused) from None
     if run_prepare_via_gate:
-        prepare_seconds = _run_prepared(runs, workers, args.prepare_command, status, inputdir, expected)
         if args.profile:
             (logs / 'preparation.json').write_text(json.dumps({
                 'prepare_s': prepare_seconds, 'combined_s': time.perf_counter() - started,
                 'command': args.prepare_command}, indent=2) + '\n')
     else:
-        Parallel(n_jobs=workers, prefer='threads')(delayed(run)() for run in runs)
         if args.profile and prepare_already_ran:
             (logs / 'preparation.json').write_text(json.dumps({
                 'prepare_s': prepare_seconds,

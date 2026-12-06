@@ -509,6 +509,21 @@ class HardenWorkerTests(unittest.TestCase):
             self.assertEqual(calls, [{'keep_tensors_unrotated': True}])
             self.assertTrue((root / 'out_kept' / 'cluster_00001.vtp').is_file())
 
+            # A worker that the helper refuses: the launcher raises the helper's text.
+            def refusing_worker(polydata, transform, inverse, slicer_path, helper, outdir,
+                                partition, partitions, log, *args, **kwargs):
+                log.write_text('Traceback (most recent call last):\n'
+                               'RuntimeError: c.vtp has tensor data (tensors). Remove the '
+                               'tensor arrays first.\n')
+                raise subprocess.CalledProcessError(1, ['Slicer'])
+
+            with patch.object(launcher.shutil, 'which', return_value=str(fake_slicer)), \
+                    patch.object(launcher, '_run_slicer', side_effect=refusing_worker), \
+                    patch('sys.argv', ['wm_harden_transform.py', str(src), str(root / 'out_slicer'),
+                                       str(fake_slicer), '-t', linear_tfm, '-i']):
+                with self.assertRaisesRegex(RuntimeError, r'^c\.vtp has tensor data \(tensors\)'):
+                    launcher.main()
+
             # The flag reaches the Slicer helper command line.
             with patch.object(launcher.subprocess, 'run') as run:
                 launcher._run_slicer(src / 'cluster_00001.vtp', linear_tfm, True, fake_slicer,
