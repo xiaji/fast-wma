@@ -132,7 +132,9 @@ def _run_prepared(runs, workers, command, status, inputdir, expected):
 
 def _split_hardened_polydata(polydata, out_name, split_output_dir):
     found, labels = read_mask_location_from_vtk(polydata)
-    if not found:
+    # An empty .vtk file has no point arrays at all (the legacy writer drops empty
+    # ones): it splits into three empty files.
+    if not found and polydata.GetNumberOfLines() > 0:
         raise RuntimeError('HemisphereLocation is missing from transformed file: ' + str(out_name))
     if (labels == 0).sum() > 1:
         raise RuntimeError('Hemisphere labels are incomplete: ' + str(out_name))

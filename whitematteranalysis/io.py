@@ -29,7 +29,6 @@ import time
 from threading import get_ident, local
 import numpy
 import vtk
-from joblib import Parallel, delayed
 
 from . import render
 from . import filter
@@ -510,6 +509,9 @@ def transform_polydatas_from_diskUNSAFE(input_dir, transforms, output_dir, paral
 
     # Run this in parallel
     if tx.GetClassName() != 'vtkBSplineTransform':
+        # Imported here: 3D Slicer's Python, which runs the hardening helper and
+        # imports this module, often has no joblib.
+        from joblib import Parallel, delayed
         ret = Parallel(
                 n_jobs=parallel_jobs, verbose=0)(
                     delayed(transform_polydata_from_disk)(in_filename, transform_filename, out_filename)

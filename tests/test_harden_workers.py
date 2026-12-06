@@ -598,5 +598,94 @@ class HardenWorkerTests(unittest.TestCase):
             )
 
 
+    def _load_slicer_helper(self):
+        import types
+        with patch.dict(sys.modules, {'slicer': types.ModuleType('slicer')}):
+            spec = importlib.util.spec_from_file_location(
+                'harden_helper_split_test', ROOT / 'bin' / 'harden_transform_with_slicer.py')
+            helper = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(helper)
+        return helper
+
+    def test_split_of_an_empty_vtk_file_writes_three_empty_files(self):
+        # The legacy .vtk writer drops empty point arrays, so an empty cluster has
+        # no HemisphereLocation: both engines split it into three empty files.
+        folders = ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'input'
+            source.mkdir()
+            wma.io.write_polydata(self._make_cluster_polydata(
+                [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]], [[10.0, 0.0, 0.0], [10.0, 5.0, 0.0]]],
+                hemi_labels=[1.0, 2.0]), str(source / 'cluster_00001.vtk'))
+            empty = self._make_cluster_polydata([], hemi_labels=[])
+            wma.io.write_polydata(empty, str(source / 'cluster_empty.vtk'))
+            reread = wma.io.read_polydata(str(source / 'cluster_empty.vtk'))
+            self.assertEqual(reread.GetPointData().GetNumberOfArrays(), 0)
+            tx = vtk.vtkTransform()
+            tx.Translate(2.0, -3.0, 4.0)
+            tfm = Path(wma.io.write_transforms_to_itk_format([tx], str(root), ['case'])[0])
+            outdir, splitdir = root / 'out', root / 'split'
+            argv = ['wm_harden_transform.py', str(source), str(outdir), '-t', str(tfm),
+                    '-j', '1', '--pure-python', '--split-output-directory', str(splitdir)]
+            with patch('sys.argv', argv):
+                launcher.main()
+            self.assertTrue((outdir / 'transform_complete.log').is_file())
+            for folder, lines in zip(folders, (1, 1, 0)):
+                self.assertEqual(wma.io.read_polydata(
+                    str(splitdir / folder / 'cluster_00001.vtk')).GetNumberOfLines(), lines)
+                self.assertEqual(wma.io.read_polydata(
+                    str(splitdir / folder / 'cluster_empty.vtk')).GetNumberOfLines(), 0)
+
+            helper = self._load_slicer_helper()
+            slicer_split = root / 'slicer-split'
+            for folder in folders:
+                (slicer_split / folder).mkdir(parents=True)
+            helper.split_polydata(reread, str(outdir / 'cluster_empty.vtk'), str(slicer_split))
+            for folder in folders:
+                self.assertEqual(wma.io.read_polydata(
+                    str(slicer_split / folder / 'cluster_empty.vtk')).GetNumberOfLines(), 0)
+            labeled_without_array = self._make_cluster_polydata(
+                [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]], hemi_labels=[1.0])
+            labeled_without_array.GetPointData().RemoveArray('HemisphereLocation')
+            with self.assertRaisesRegex(RuntimeError, 'HemisphereLocation is missing'):
+                helper.split_polydata(labeled_without_array, 'c.vtk', str(slicer_split))
+
+    def test_slicer_split_runs_without_joblib(self):
+        # 3D Slicer's own Python often has no joblib: the helper's split must not
+        # import it (it did through wm_separate_clusters_by_hemisphere and wma.io).
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'c.vtp'
+            wma.io.write_polydata(self._make_cluster_polydata(
+                [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]], [[10.0, 0.0, 0.0], [10.0, 5.0, 0.0]]],
+                hemi_labels=[1.0, 2.0]), str(source))
+            folders = ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural')
+            for folder in folders:
+                (root / 'split' / folder).mkdir(parents=True)
+            code = '\n'.join([
+                'import importlib.util, sys, types',
+                "sys.modules['joblib'] = None",
+                "sys.modules['slicer'] = types.ModuleType('slicer')",
+                'spec = importlib.util.spec_from_file_location("helper", sys.argv[1])',
+                'helper = importlib.util.module_from_spec(spec)',
+                'spec.loader.exec_module(helper)',
+                'wma, _ = helper._prepare_split_modules()',
+                'pd = wma.io.read_polydata(sys.argv[2])',
+                'helper.split_polydata(pd, sys.argv[2], sys.argv[3])',
+            ])
+            env = dict(os.environ)
+            env['PYTHONPATH'] = os.pathsep.join([str(ROOT)] + [
+                p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p])
+            result = subprocess.run(
+                [sys.executable, '-c', code, str(ROOT / 'bin' / 'harden_transform_with_slicer.py'),
+                 str(source), str(root / 'split')],
+                capture_output=True, text=True, env=env, timeout=300)
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            for folder, lines in zip(folders, (1, 1, 0)):
+                self.assertEqual(wma.io.read_polydata(
+                    str(root / 'split' / folder / 'c.vtp')).GetNumberOfLines(), lines)
+
+
 if __name__ == '__main__':
     unittest.main()
