@@ -162,7 +162,7 @@ class HardenWorkerTests(unittest.TestCase):
                 self.assertTrue((output / 'transform_complete.log').is_file())
                 self.assertFalse(list(output.glob('wma-harden-*')))
 
-    def _make_cluster_polydata(self, lines_coords, hemi_labels, tensors=False):
+    def _make_cluster_polydata(self, lines_coords, hemi_labels, tensors=False, vectors=False):
         pd = vtk.vtkPolyData()
         pts = vtk.vtkPoints()
         lines = vtk.vtkCellArray()
@@ -183,6 +183,11 @@ class HardenWorkerTests(unittest.TestCase):
             tarr.SetName('tensors')
             pd.GetPointData().AddArray(tarr)
             pd.GetPointData().SetActiveTensors('tensors')
+        if vectors:
+            varr = numpy_to_vtk(np.ones((pd.GetNumberOfPoints(), 3), dtype=np.float32), deep=True)
+            varr.SetName('directions')
+            pd.GetPointData().AddArray(varr)
+            pd.GetPointData().SetActiveVectors('directions')
         return pd
 
     def test_pure_python_and_slicer_none_linear_hardening_with_split(self):
@@ -238,17 +243,21 @@ class HardenWorkerTests(unittest.TestCase):
                     self.assertEqual(
                         wma.io.read_polydata(str(splitdir / 'tracts_commissural' / 'cluster_00002.vtp')).GetNumberOfLines(), 1)
 
-            # Reject tensor-bearing inputs in pure-python mode
-            tensor_src = root / 'tensor_input'
-            tensor_src.mkdir()
-            c_tens = self._make_cluster_polydata(
-                [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]],
-                hemi_labels=[1.0], tensors=True)
-            wma.io.write_polydata(c_tens, str(tensor_src / 'cluster_00001.vtp'))
-            with patch('sys.argv', ['wm_harden_transform.py', str(tensor_src),
-                                    str(root / 'out_tensor'), 'none', '-t', str(tfm), '-i']):
-                with self.assertRaisesRegex(RuntimeError, 'tensor|Slicer'):
-                    launcher.main()
+            # Pure Python refuses tensor data with the tensor message, and active
+            # vectors with a message that points to 3D Slicer.
+            coords = [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]]
+            for kind, pattern in (('tensors', 'has tensor data \\(tensors\\).*Remove the tensor arrays'),
+                                  ('vectors', 'vector/normal arrays; use 3D Slicer')):
+                src = root / (kind + '_input')
+                src.mkdir()
+                wma.io.write_polydata(
+                    self._make_cluster_polydata(coords, hemi_labels=[1.0], **{kind: True}),
+                    str(src / 'cluster_00001.vtp'))
+                with patch('sys.argv', ['wm_harden_transform.py', str(src),
+                                        str(root / ('out_' + kind)), 'none', '-t', str(tfm), '-i']):
+                    with self.assertRaisesRegex(RuntimeError, pattern):
+                        launcher.main()
+                self.assertEqual(list((root / ('out_' + kind)).glob('*.vtp')), [])
 
     def test_atomic_output_renames_only_a_complete_file(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -365,7 +374,7 @@ class HardenWorkerTests(unittest.TestCase):
             pd_free = self._make_cluster_polydata(
                 [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]], hemi_labels=[1.0])
             pd_tensor = self._make_cluster_polydata(
-                [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]], hemi_labels=[1.0], tensors=True)
+                [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]], hemi_labels=[1.0], vectors=True)
 
             # 1) BSpline transform with Slicer='auto' + --prepare-command: goes directly to _run_prepared (1 prepare call)
             in_bspline = root / 'in_bspline'
@@ -404,7 +413,7 @@ class HardenWorkerTests(unittest.TestCase):
             self.assertIsNotNone(slicer_mock.call_args_list[0].args[11])
             self.assertNotIn('pure-Python affine', stdout_bspline.getvalue())
 
-            # 2) Linear .tfm + tensor-bearing VTP with Slicer='auto' + --prepare-command: prepares ONCE, falls back cleanly
+            # 2) Linear .tfm + VTP with active vectors, Slicer='auto' + --prepare-command: prepares ONCE, falls back cleanly
             in_tensor = root / 'in_tensor'
             out_tensor = root / 'out_tensor'
             in_tensor.mkdir()
@@ -463,6 +472,51 @@ class HardenWorkerTests(unittest.TestCase):
             self.assertEqual(read_spy.call_count, 2)
             self.assertIn('pure-Python affine', stdout_free.getvalue())
             self.assertTrue((out_free / 'transform_complete.log').is_file())
+
+    def test_auto_refuses_tensor_data_unless_kept_unrotated(self):
+        with tempfile.TemporaryDirectory(prefix='wma auto tensor ') as temporary:
+            root = Path(temporary)
+            fake_slicer = root / 'Slicer'
+            fake_slicer.write_text('#!/bin/sh\nexit 0\n')
+            tx = vtk.vtkTransform()
+            tx.Translate(2.0, -3.0, 4.0)
+            linear_tfm = wma.io.write_transforms_to_itk_format([tx], str(root), ['lin'])[0]
+            src = root / 'in'
+            src.mkdir()
+            wma.io.write_polydata(self._make_cluster_polydata(
+                [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]], hemi_labels=[1.0], tensors=True),
+                str(src / 'cluster_00001.vtp'))
+            calls = []
+
+            def fake_worker(polydata, transform, inverse, slicer_path, helper, outdir,
+                            partition, partitions, log, *args, **kwargs):
+                calls.append(kwargs)
+                for name in sorted(p.name for p in src.glob('*.vtp'))[partition::partitions]:
+                    (outdir / name).write_bytes(b'hardened')
+                log.write_text('ok')
+
+            base = ['wm_harden_transform.py', str(src), None, 'auto', '-t', linear_tfm, '-i']
+            with patch.object(launcher.shutil, 'which', return_value=str(fake_slicer)), \
+                    patch.object(launcher, '_run_slicer', side_effect=fake_worker):
+                base[2] = str(root / 'out_refused')
+                with patch('sys.argv', base):
+                    with self.assertRaisesRegex(RuntimeError, 'has tensor data \\(tensors\\)'):
+                        launcher.main()
+                self.assertEqual(calls, [])
+                base[2] = str(root / 'out_kept')
+                with patch('sys.argv', base + ['--keep-tensors-unrotated']):
+                    launcher.main()
+            self.assertEqual(calls, [{'keep_tensors_unrotated': True}])
+            self.assertTrue((root / 'out_kept' / 'cluster_00001.vtp').is_file())
+
+            # The flag reaches the Slicer helper command line.
+            with patch.object(launcher.subprocess, 'run') as run:
+                launcher._run_slicer(src / 'cluster_00001.vtp', linear_tfm, True, fake_slicer,
+                                     'helper.py', root, 0, 1, root / 'log.txt', no_xvfb=True,
+                                     keep_tensors_unrotated=True)
+            command = run.call_args.args[0]
+            self.assertIn('--keep-tensors-unrotated', command)
+            self.assertLess(command.index('--keep-tensors-unrotated'), command.index('--python-code'))
 
     def test_pure_python_converts_space_lps_before_hardening(self):
         with tempfile.TemporaryDirectory(prefix='wma lps harden ') as temporary:

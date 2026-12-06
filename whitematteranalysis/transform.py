@@ -27,6 +27,39 @@ def has_tensor_arrays(polydata):
     return False
 
 
+def tensor_data_arrays(polydata):
+    """Names of the tensor arrays in polydata: active tensors and other
+    9-component arrays, in point and cell data. No hardening rotates them."""
+    names = []
+    if polydata is None:
+        return names
+    for data in (polydata.GetPointData(), polydata.GetCellData()):
+        if data is None:
+            continue
+        tensors = data.GetTensors()
+        if tensors is not None:
+            names.append(tensors.GetName() or '(active tensors)')
+        for idx in range(data.GetNumberOfArrays()):
+            arr = data.GetAbstractArray(idx)
+            if (arr is not None and isinstance(arr, vtk.vtkDataArray)
+                    and arr.GetNumberOfComponents() == 9 and arr is not tensors):
+                names.append(arr.GetName() or '(unnamed)')
+    return names
+
+
+def has_tensor_data(polydata):
+    """Return True if polydata has tensor arrays (see ``tensor_data_arrays``)."""
+    return bool(tensor_data_arrays(polydata))
+
+
+TENSOR_DATA_MESSAGE = ('{path} has tensor data ({names}). ' + '3D Slicer hardening moves the points but keeps tensor values as they are (measured with Slicer 5.10 and SlicerDMRI), and pure-Python hardening does not handle them, so the hardened file would have wrong tensors. Remove the tensor arrays first.')
+
+
+def tensor_data_error(path, polydata):
+    """The error text for a file with tensor data that a harden run refuses."""
+    return TENSOR_DATA_MESSAGE.format(path=path, names=', '.join(tensor_data_arrays(polydata)))
+
+
 def _parse_itk_text_blocks(text):
     """Parse ITK text transform blocks into [(tx_type, params_list, fixed_params_list), ...]."""
     blocks = []

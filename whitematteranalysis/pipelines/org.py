@@ -397,6 +397,9 @@ def _invoke_slicer_hardening(in_dir, out_dir, tfm_path, slicer_path, jobs,
         cmd.extend(['--split-output-directory', str(split_output_dir)])
     if no_xvfb:
         cmd.append('-no_xvfb')
+    # Slicer keeps tensor values unrotated. ORG hardens clusters back to subject
+    # space (and a -t pre-transform round-trips), where the input tensors are right.
+    cmd.append('--keep-tensors-unrotated')
     cmd.extend(['--profile', str(in_dir), str(out_dir), str(slicer_path)])
     env = os.environ.copy()
     if not env.get('WMA_VTP_COMPRESSION'):

@@ -45,6 +45,33 @@ class TransformModuleTests(unittest.TestCase):
         from whitematteranalysis import transform as direct_mod
         self.assertIs(wma.transform, direct_mod)
 
+    def test_tensor_data_arrays_names_tensors_but_not_vectors_or_normals(self):
+        coords = [np.column_stack([np.arange(5, dtype=np.float64),
+                                   np.zeros(5), np.zeros(5)])]
+        pd = _build_polydata(coords)
+        self.assertEqual(wma.transform.tensor_data_arrays(pd), [])
+        self.assertEqual(wma.transform.tensor_data_arrays(None), [])
+        for name, comps, setter in (('dirs', 3, 'SetActiveVectors'), ('nrm', 3, 'SetActiveNormals')):
+            arr = numpy_to_vtk(np.ones((5, comps)), deep=True)
+            arr.SetName(name)
+            pd.GetPointData().AddArray(arr)
+            getattr(pd.GetPointData(), setter)(name)
+        self.assertTrue(wma.transform.has_tensor_arrays(pd))
+        self.assertFalse(wma.transform.has_tensor_data(pd))
+
+        ten = numpy_to_vtk(np.zeros((5, 9)), deep=True)
+        ten.SetName('tensor1')
+        pd.GetPointData().AddArray(ten)
+        pd.GetPointData().SetActiveTensors('tensor1')
+        plain = numpy_to_vtk(np.zeros((1, 9)), deep=True)
+        plain.SetName('cell9')
+        pd.GetCellData().AddArray(plain)
+        self.assertEqual(wma.transform.tensor_data_arrays(pd), ['tensor1', 'cell9'])
+        self.assertTrue(wma.transform.has_tensor_data(pd))
+        message = wma.transform.tensor_data_error('/d/a.vtp', pd)
+        self.assertTrue(message.startswith('/d/a.vtp has tensor data (tensor1, cell9). '))
+        self.assertIn('Remove the tensor arrays first.', message)
+
     def test_has_tensor_arrays_detection(self):
         empty = vtk.vtkPolyData()
         self.assertFalse(wma.transform.has_tensor_arrays(empty))

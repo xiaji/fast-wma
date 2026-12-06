@@ -28,7 +28,7 @@ from test_pipelines_sdk import _write_synthetic_subject
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _polydata(n_fibers=3, n_pts=5, tensor=False, active_vectors=False):
+def _polydata(n_fibers=3, n_pts=5, tensor=False, active_vectors=False, active_tensor=False):
     points = vtk.vtkPoints()
     lines = vtk.vtkCellArray()
     fa = vtk.vtkFloatArray()
@@ -49,6 +49,8 @@ def _polydata(n_fibers=3, n_pts=5, tensor=False, active_vectors=False):
     pd.GetPointData().AddArray(fa)
     if tensor:
         pd.GetPointData().AddArray(tens)
+    if active_tensor:
+        pd.GetPointData().SetTensors(tens)
     if active_vectors:
         vec = vtk.vtkDoubleArray()
         vec.SetName('dir')
@@ -229,11 +231,13 @@ class InspectTractogramTests(_TmpDirCase):
         self.assertEqual(res['cell_arrays'], [{'name': 'cluster', 'components': 1, 'dtype': 'Int32'}])
         self.assertEqual(res['field_arrays'], ['SPACE'])
         self.assertFalse(res['has_tensor_arrays'])
+        self.assertFalse(res['has_tensor_data'])
         self.assertFalse(res['slicer_required_for_arrays'])
         self.assertEqual(res['file_size_bytes'], path.stat().st_size)
 
     def test_header_and_full_modes_agree(self):
         cases = {'scalar': _polydata(), 'tensor': _polydata(tensor=True),
+                 'active_tensor': _polydata(active_tensor=True),
                  'vectors': _polydata(active_vectors=True)}
         for name, pd in cases.items():
             with self.subTest(name):
@@ -243,7 +247,10 @@ class InspectTractogramTests(_TmpDirCase):
                 self.assertEqual(head['inspection_mode'], 'header')
                 self.assertEqual(full['inspection_mode'], 'full')
                 self.assertEqual(head['has_tensor_arrays'], name != 'scalar')
-                self.assertEqual(full['has_tensor_arrays'], head['has_tensor_arrays'])
+                self.assertEqual(head['has_tensor_data'], 'tensor' in name)
+                self.assertEqual(head['slicer_required_for_arrays'], name == 'vectors')
+                for key in ('has_tensor_arrays', 'has_tensor_data', 'slicer_required_for_arrays'):
+                    self.assertEqual(full[key], head[key], key)
                 for key in ('num_fibers', 'num_points', 'point_arrays', 'cell_arrays',
                             'field_arrays'):
                     self.assertEqual(full[key], head[key], key)
@@ -281,6 +288,7 @@ class InspectTractogramTests(_TmpDirCase):
             return pd
 
         cases = {'scalar': rich(), 'tensor': rich(tensor=True),
+                 'active_tensor': rich(active_tensor=True),
                  'vectors': rich(active_vectors=True)}
         for name, pd in cases.items():
             for version in (42, 51):
@@ -292,7 +300,10 @@ class InspectTractogramTests(_TmpDirCase):
                                      ('header', 'full'))
                     self.assertIsNone(head['bounds_ras'])
                     self.assertEqual(head['has_tensor_arrays'], name != 'scalar')
-                    self.assertEqual(full['has_tensor_arrays'], head['has_tensor_arrays'])
+                    self.assertEqual(head['has_tensor_data'], 'tensor' in name)
+                    self.assertEqual(head['slicer_required_for_arrays'], name == 'vectors')
+                    for key in ('has_tensor_arrays', 'has_tensor_data', 'slicer_required_for_arrays'):
+                        self.assertEqual(full[key], head[key], key)
                     self.assertEqual((head['num_fibers'], head['num_points']), (3, 15))
                     for key in ('num_fibers', 'num_points', 'field_arrays'):
                         self.assertEqual(full[key], head[key], key)
@@ -1581,6 +1592,11 @@ if MODE == 'fail' or (MODE == 'straggle' and part == '0'):
     sys.exit(1)
 if MODE == 'straggle':
     time.sleep(3)
+if MODE == 'tensor':  # the real helper's refusal, as its traceback ends
+    print('Traceback (most recent call last):', flush=True)
+    print('RuntimeError: ' + polydata + ' has tensor data (tensor1). Remove the tensor '
+          'arrays first.', flush=True)
+    sys.exit(1)
 if os.path.isfile(polydata):  # -ts: one file per worker, as the real helper
     files = [polydata]
 else:
@@ -1867,6 +1883,21 @@ class HardenJobTests(_TmpDirCase):
         self.assertIn('exited with code', status['error']['message'])
         self.assertIn('fake slicer: could not load transform', '\n'.join(status['log_tail']))
 
+    def test_slicer_tensor_refusal_is_the_job_error(self):
+        calls = self._slicer_manager('tensor')
+        job_id = self.mgr.submit(jobs.prepare_harden_request(
+            self.policy, str(self.inp), str(self.out), str(self.tfm), engine='slicer',
+            slicer_configured=True))['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 120))
+        status = self.mgr.status(job_id)
+        self.assertEqual(status['status'], 'failed')
+        message = status['error']['message']
+        self.assertIn('exited with code', message)
+        self.assertIn('has tensor data (tensor1)', message)
+        # The MCP job never keeps tensors unrotated: that flag is only for wma org.
+        for line in calls.read_text().splitlines():
+            self.assertNotIn('--keep-tensors-unrotated', json.loads(line))
+
     def test_shutdown_stops_the_slicer_workers(self):
         calls = self._slicer_manager('hang')
         pid_file = Path(str(calls) + '.pid')
@@ -1979,8 +2010,11 @@ class HardenJobTests(_TmpDirCase):
         self.assertTrue(self.mgr.wait(job_id, 120))
         status = self.mgr.status(job_id)
         self.assertEqual((status['status'], status['error']['type']), ('failed', 'RuntimeError'))
-        self.assertIn('exited with code', status['error']['message'])
-        self.assertIn('tensor', status['error']['message'])
+        message = status['error']['message']
+        self.assertIn('exited with code', message)
+        self.assertIn('has tensor data (tensor1)', message)
+        self.assertIn('Remove the tensor arrays first', message)
+        self.assertNotIn("engine='slicer'", message)
 
     def test_shutdown_stops_a_running_harden_child(self):
         script = self.tmp / 'slow_harden.py'

@@ -229,10 +229,11 @@ def _parse_vtp_header(text):
         stack.append(tag)
     if pieces == 0:
         raise ValueError('no <Piece> element before the appended data')
-    has_tensor = any(active[g] for g in active) or any(
+    tensor_data = any(active[g].get('Tensors') for g in active) or any(
         a['components'] == 9 and a['dtype'] != 'String'
         for g in ('PointData', 'CellData') for a in groups[g])
-    return fibers, points, groups, has_tensor
+    has_tensor = tensor_data or any(active[g] for g in active)
+    return fibers, points, groups, has_tensor, tensor_data
 
 
 # Legacy VTK type name -> (bytes per value, XML type name); None = cannot be sized.
@@ -262,7 +263,7 @@ def _parse_legacy_vtk_header(path, file_size):
     from urllib.parse import unquote
 
     groups = {'PointData': [], 'CellData': [], 'FieldData': []}
-    state = {'fibers': 0, 'points': 0, 'tensor': False}
+    state = {'fibers': 0, 'points': 0, 'tensor': False, 'tensor_data': False}
     with open(path, 'rb') as fh:
         def raw_line():
             raw = fh.readline(_LEGACY_LINE_MAX)
@@ -313,7 +314,7 @@ def _parse_legacy_vtk_header(path, file_size):
         def add(group, name, components, dtype):
             groups[group].append({'name': unquote(name), 'components': components, 'dtype': dtype})
             if group != 'FieldData' and components == 9 and dtype != 'String':
-                state['tensor'] = True
+                state['tensor'] = state['tensor_data'] = True
 
         def skip_metadata():
             while True:
@@ -401,7 +402,7 @@ def _parse_legacy_vtk_header(path, file_size):
                 add(group, parts[1], comps, skip_values('unsigned_char', comps * n_tuples))
             else:
                 raise ValueError(f'unsupported legacy keyword {key!r}')
-    return state['fibers'], state['points'], groups, state['tensor']
+    return state['fibers'], state['points'], groups, state['tensor'], state['tensor_data']
 
 
 _VTK_UNSIGNED = ('VTK_UNSIGNED_CHAR', 'VTK_UNSIGNED_SHORT', 'VTK_UNSIGNED_INT',
@@ -465,6 +466,7 @@ def inspect_tractogram(policy, path, full_read=False):
         'cell_arrays': [],
         'field_arrays': [],
         'has_tensor_arrays': None,
+        'has_tensor_data': None,
         'slicer_required_for_arrays': None,
     }
 
@@ -482,7 +484,7 @@ def inspect_tractogram(policy, path, full_read=False):
         except (ValueError, IndexError):
             parsed = None  # ASCII or unrecognized layout: fall back to a full read
     if parsed is not None:
-        fibers, points, groups, has_tensor = parsed
+        fibers, points, groups, has_tensor, tensor_data = parsed
         result.update(
             num_fibers=fibers,
             num_points=points,
@@ -490,14 +492,16 @@ def inspect_tractogram(policy, path, full_read=False):
             cell_arrays=groups['CellData'],
             field_arrays=[a['name'] for a in groups['FieldData']],
             has_tensor_arrays=has_tensor,
+            has_tensor_data=tensor_data,
         )
     else:
         import vtk
         from ..io import read_polydata
-        from ..transform import has_tensor_arrays
+        from ..transform import has_tensor_arrays, has_tensor_data
 
         polydata = read_polydata(str(target), geometry_only=False)
         has_tensor = bool(has_tensor_arrays(polydata))
+        tensor_data = bool(has_tensor_data(polydata))
         field = polydata.GetFieldData()
         field_names = []
         if field is not None:
@@ -514,8 +518,12 @@ def inspect_tractogram(policy, path, full_read=False):
             cell_arrays=_arrays_from_vtk(vtk, polydata.GetCellData()),
             field_arrays=field_names,
             has_tensor_arrays=has_tensor,
+            has_tensor_data=tensor_data,
         )
-    result['slicer_required_for_arrays'] = result['has_tensor_arrays']
+    # Slicer transforms active vectors and normals; tensor data is refused by
+    # every harden engine (see has_tensor_data), so Slicer does not help there.
+    result['slicer_required_for_arrays'] = bool(
+        result['has_tensor_arrays'] and not result['has_tensor_data'])
     return result
 
 
@@ -688,8 +696,8 @@ def inspect_transform(policy, path, case_id=None, slicer_configured=False):
         server_has_slicer=bool(slicer_configured),
     )
     if supported:
-        result['job_outcome'] = ("pure-Python hardening (a file with tensor arrays needs "
-                                 "engine='slicer')")
+        result['job_outcome'] = ("pure-Python hardening (a file with active vector or normal "
+                                 "arrays needs engine='slicer'; one with tensor data is refused)")
     elif slicer_configured:
         result['job_outcome'] = "hardened with the server's 3D Slicer (engine 'auto' or 'slicer')"
     else:

@@ -147,9 +147,10 @@ class HardenPreparationTests(unittest.TestCase):
                 lines.InsertCellPoint(1)
                 pd.SetPoints(pts)
                 pd.SetLines(lines)
-                tens = numpy_to_vtk(np.tile(np.eye(3).ravel(), (2, 1)), deep=True)
-                tens.SetName('Tensors')
-                pd.GetPointData().SetTensors(tens)
+                # Active vectors send auto mode to Slicer (tensor data is refused).
+                vecs = numpy_to_vtk(np.tile([1.0, 0.0, 0.0], (2, 1)), deep=True)
+                vecs.SetName('Vectors')
+                pd.GetPointData().SetVectors(vecs)
                 wma.io.write_polydata(pd, str(path))
 
             make_tensor_pd(catalogue / 'cluster_00001.vtp')
@@ -221,9 +222,10 @@ class HardenPreparationTests(unittest.TestCase):
                 lines.InsertCellPoint(1)
                 pd.SetPoints(pts)
                 pd.SetLines(lines)
-                tens = numpy_to_vtk(np.tile(np.eye(3).ravel(), (2, 1)), deep=True)
-                tens.SetName('Tensors')
-                pd.GetPointData().SetTensors(tens)
+                # Active vectors send auto mode to Slicer (tensor data is refused).
+                vecs = numpy_to_vtk(np.tile([1.0, 0.0, 0.0], (2, 1)), deep=True)
+                vecs.SetName('Vectors')
+                pd.GetPointData().SetVectors(vecs)
                 wma.io.write_polydata(pd, str(path))
 
             make_tensor_pd(catalogue / 'cluster_00001.vtp')

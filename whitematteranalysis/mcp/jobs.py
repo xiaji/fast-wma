@@ -355,7 +355,9 @@ def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=Fal
     transforms that ``read_itk_transform_ras`` reads, ``slicer`` needs the
     server's 3D Slicer (``slicer_configured``), and ``auto`` uses pure Python if
     it reads every transform, else Slicer if the server has it. The inputs are
-    not read here, so a file with tensor arrays needs ``engine='slicer'``.
+    not read here, so a file with active vector or normal arrays needs
+    ``engine='slicer'``. A file with tensor data (active tensors or 9-component
+    arrays) fails the job with either engine: neither rotates tensors.
     """
     from ..transform import read_itk_transform_ras
 
@@ -1249,9 +1251,15 @@ class JobManager(object):
             last = next((line for line in reversed(job.log) if line.strip()), '')
             if spec.get('engine') == 'slicer':
                 _append_slicer_logs(job)
-            if 'tensor' in last and spec.get('engine', 'pure_python') == 'pure_python':
-                last += (" (engine='slicer' hardens tensor data" if self.slicer
-                         else ' (tensor data needs a server with 3D Slicer')
+            # A file with tensor data is refused by both engines; with Slicer the
+            # reason is in a worker log, which _append_slicer_logs just added.
+            refused = next((line.strip() for line in reversed(job.log)
+                            if 'has tensor data' in line), None)
+            if refused is not None:
+                last = refused
+            elif 'vector/normal' in last and spec.get('engine', 'pure_python') == 'pure_python':
+                last += (" (engine='slicer' transforms them" if self.slicer
+                         else ' (they need a server with 3D Slicer')
                 last += ')'
             raise RuntimeError(f'{HARDEN_SCRIPT} exited with code {returncode}: {last}')
         marker = output_root / HARDEN_MARKER
