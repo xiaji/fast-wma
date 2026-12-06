@@ -817,6 +817,14 @@ def _clean_stale_outputs(work_dir):
         fc_dir.rmdir()
 
 
+def _is_listed_tractogram(path):
+    """A ``.vtp``/``.vtk`` file of an input directory. Hidden names are skipped:
+    temporary files of an unfinished write (``.<stem>.partial-*``) and macOS
+    ``._*`` files are not subjects."""
+    return (not path.name.startswith('.') and path.suffix.lower() in ('.vtp', '.vtk')
+            and path.is_file())
+
+
 def _discover_inputs(args):
     if getattr(args, 'input', None) is not None:
         raw = Path(args.input)
@@ -824,7 +832,7 @@ def _discover_inputs(args):
             is_batch = True
             paths = sorted(
                 ((os.path.splitext(p.name)[0], p.resolve()) for p in raw.iterdir()
-                 if p.is_file() and p.suffix.lower() in ('.vtp', '.vtk')),
+                 if _is_listed_tractogram(p)),
                 key=lambda item: item[1].name,
             )
             if not paths:
@@ -840,7 +848,7 @@ def _discover_inputs(args):
             raise FileNotFoundError(f"Input directory does not exist: {raw_dir.resolve()}")
         paths = sorted(
             ((os.path.splitext(p.name)[0], p.resolve()) for p in raw_dir.iterdir()
-             if p.is_file() and p.suffix.lower() in ('.vtp', '.vtk')),
+             if _is_listed_tractogram(p)),
             key=lambda item: item[1].name,
         )
         if not paths:

@@ -261,7 +261,10 @@ are checked against the allowed roots and fixed at submit time.
   (`.<name>.partial-<pid>-<thread>.<ext>`) and renamed when it is complete. So a file
   under its own name is always whole, also after a failed or cancelled run, and
   `skip_existing=True` resumes such a run file by file. A run removes the temporary
-  files that a killed run left (POSIX only). `transform_complete.log` is written
+  files that a killed run left (POSIX only). That check uses process IDs, as the
+  staging cleanup does: it is correct only when every writer to the directory runs
+  on the same host and in the same PID namespace (a writer elsewhere would fail at
+  its rename, and leave no file). `transform_complete.log` is written
   only when the whole run finished. Outputs of an older fast-wma, without these
   temporary names, have no such guarantee.
 

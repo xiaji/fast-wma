@@ -279,6 +279,11 @@ class HardenWorkerTests(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in root.iterdir()),
                              sorted([live.name, 'c.vtp', '.c.partial-x-1.vtp']))
             self.assertEqual(wma.io.list_vtk_files(str(root)), [str(root / 'c.vtp')])
+            # wma org lists an input directory the same way.
+            from types import SimpleNamespace
+            from whitematteranalysis.pipelines.org import _discover_inputs
+            is_batch, paths = _discover_inputs(SimpleNamespace(input=str(root)))
+            self.assertEqual((is_batch, [cid for cid, _ in paths]), (True, ['c']))
 
     def test_a_cut_off_run_leaves_only_complete_outputs_and_resumes(self):
         with tempfile.TemporaryDirectory() as temporary:
