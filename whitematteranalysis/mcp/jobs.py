@@ -548,6 +548,9 @@ class Job(object):
         self.stage_history = []
         self._stage_t = None
         self.subject = None  # batch: case_id of the subject in progress
+        # MCP progress, one (progress, total, message) per stage entered; progress
+        # only increases. Not stored in the job store.
+        self.progress_events = []
 
     @property
     def elapsed_seconds(self):
@@ -685,6 +688,16 @@ class JobManager(object):
         """Names of the stages the job has entered, in order (for progress replay)."""
         with self._lock:
             return [entry['stage'] for entry in self._get(job_id).stage_history]
+
+    def progress_events(self, job_id, since=None):
+        """Return ``(events, cursor)``: the job's progress events from index
+        ``since`` on, and the index to pass next time. ``since=None`` starts at the
+        latest event, so a new watcher of a long batch gets one event, not all."""
+        with self._lock:
+            events = self._get(job_id).progress_events
+            if since is None:
+                since = max(len(events) - 1, 0)
+            return list(events[since:]), len(events)
 
     def wait(self, job_id, timeout=None):
         """Block until the job ends or ``timeout`` passes; return is_done."""
@@ -909,7 +922,35 @@ class JobManager(object):
             stages = job_stages(job.kind)
             pos = f'{stages.index(stage) + 1}/{len(stages)}' if stage in stages else '?'
             job.log.append(f'{prefix}stage {pos}: {stage}')
+            self._add_progress(job, stage, subject)
             self._save()
+
+    @staticmethod
+    def _add_progress(job, stage, subject):
+        """Append the MCP progress event of a stage (under the manager lock).
+
+        Subject job: ``progress`` 1-6 of 6, message the stage. Batch job: ``prepare``
+        is 1, then 5 stages per subject: 1 + 5 x subjects in all, message
+        ``<case_id> (<i>/<n>): <stage>``. Harden job: 1 of 1.
+        """
+        stages = job_stages(job.kind)
+        if stage not in stages:
+            return
+        index = stages.index(stage)
+        if job.kind == 'batch' and index > 0:
+            case_ids = job.spec['case_ids']
+            if subject not in case_ids:
+                return
+            i = case_ids.index(subject)
+            per_subject = len(stages) - 1
+            event = (2 + i * per_subject + index - 1, 1 + per_subject * len(case_ids),
+                     f'{subject} ({i + 1}/{len(case_ids)}): {stage}')
+        elif job.kind == 'batch':
+            event = (1, 1 + (len(stages) - 1) * len(job.spec['case_ids']), stage)
+        else:
+            event = (index + 1, len(stages), stage)
+        if not job.progress_events or event[0] > job.progress_events[-1][0]:
+            job.progress_events.append(event)
 
     @staticmethod
     def _close_stage(job, now):

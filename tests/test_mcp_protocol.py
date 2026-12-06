@@ -29,7 +29,8 @@ HAS_MCP = sys.version_info >= (3, 10) and importlib.util.find_spec('mcp') is not
 requires_mcp = unittest.skipUnless(HAS_MCP, 'needs the mcp package (pip install -e ".[mcp]")')
 READ_ONLY_TOOLS = ('wma_doctor', 'wma_detect_atlas', 'wma_list_tractograms',
                    'wma_inspect_tractogram', 'wma_job_status', 'wma_list_jobs', 'wma_read_qc',
-                   'wma_list_atlas_tracts', 'wma_inspect_transform', 'wma_compare_qc')
+                   'wma_list_atlas_tracts', 'wma_inspect_transform', 'wma_compare_qc',
+                   'wma_wait_job')
 
 
 def _clean_env(**extra):
@@ -260,6 +261,11 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(sorted(harden.inputSchema['required']),
                          ['input_dir', 'output_dir', 'transform'])
         self.assertNotIn('ctx', harden.inputSchema['properties'])
+        self.assertNotIn('ctx', batch.inputSchema['properties'])
+        self.assertIn('async_mode', batch.inputSchema['properties'])
+        wait = tools['wma_wait_job']
+        self.assertEqual(wait.inputSchema['required'], ['job_id'])
+        self.assertNotIn('ctx', wait.inputSchema['properties'])
         self.assertFalse(batch.annotations.destructiveHint or harden.annotations.destructiveHint)
         cancel, clear = tools['wma_cancel_job'], tools['wma_clear_pipeline_cache']
         self.assertEqual(cancel.inputSchema['required'], ['job_id'])
@@ -386,6 +392,112 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(seen, [(i, 6, name) for i, name in enumerate(
             ('prepare', 'load_input', 'registration', 'clustering', 'outlier_removal',
              'output'), start=1)])
+
+    def _blocked_batch(self, out):
+        """Submit an async batch of sub-02 and sub-03 that blocks before sub-03's stages."""
+        started, release = threading.Event(), threading.Event()
+
+        def block():
+            started.set()
+            release.wait(30)
+        _Fake.actions['sub-03'] = block
+        return started, release
+
+    def test_wait_job_sends_progress_for_an_async_batch(self):
+        import anyio
+        out = self.root / 'out-wait-batch'
+        started, release = self._blocked_batch(out)
+        seen = []
+
+        async def on_progress(progress, total, message):
+            seen.append((progress, total, message))
+            release.set()  # the first notification lets sub-03 go on
+
+        async def scenario(session):
+            sub = await self._call(session, 'wma_parcellate_batch', output_dir=str(out),
+                                   atlas_dir=str(self.atlas),
+                                   input_files=[str(self.data / 'sub-02.vtp'),
+                                                str(self.data / 'sub-03.vtp')])
+            await anyio.to_thread.run_sync(started.wait, 10)
+            res = await session.call_tool('wma_wait_job', {'job_id': sub['job_id'],
+                                                           'wait_timeout_s': 30},
+                                          progress_callback=on_progress)
+            return json.loads(res.content[0].text)
+
+        try:
+            status = self._session(scenario)
+        finally:
+            release.set()
+        self.assertEqual(status['status'], 'succeeded')
+        # The current stage first (sub-02 done), then every stage of sub-03.
+        self.assertEqual(seen, [(6, 11, 'sub-02 (1/2): output')] + [
+            (6 + i, 11, f'sub-03 (2/2): {stage}') for i, stage in enumerate(
+                ('load_input', 'registration', 'clustering', 'outlier_removal', 'output'),
+                start=1)])
+
+    def test_wait_job_timeout_leaves_the_job_running(self):
+        import anyio
+        out = self.root / 'out-wait-timeout'
+        started, release = self._blocked_batch(out)
+        seen = []
+
+        async def on_progress(progress, total, message):
+            seen.append((progress, total, message))
+
+        async def scenario(session):
+            r = {}
+            sub = await self._call(session, 'wma_parcellate_batch', output_dir=str(out),
+                                   atlas_dir=str(self.atlas),
+                                   input_files=[str(self.data / 'sub-03.vtp')])
+            await anyio.to_thread.run_sync(started.wait, 10)
+            res = await session.call_tool('wma_wait_job', {'job_id': sub['job_id'],
+                                                           'wait_timeout_s': 0.3},
+                                          progress_callback=on_progress)
+            r['first'] = json.loads(res.content[0].text)
+            release.set()
+            r['second'] = await self._call(session, 'wma_wait_job', job_id=sub['job_id'],
+                                           wait_timeout_s=30)
+            seen.clear()
+            res = await session.call_tool('wma_wait_job', {'job_id': sub['job_id']},
+                                          progress_callback=on_progress)
+            r['ended'] = json.loads(res.content[0].text)
+            r['unknown'] = (await session.call_tool('wma_wait_job', {'job_id': 'nope'})).isError
+            r['bad_wait'] = (await session.call_tool(
+                'wma_wait_job', {'job_id': sub['job_id'], 'wait_timeout_s': 601})).isError
+            return r
+
+        try:
+            r = self._session(scenario)
+        finally:
+            release.set()
+        self.assertEqual((r['first']['status'], r['first']['stage']), ('running', 'prepare'))
+        self.assertEqual(r['second']['status'], 'succeeded')
+        self.assertEqual(r['ended']['status'], 'succeeded')
+        self.assertEqual(seen, [])  # an ended job returns at once, without progress
+        self.assertTrue(r['unknown'] and r['bad_wait'])
+
+    def test_sync_batch_sends_progress_for_each_subject_stage(self):
+        out = self.root / 'out-sync-batch'
+        seen = []
+
+        async def on_progress(progress, total, message):
+            seen.append((progress, total, message))
+
+        async def scenario(session):
+            res = await session.call_tool('wma_parcellate_batch', {
+                'output_dir': str(out), 'atlas_dir': str(self.atlas),
+                'input_files': [str(self.data / 'sub-02.vtp'), str(self.data / 'sub-03.vtp')],
+                'async_mode': False, 'wait_timeout_s': 20}, progress_callback=on_progress)
+            return json.loads(res.content[0].text)
+
+        status = self._session(scenario)
+        self.assertEqual(status['status'], 'succeeded')
+        stages = ('load_input', 'registration', 'clustering', 'outlier_removal', 'output')
+        expected = [(1, 11, 'prepare')]
+        for i, cid in enumerate(('sub-02', 'sub-03')):
+            expected += [(2 + 5 * i + k, 11, f'{cid} ({i + 1}/2): {stage}')
+                         for k, stage in enumerate(stages)]
+        self.assertEqual(seen, expected)
 
     def test_event_loop_stays_responsive_while_waiting(self):
         import anyio
