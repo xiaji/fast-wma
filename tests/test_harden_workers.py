@@ -634,6 +634,7 @@ class HardenWorkerTests(unittest.TestCase):
             for folder, lines in zip(folders, (1, 1, 0)):
                 self.assertEqual(wma.io.read_polydata(
                     str(splitdir / folder / 'cluster_00001.vtk')).GetNumberOfLines(), lines)
+                self.assertTrue((splitdir / folder / 'cluster_empty.vtk').is_file())
                 self.assertEqual(wma.io.read_polydata(
                     str(splitdir / folder / 'cluster_empty.vtk')).GetNumberOfLines(), 0)
 
@@ -643,6 +644,7 @@ class HardenWorkerTests(unittest.TestCase):
                 (slicer_split / folder).mkdir(parents=True)
             helper.split_polydata(reread, str(outdir / 'cluster_empty.vtk'), str(slicer_split))
             for folder in folders:
+                self.assertTrue((slicer_split / folder / 'cluster_empty.vtk').is_file())
                 self.assertEqual(wma.io.read_polydata(
                     str(slicer_split / folder / 'cluster_empty.vtk')).GetNumberOfLines(), 0)
             labeled_without_array = self._make_cluster_polydata(
@@ -683,6 +685,7 @@ class HardenWorkerTests(unittest.TestCase):
                 capture_output=True, text=True, env=env, timeout=300)
             self.assertEqual(result.returncode, 0, result.stderr[-2000:])
             for folder, lines in zip(folders, (1, 1, 0)):
+                self.assertTrue((root / 'split' / folder / 'c.vtp').is_file())
                 self.assertEqual(wma.io.read_polydata(
                     str(root / 'split' / folder / 'c.vtp')).GetNumberOfLines(), lines)
 

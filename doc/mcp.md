@@ -255,7 +255,8 @@ are checked against the allowed roots and fixed at submit time.
   and `tracts_commissural`. The inputs need the `HemisphereLocation` point array.
   An input with no fibers is split into three empty files: a `.vtk` file keeps no
   empty arrays, so it needs none. With the Slicer engine, the split runs in
-  Slicer's own Python and needs only numpy and VTK there.
+  Slicer's own Python. It needs no joblib there: it uses the numpy, scipy and VTK
+  that Slicer ships.
   Without the array the job fails after it wrote the hardened files; a new request then
   needs `skip_existing=True`. `split_output_dir` must differ from `input_dir`; it
   can be `output_dir`. The job reserves it as well.
@@ -624,11 +625,13 @@ installed) on Ubuntu 22.04 without `DISPLAY`, so it started Slicer under
   `--slicer`. Both jobs succeeded with the same files.
 - Tensor data (a 9-component `tensor1` array, active as tensors), with a rigid
   transform and split: Slicer loaded it as a fiber bundle (backend
-  `slicer_fiber_bundle`). The points were right to 2e-6 mm, but the tensor values
-  were the same as in the input: they were not rotated with the points.
+  `slicer_fiber_bundle`). The points were right to 2e-6 mm, but in every output
+  file, `.vtk` (written by Slicer) and `.vtp`, with and without split, the tensor
+  values were the same as in the input: they were not rotated with the points.
 - With split, the first run failed: the Slicer helper imported joblib, which
   Slicer's own Python does not have (the macOS Slicer of the earlier check had it
-  installed). The split now needs only numpy and VTK in Slicer's Python.
+  installed). The split no longer imports joblib; it uses the numpy, scipy and
+  VTK that Slicer ships.
 - An earlier check with 3D Slicer 5.12.4 on macOS also ran a per-subject
   transform directory (`-ts`); its points matched pure Python as well.
 
