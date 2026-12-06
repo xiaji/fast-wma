@@ -84,7 +84,27 @@ def _tensor_data_arrays(polydata):
     return names
 
 
-_TENSOR_DATA_MESSAGE = ('{path} has tensor data ({names}). ' + '3D Slicer hardening moves the points but keeps tensor values as they are (measured with Slicer 5.10 and SlicerDMRI), and pure-Python hardening does not handle them, so the hardened file would have wrong tensors. Remove the tensor arrays first.')
+_TENSOR_DATA_MESSAGE = ('{path} has tensor data ({names}). ' + '3D Slicer hardening moves the points but keeps tensor values as they are (measured with Slicer 5.10 and SlicerDMRI), and pure-Python hardening does not handle them, so the hardened file would have wrong tensors. Remove the tensor arrays first, or pass --drop-tensors to leave them out of the outputs.')
+
+
+def _drop_tensor_data(polydata):
+    # Same as whitematteranalysis.transform.drop_tensor_data.
+    names = []
+    for data in (polydata.GetPointData(), polydata.GetCellData()):
+        if data is None:
+            continue
+        tensors = data.GetTensors()
+        removed = []
+        for idx in reversed(range(data.GetNumberOfArrays())):
+            arr = data.GetAbstractArray(idx)
+            if arr is not None and (arr is tensors or (
+                    isinstance(arr, vtk.vtkDataArray) and arr.GetNumberOfComponents() == 9)):
+                removed.insert(0, arr.GetName() or '(unnamed)')
+                data.RemoveArray(idx)
+        names.extend(removed)
+    if names:
+        polydata.Modified()
+    return names
 
 
 def _has_tensor_arrays(polydata):
@@ -159,7 +179,7 @@ def split_polydata(polydata, polydata_path, split_output_dir):
 
 def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
                      outdir, split_output_dir=None, require_tensor_free=False,
-                     keep_tensors_unrotated=False):
+                     keep_tensors_unrotated=False, drop_tensors=False):
     
     output_name = os.path.join(outdir, os.path.basename(polydata))
     
@@ -185,6 +205,7 @@ def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
     if not _timed('read', storage_node.ReadData, fiber_node):
         raise RuntimeError('Could not load polydata file: ' + polydata)
     data = fiber_node.GetPolyData()
+    dropped = _drop_tensor_data(data) if drop_tensors else []
     if not keep_tensors_unrotated:
         names = _tensor_data_arrays(data)
         if names:
@@ -193,7 +214,11 @@ def harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
         raise RuntimeError(
             'Cannot harden polydata containing 9-component tensor/vector/normal arrays '
             'without SlicerDMRI (vtkSlicerTractographyDisplayModuleLogicPython): ' + str(polydata))
-    if data.GetNumberOfCells() == 0:
+    if data.GetNumberOfCells() == 0 and dropped:
+        wma, _ = _prepare_split_modules()
+        with _atomic_output(output_name) as tmp:
+            _timed('write', wma.io.write_polydata, data, tmp)
+    elif data.GetNumberOfCells() == 0:
         with _atomic_output(output_name) as tmp:
             _timed('write', shutil.copyfile, polydata, tmp)
     else:
@@ -264,7 +289,9 @@ def _build_arg_parser():
     parser.add_argument('--split-output-directory', default=None)
     parser.add_argument('--profile-output', default=None)
     parser.add_argument('--input-status', default=None)
-    parser.add_argument('--keep-tensors-unrotated', action='store_true')
+    tensors = parser.add_mutually_exclusive_group()
+    tensors.add_argument('--keep-tensors-unrotated', action='store_true')
+    tensors.add_argument('--drop-tensors', action='store_true')
 
     return parser
 
@@ -318,7 +345,8 @@ def main():
             harden_transform(polydata, transform_node, logic, fiber_node, storage_node,
                              args.outdir, args.split_output_directory,
                              require_tensor_free=not use_fiber_bundle,
-                             keep_tensors_unrotated=args.keep_tensors_unrotated)
+                             keep_tensors_unrotated=args.keep_tensors_unrotated,
+                             drop_tensors=args.drop_tensors)
     finally:
         _remove_fiber_node(fiber_node)
         storage = transform_node.GetStorageNode()

@@ -332,7 +332,8 @@ def create_server(cfg, manager, policy):
             input_dir: str, output_dir: str, transform: str, inverse: bool = False,
             jobs: int = 1, skip_existing: bool = False,
             engine: Literal['auto', 'pure_python', 'slicer'] = 'auto',
-            split_output_dir: Optional[str] = None, async_mode: bool = True,
+            split_output_dir: Optional[str] = None, drop_tensors: bool = False,
+            async_mode: bool = True,
             wait_timeout_s: float = 50.0, ctx: Context = None) -> Dict[str, Any]:
         """Queue a job that applies an ITK transform to every .vtp/.vtk file in input_dir
         and writes them under the same names to output_dir (wraps `wma harden`).
@@ -342,8 +343,9 @@ def create_server(cfg, manager, policy):
         arrays), 'slicer' (the server's 3D Slicer; also other transforms, and active vector
         and normal arrays), or 'auto' (pure Python if it reads every transform, else Slicer
         if the server has it). A file with tensor data (active tensors or 9-component
-        arrays; has_tensor_data in wma_inspect_tractogram) fails the job with either engine:
-        neither rotates tensors. split_output_dir also writes each file's left, right and commissural fibers
+        arrays; has_tensor_data in wma_inspect_tractogram) fails the job with either engine,
+        as neither rotates tensors; drop_tensors=True removes those arrays instead, so the
+        outputs have no tensors (other arrays are kept). split_output_dir also writes each file's left, right and commissural fibers
         to tracts_left_hemisphere/, tracts_right_hemisphere/ and tracts_commissural/
         (needs the HemisphereLocation point array). inverse=True passes -i. Existing
         output files refuse the job unless skip_existing=True, which keeps them (each
@@ -356,7 +358,8 @@ def create_server(cfg, manager, policy):
                                output_dir, transform, inverse=inverse, jobs=jobs,
                                skip_existing=skip_existing, engine=engine,
                                split_output_dir=split_output_dir,
-                               slicer_configured=bool(cfg.slicer))
+                               slicer_configured=bool(cfg.slicer),
+                               drop_tensors=drop_tensors)
         submitted = manager.submit(spec)
         if async_mode:
             return submitted

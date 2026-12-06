@@ -654,7 +654,25 @@ class ORGPipelineCLITests(unittest.TestCase):
                         patch.object(sys, 'argv', argv + ['--keep-tensors-unrotated']):
                     with self.assertRaisesRegex(RuntimeError, 'SlicerDMRI'):
                         helper.main()
+                # --drop-tensors removes them first, so the file hardens.
+                split_drop = root / 'split_drop'
+                for sub in ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural'):
+                    (split_drop / sub).mkdir(parents=True)
+                with patch.object(builtins, '__import__', side_effect=mocked_import), \
+                        patch.object(sys, 'argv', argv + ['--drop-tensors',
+                                                          '--split-output-directory', str(split_drop)]):
+                    helper.main()
             self.assertEqual(scene.GetNumberOfNodes(), 0)
+            for path in [out_tensor / 'cluster_00001.vtp'] + [
+                    split_drop / sub / 'cluster_00001.vtp'
+                    for sub in ('tracts_left_hemisphere', 'tracts_right_hemisphere')]:
+                dropped = wma.io.read_polydata(str(path))
+                self.assertEqual(wma.transform.tensor_data_arrays(dropped), [], path)
+                self.assertIsNotNone(dropped.GetPointData().GetArray('HemisphereLocation'))
+            dropped = wma.io.read_polydata(str(out_tensor / 'cluster_00001.vtp'))
+            np.testing.assert_allclose(vtk_to_numpy(dropped.GetPoints().GetData())[0],
+                                       np.asarray(coords[0][0]) - np.array([2.0, -3.0, 4.0]),
+                                       atol=1e-5)
 
     def test_org_slicer_hardening_keeps_tensors_unrotated(self):
         # ORG hardens clusters back to subject space, where the input tensors are

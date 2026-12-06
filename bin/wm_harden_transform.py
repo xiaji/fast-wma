@@ -46,7 +46,12 @@ def _build_arg_parser():
                         help='Also write hemisphere subsets from each hardened file.')
     parser.add_argument('--pure-python', action='store_true', dest='pure_python',
                         help='Apply ITK affine, BSpline, or Composite (.tfm/.h5) transforms directly in Python (tensor-free polydatas only).')
-    parser.add_argument('--keep-tensors-unrotated', action='store_true',
+    tensors = parser.add_mutually_exclusive_group()
+    tensors.add_argument('--drop-tensors', action='store_true',
+                         help='Remove tensor data (active tensors and 9-component arrays) '
+                              'before hardening, so the outputs have no tensors. Without it '
+                              'files with tensor data are refused: no engine rotates tensors.')
+    tensors.add_argument('--keep-tensors-unrotated', action='store_true',
                         help='Harden files with tensor data (active tensors or 9-component '
                              'arrays) with 3D Slicer and keep the tensor values as they are '
                              '(Slicer does not rotate them). Without it such files are refused. '
@@ -65,7 +70,7 @@ def _build_arg_parser():
 
 def _run_slicer(polydata, transform, inverse, slicer_path, helper, outdir, partition,
                 partitions, log, split_output_dir=None, profile_output=None, input_status=None,
-                no_xvfb=False, keep_tensors_unrotated=False):
+                no_xvfb=False, keep_tensors_unrotated=False, drop_tensors=False):
     command = [str(slicer_path), '--no-main-window', '--disable-modules',
                '--python-script', helper,
                str(polydata), str(transform), str(int(inverse)), str(outdir),
@@ -78,6 +83,8 @@ def _run_slicer(polydata, transform, inverse, slicer_path, helper, outdir, parti
         command.extend(['--input-status', str(input_status)])
     if keep_tensors_unrotated:
         command.append('--keep-tensors-unrotated')
+    if drop_tensors:
+        command.append('--drop-tensors')
     command.extend(['--python-code', 'slicer.app.quit()'])
     use_xvfb = (
         not no_xvfb
@@ -195,14 +202,18 @@ def _set_ras_space_field(polydata):
 
 
 def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
-                     split_output_dir=None, allow_fallback=False, keep_tensors_unrotated=False):
+                     split_output_dir=None, allow_fallback=False, keep_tensors_unrotated=False,
+                     drop_tensors=False):
     cached_polydatas = {}
+    cached_dropped = {}  # tensor arrays already removed from a cached polydata
     if allow_fallback:
         for pd_path in inputs:
             out_name = outdir / Path(pd_path).name
             if out_name.exists():
                 continue
             pd = wma.io.read_polydata(str(pd_path))
+            if drop_tensors:
+                cached_dropped[str(pd_path)] = wma.transform.drop_tensor_data(pd)
             if not keep_tensors_unrotated and wma.transform.has_tensor_data(pd):
                 raise RuntimeError(wma.transform.tensor_data_error(pd_path, pd))
             if wma.transform.has_tensor_arrays(pd):
@@ -236,6 +247,8 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
             pd = cached_polydatas.pop(str(pd_path), None)
             if pd is None:
                 pd = wma.io.read_polydata(str(pd_path))
+            dropped = ((cached_dropped.pop(str(pd_path), []) + wma.transform.drop_tensor_data(pd))
+                       if drop_tensors else [])
             if wma.transform.has_tensor_data(pd):
                 raise RuntimeError(wma.transform.tensor_data_error(pd_path, pd))
             if wma.transform.has_tensor_arrays(pd):
@@ -245,7 +258,8 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
             is_lps = _is_lps_polydata(pd)
             if pd.GetNumberOfCells() == 0 and not is_lps:
                 with wma.io.atomic_output(out_name) as tmp:
-                    if os.path.splitext(str(out_name))[1] == os.path.splitext(str(pd_path))[1]:
+                    if (not dropped and os.path.splitext(str(out_name))[1]
+                            == os.path.splitext(str(pd_path))[1]):
                         shutil.copyfile(str(pd_path), tmp)
                     else:
                         wma.io.write_polydata(pd, tmp)
@@ -349,6 +363,9 @@ def main():
     prepare_seconds = None
     expected = {Path(path).name for path in inputs}
 
+    if args.drop_tensors:
+        print('Tensor data (active tensors and 9-component arrays) is left out of the '
+              'outputs (--drop-tensors).', flush=True)
     if pure_python_requested or auto_requested:
         transform_cache = _load_pure_python_transforms(
             transform_list, args.inverse_transform, allow_fallback=auto_requested)
@@ -363,7 +380,8 @@ def main():
                     raise RuntimeError('Prepared input filenames do not match the catalogue.')
             if _run_pure_python(inputs, transform_list, transform_cache, outdir,
                                 workers, split_output_dir, allow_fallback=auto_requested,
-                                keep_tensors_unrotated=args.keep_tensors_unrotated):
+                                keep_tensors_unrotated=args.keep_tensors_unrotated,
+                                drop_tensors=args.drop_tensors):
                 actual = {Path(path).name for path in wma.io.list_vtk_files(str(outdir))}
                 if not expected.issubset(actual):
                     raise RuntimeError('Transformed files are missing in ' + str(outdir))
@@ -387,6 +405,8 @@ def main():
     xvfb_kw = {'no_xvfb': True} if args.no_xvfb else {}
     if args.keep_tensors_unrotated:
         xvfb_kw['keep_tensors_unrotated'] = True
+    if args.drop_tensors:
+        xvfb_kw['drop_tensors'] = True
     runs = [partial(_run_slicer, polydata, transform, args.inverse_transform, slicer_path, helper,
             outdir, index, count, logs/('worker_%04d.log' % task), split_output_dir,
             logs/('worker_%04d.json' % task) if args.profile else None, status, **xvfb_kw)
