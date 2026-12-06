@@ -195,7 +195,7 @@ Docker volume. Without that, it is lost with the container. `wma_doctor` shows
 | `wma_list_atlas_tracts` | read-only | Lists the tract files a parcellation writes (`T_AF_left.vtp` and so on), per hemisphere folder. Each name is also the tract key in `qc_summary.json`. Without `atlas_dir`, the names come from the built-in list of the family (ORG 74, East-West 76, NABA 78). With `atlas_dir`, they come from the atlas itself, with extra `T_*.mrml` tracts and cluster counts |
 | `wma_inspect_transform` | read-only | Checks an ITK transform (`.tfm`, `.txt`, `.h5`) before a job uses it: block types, parameter counts, and whether pure-Python hardening reads it. If it does not, the job needs the server's 3D Slicer (`--slicer`), and the reply says whether the server has one. A directory needs `case_id`, as in a job |
 | `wma_compare_qc` | read-only | Compares the QC summaries of several subjects (directories, files or a batch summary): retained fibers, empty tracts, time. Flags failed and skipped subjects, low retention, slow runs, tracts that are empty here but not in most other subjects, and missing tract files. `tract_filter` adds per-tract fiber columns |
-| `wma_cancel_job` | changes a job | Cancels a queued job: it does not run, and its output target is free again. A running or finished job is left as it is; the reply has `cancelled: false` and the reason |
+| `wma_cancel_job` | changes a job | Cancels a queued job (`cancelled: true`), or asks a running job to stop (`cancel_requested: true`): a harden job's subprocess is stopped at once, a subject or batch job stops when its current stage ends. The job ends `cancelled` and its output target is free again. A finished job is left as it is |
 | `wma_clear_pipeline_cache` | frees memory | Closes the cached pipelines to free their GPU memory on a shared GPU. A running job keeps its pipeline until it ends; then that pipeline is closed too. The next job loads its atlas again |
 
 `wma_parcellate_subject` takes the same settings as `parcellate_subject()` in the
@@ -285,8 +285,8 @@ are checked against the allowed roots and fixed at submit time.
   | 6 | `output` | `tract_assembly`, then `qc_summary.json` and the publish |
 
   A running job shows the stage it is in. A finished job shows the last stage it
-  entered, so a failed job shows where it failed. A queued or cancelled job has no
-  stage.
+  entered, so a failed or cancelled job shows where it stopped. A job cancelled while
+  queued has no stage.
 - A batch job goes through `prepare` once, then stages 2–6 for each subject. Its
   status adds `case_id` and `subject_index` of `subject_count` for the subject in
   progress. Its `stage_history` covers that subject only. A skipped subject
@@ -361,9 +361,26 @@ are checked against the allowed roots and fixed at submit time.
   - `--no-job-store` (or `WMA_MCP_JOB_STORE=off`) keeps the table in memory only.
   The outputs and `qc_summary.json` stay on disk either way; read them with
   `wma_read_qc`, or compare several subjects with `wma_compare_qc`.
-- `wma_cancel_job` cancels a queued job of any kind (status `cancelled`). A running
-  job cannot be stopped: it runs to the end. A batch stops only between subjects, and
-  only on a failure without `continue_on_error`. On shutdown (end of stdio input; Ctrl-C or
+- `wma_cancel_job` cancels a queued job of any kind (status `cancelled`). On a
+  running job it sets `cancel_requested: true` (also in `wma_job_status` while the
+  job runs). The job then ends with status `cancelled` and `error: null`; its
+  `stage` is the stage it stopped in.
+  - Subject and batch jobs stop at the next stage boundary. There is no stop point
+    inside a stage or during the atlas load (`prepare`), so the stop can take as long
+    as the current stage. A cancel in the last stage (`output`) comes too late: the
+    job succeeds.
+  - The stopped subject's `.staging_*` directory is removed and nothing of it is
+    published. In a batch, subjects already published stay, the subjects after it
+    do not run, and `batch_qc_summary.json` is written with the subject records so
+    far (the stopped one has status `interrupted`). `result` then has the batch
+    counts. To finish the batch, submit it again with `skip_existing=true`.
+  - The cached pipeline is kept: the next job does not load the atlas again.
+  - A harden job's subprocess (and its 3D Slicer workers) is stopped at once. The
+    files it already wrote stay in `output_dir`, and the last one may be cut short.
+    The run did not finish if `output_dir` has no `transform_complete.log`. Remove
+    those files before you run the job again: `skip_existing=true` keeps them as
+    they are.
+- On shutdown (end of stdio input; Ctrl-C or
   SIGTERM in HTTP mode) the server fails queued jobs and closes cached pipelines. A job cut off by the shutdown leaves its
   `.staging_*` directory; the next job for the same case removes it.
 - Before a job starts, the server removes `.staging_<case_id>_<pid>` directories of
@@ -605,5 +622,4 @@ Open items, in planned order:
   split; the points matched pure Python. The tests in CI use a stand-in for Slicer.
 - Not tested: the GPU image under Docker with the NVIDIA Container Toolkit. The GPU
   image ran under udocker and Apptainer; the Docker check in CI uses the CPU image.
-- Cancelling a running job. The pipeline has no stop point between its stages.
 - Not planned: OAuth or multi-user access, and Slurm or Kubernetes scheduling.

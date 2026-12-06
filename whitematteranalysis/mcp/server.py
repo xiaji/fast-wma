@@ -36,7 +36,8 @@ _INSTRUCTIONS = (
     'wma_wait_job waits for any job and sends MCP progress per stage while it waits. '
     'wma_parcellate_batch runs several subjects in one job with the atlas loaded once; '
     'wma_harden_transform applies an ITK transform to a directory of tractograms. '
-    'wma_cancel_job cancels a queued job; wma_clear_pipeline_cache frees the GPU '
+    'wma_cancel_job cancels a queued job or stops a running one; '
+    'wma_clear_pipeline_cache frees the GPU '
     'memory of cached pipelines. Before a job: wma_list_atlas_tracts gives the tract '
     'names for tract_filter, wma_inspect_transform checks a transform file. After '
     'several jobs: wma_compare_qc flags outlier subjects.')
@@ -410,8 +411,12 @@ def create_server(cfg, manager, policy):
         return manager.list_jobs(status=status, limit=limit)
 
     async def wma_cancel_job(job_id: str) -> Dict[str, Any]:
-        """Cancel a queued job: it will not run, and its output target is free again.
-        A running or finished job is left as it is (cancelled=false, with the reason)."""
+        """Cancel a job. A queued job will not run (cancelled=true). A running job gets
+        cancel_requested=true: a harden job's subprocess is stopped at once; a subject or
+        batch job stops when its current stage ends (no stop point inside a stage), its
+        staging directory is removed, and subjects already published stay. The job then
+        ends with status 'cancelled' and its output target is free again. A finished job
+        is left as it is."""
         return manager.cancel(job_id)
 
     async def wma_clear_pipeline_cache() -> Dict[str, Any]:

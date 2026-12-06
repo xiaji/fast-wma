@@ -2,7 +2,8 @@
 
 One worker thread runs jobs in FIFO order (one subject, a batch of subjects,
 or a transform hardening, in pure Python or with 3D Slicer), an output-target table rejects two live
-jobs for the same ``<output_dir>/<case_id>``, a queued job can be cancelled, an
+jobs for the same ``<output_dir>/<case_id>``, a job can be cancelled (a running
+one at its next stage boundary), an
 LRU cache keeps ``ORGParcellationPipeline`` instances (and can be cleared to free
 GPU memory), a stdout tee feeds each job's log, stale
 ``.staging_<case_id>_<pid>`` directories of dead processes are removed before a
@@ -11,6 +12,7 @@ job starts, and an optional ``JobStore`` keeps the job table across restarts.
 
 import collections
 import datetime
+import json
 import os
 from pathlib import Path
 import queue
@@ -57,6 +59,13 @@ def job_stages(kind='subject'):
         return (HARDEN_STAGE,)
     from ..pipelines.org import PIPELINE_STAGES  # lazy: keeps this module light
     return (PREPARE_STAGE,) + tuple(PIPELINE_STAGES)
+
+
+class JobCancelled(BaseException):
+    """Raised from a job's progress callback to stop it at a stage boundary.
+
+    Not an ``Exception``: the pipeline's ``_report_stage`` lets it through, and
+    ``run()`` removes its staging directory as for any error."""
 
 
 class BatchSubjectsFailed(RuntimeError):
@@ -439,6 +448,8 @@ def _default_pipeline_factory(**kwargs):
 
 def _is_fatal(exc):
     """True if a pipeline that raised ``exc`` should not be reused (§5.2)."""
+    if isinstance(exc, JobCancelled):
+        return False  # raised between stages; the resident atlas is intact
     if not isinstance(exc, Exception) or isinstance(exc, MemoryError):
         return True  # SystemExit, KeyboardInterrupt, ...
     return type(exc).__name__ == 'OutOfMemoryError' or 'out of memory' in str(exc).lower()
@@ -622,6 +633,7 @@ class Job(object):
         # MCP progress, one (progress, total, message) per stage entered; progress
         # only increases. Not stored in the job store.
         self.progress_events = []
+        self.cancel_requested = False  # wma_cancel_job on a running job
 
     @property
     def elapsed_seconds(self):
@@ -819,27 +831,50 @@ class JobManager(object):
             }
 
     def cancel(self, job_id):
-        """Cancel a queued job. A running or finished job is left as it is."""
+        """Cancel a job. A queued job ends at once. A running harden job's
+        subprocess is stopped at once; a running subject or batch job stops at
+        its next stage boundary (the pipeline has no stop point inside a stage)."""
+        child = None
         with self._lock:
             self._ensure_worker()
             job = self._get(job_id)
             previous = job.status
+            requested = False
             if previous == 'queued':
                 job.log.append('[wma-mcp] cancelled while queued')
                 self._finish(job, status='cancelled')
                 message = 'The queued job was cancelled; its output target is free again.'
             elif previous == 'running':
-                message = ('The job is running and cannot be cancelled; only queued jobs '
-                           'can. It runs to the end, or until the server stops.')
+                requested = True
+                if not job.cancel_requested:
+                    job.cancel_requested = True
+                    job.log.append(f'[wma-mcp] cancel requested in stage {job.stage}')
+                if job.kind == 'harden':
+                    child = self._child if self._current is job else None
+                    message = ('The harden subprocess is being stopped. Files it wrote stay '
+                               'in output_dir, and the last one may be cut short (there is '
+                               f'no {HARDEN_MARKER}): remove them before you run the job '
+                               'again; skip_existing=True would keep them.')
+                else:
+                    message = ('The job stops when its current stage ends (no stop point '
+                               'inside a stage); its staging directory is removed and '
+                               'nothing more is published. A cancel in the last stage '
+                               '(output) lets the job succeed. Use wma_wait_job or '
+                               'wma_job_status to see it end.')
             else:
                 message = f'The job already ended ({previous}).'
-            return {
+            reply = {
                 'job_id': job.job_id,
                 'cancelled': previous == 'queued',
+                'cancel_requested': requested,
                 'previous_status': previous,
                 'status': job.status,
                 'message': message,
             }
+        # Outside the lock: the stop can wait up to 10 s for the process group.
+        if child is not None and child.poll() is None:
+            _stop_process_tree(child)
+        return reply
 
     def clear_pipeline_cache(self):
         """Close the cached pipelines to free their GPU and host memory."""
@@ -941,7 +976,7 @@ class JobManager(object):
             'reg_mode': job.spec['reg_mode'],
             'queue_position': self._queue_position(job),
             # Running: the current stage. Ended: the last stage entered (where a
-            # failed job stopped). Queued or cancelled: None.
+            # failed or cancelled job stopped). Queued, or cancelled while queued: None.
             'stage': job.stage,
             'stage_index': stages.index(job.stage) + 1 if job.stage in stages else None,
             'stage_count': len(stages),
@@ -951,6 +986,8 @@ class JobManager(object):
             'elapsed_seconds': job.elapsed_seconds,
             'output_dir': job.spec['target'],
         }
+        if job.cancel_requested and job.status == 'running':
+            out['cancel_requested'] = True
         if job.kind == 'batch':
             case_ids = job.spec['case_ids']
             out['subject_index'] = (case_ids.index(job.subject) + 1
@@ -977,6 +1014,12 @@ class JobManager(object):
                 break
             del self._jobs[job_id]
             excess -= 1
+
+    def _enter_stage(self, job, stage, subject=None):
+        """The pipeline's progress callback: stop here if a cancel was requested."""
+        if job.cancel_requested:
+            raise JobCancelled(f'cancelled before stage {stage}')
+        self._set_stage(job, stage, subject)
 
     def _set_stage(self, job, stage, subject=None):
         """Record that ``job`` entered ``stage`` (called on the worker thread).
@@ -1076,15 +1119,19 @@ class JobManager(object):
                 job._t_start = time.monotonic()
                 self._current = job
                 self._save()
-            result = error = None
+            result = error = status = None
             try:
                 result = self._execute(job)
             except BaseException as exc:  # SystemExit from legacy exit() must not kill the worker
-                error = {'type': type(exc).__name__, 'message': str(exc)}
                 result = getattr(exc, 'job_result', None)
+                if isinstance(exc, JobCancelled):
+                    status = 'cancelled'
+                    job.log.append(f'[wma-mcp] cancelled in stage {job.stage}')
+                else:
+                    error = {'type': type(exc).__name__, 'message': str(exc)}
             finally:
                 with self._lock:
-                    self._finish(job, result=result, error=error)
+                    self._finish(job, result=result, error=error, status=status)
                     self._current = None
 
     def _execute(self, job):
@@ -1101,12 +1148,17 @@ class JobManager(object):
         override = spec.get('nonrigid_analytic_grad')
         if override is not None:
             os.environ[NONRIG_ENV] = '1' if override else '0'
+        started = time.time()
         try:
             if job.kind == 'batch':
                 res = self._cache.run_batch(
-                    spec, progress=lambda cid, stage: self._set_stage(job, stage, cid))
+                    spec, progress=lambda cid, stage: self._enter_stage(job, stage, cid))
             else:
-                res = self._cache.run(spec, progress=lambda stage: self._set_stage(job, stage))
+                res = self._cache.run(spec, progress=lambda stage: self._enter_stage(job, stage))
+        except JobCancelled as exc:
+            if job.kind == 'batch':
+                exc.job_result = _cancelled_batch_result(spec, started)
+            raise
         finally:
             if override is not None:
                 if old_env is None:
@@ -1160,6 +1212,8 @@ class JobManager(object):
             parts = [p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p]
             if str(repo_root) not in parts:
                 env['PYTHONPATH'] = os.pathsep.join([str(repo_root)] + parts)
+        if job.cancel_requested:
+            raise JobCancelled('cancelled before the harden subprocess started')
         job.log.append('[wma-mcp] run: ' + ' '.join(cmd))
         # fds 0 and 1 may carry JSON-RPC (stdio): the child gets /dev/null and a pipe.
         # Its own session, so a stop reaches the Slicer workers and xvfb-run too.
@@ -1168,7 +1222,7 @@ class JobManager(object):
                                 errors='replace', start_new_session=(os.name == 'posix'))
         with self._lock:
             self._child = proc
-            stopping = self._closed
+            stopping = self._closed or job.cancel_requested
         try:
             if stopping:
                 _stop_process_tree(proc)
@@ -1186,6 +1240,8 @@ class JobManager(object):
             # run: stop them before the job ends and releases its outputs.
             _end_process_group(proc)
         output_root = Path(spec['output_root'])
+        if returncode != 0 and job.cancel_requested:
+            raise JobCancelled(f'{HARDEN_SCRIPT} stopped by wma_cancel_job (exit code {returncode})')
         if returncode != 0:
             last = next((line for line in reversed(job.log) if line.strip()), '')
             if spec.get('engine') == 'slicer':
@@ -1274,12 +1330,10 @@ def _targets(spec):
     return list(spec.get('targets') or [spec['target']])
 
 
-def _batch_result(res):
-    """Compact result of a batch job; raise ``BatchSubjectsFailed`` if a subject failed."""
-    summary = res.summary
-    result = {
-        'output_dir': str(res.output_root),
-        'summary_path': str(res.summary_path),
+def _batch_counts(summary, output_root, summary_path, errors):
+    return {
+        'output_dir': str(output_root),
+        'summary_path': str(summary_path),
         'total_subjects': summary['total_subjects'],
         'succeeded_subjects': summary['succeeded_subjects'],
         'failed_subjects': summary['failed_subjects'],
@@ -1287,14 +1341,35 @@ def _batch_result(res):
         'total_wall_seconds': summary['total_wall_seconds'],
         'subjects': [{'case_id': rec['case_id'], 'status': rec['status']}
                      for rec in summary['subjects']],
-        'errors': dict(res.errors),
+        'errors': dict(errors),
     }
+
+
+def _batch_result(res):
+    """Compact result of a batch job; raise ``BatchSubjectsFailed`` if a subject failed."""
+    result = _batch_counts(res.summary, res.output_root, res.summary_path, res.errors)
     if result['failed_subjects']:
         # Mirrors `wma org` batch, which exits 1 when a subject failed.
         raise BatchSubjectsFailed(
             f"{result['failed_subjects']} of {result['total_subjects']} subjects failed; "
             f"see result.errors and {result['summary_path']}", result)
     return result
+
+
+def _cancelled_batch_result(spec, started):
+    """The counts of a cancelled batch, from the ``batch_qc_summary.json`` that
+    ``run_batch`` wrote as it stopped; None if this run wrote none (an older file
+    is not this job's result)."""
+    path = Path(spec['output_root']) / BATCH_SUMMARY
+    try:
+        if path.stat().st_mtime < started - 1:
+            return None
+        summary = json.loads(path.read_text(encoding='utf-8'))
+        errors = {rec['case_id']: rec['error'] for rec in summary['subjects']
+                  if rec.get('status') == 'failed' and 'error' in rec}
+        return _batch_counts(summary, spec['output_root'], path, errors)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 class LogTee(object):
