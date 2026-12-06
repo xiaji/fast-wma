@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -905,7 +906,7 @@ class JobManagerTests(_TmpDirCase):
         self.assertIsNotNone(st['stage_history'][-1]['seconds'])
         self.assertEqual(st['error']['message'], 'outlier step broke')
 
-    def test_cancel_only_queued_jobs(self):
+    def test_cancel_queued_and_running_jobs(self):
         started, release = self._blocker('sub-01')
         ran = []
         self.reg.actions['sub-02'] = lambda: ran.append('sub-02')
@@ -925,27 +926,87 @@ class JobManagerTests(_TmpDirCase):
         self.assertIsNone(status['started_at'])
         self.assertTrue(self.mgr.is_done(queued))
         self.assertEqual(self.mgr.status(last)['queue_position'], 1)
-        # A second cancel changes nothing; a running job is not cancelled.
+        # A second cancel changes nothing; a running job stops at its next stage.
         again = self.mgr.cancel(queued)
         self.assertEqual((again['cancelled'], again['status']), (False, 'cancelled'))
         busy = self.mgr.cancel(running)
-        self.assertEqual((busy['cancelled'], busy['status']), (False, 'running'))
-        self.assertIn('only queued jobs', busy['message'])
+        self.assertEqual((busy['cancelled'], busy['cancel_requested'], busy['status']),
+                         (False, True, 'running'))
+        self.assertIn('current stage ends', busy['message'])
+        self.assertTrue(self.mgr.status(running)['cancel_requested'])
         # The cancelled job's output target is free for a new job.
         resubmitted = self.mgr.submit(self._spec('sub-02'))['job_id']
         self.assertEqual([j['job_id'] for j in self.mgr.list_jobs(status='cancelled')['jobs']],
                          [queued])
 
         release.set()
-        for job_id in (running, last, resubmitted):
+        self.assertTrue(self.mgr.wait(running, 30))
+        stopped = self.mgr.status(running)
+        # Cancelled before its first pipeline stage: nothing ran, no error.
+        self.assertEqual((stopped['status'], stopped['stage'], stopped['error'], stopped['result']),
+                         ('cancelled', 'prepare', None, None))
+        for job_id in (last, resubmitted):
             self.assertTrue(self.mgr.wait(job_id, 30))
             self.assertEqual(self.mgr.status(job_id)['status'], 'succeeded')
         self.assertEqual(ran, ['sub-02'])  # only the resubmitted job ran
         self.assertEqual(self.mgr.status(queued)['status'], 'cancelled')
         done = self.mgr.cancel(running)
-        self.assertEqual((done['cancelled'], done['status']), (False, 'succeeded'))
+        self.assertEqual((done['cancelled'], done['cancel_requested'], done['status']),
+                         (False, False, 'cancelled'))
+        self.assertEqual(self.mgr.cancel(last)['status'], 'succeeded')
         with self.assertRaises(KeyError):
             self.mgr.cancel('wma-unknown')
+
+    def _stage_blocker(self, cid, stage):
+        entered, release = threading.Event(), threading.Event()
+
+        def hook():
+            entered.set()
+            release.wait(30)
+        self.reg.stage_hooks.setdefault(cid, {})[stage] = hook
+        return entered, release
+
+    def test_cancel_stops_a_running_job_at_the_next_stage(self):
+        store = self.tmp / 'state' / 'jobs.json'
+        mgr, _ = self._store_manager(store)
+        try:
+            entered, release = self._stage_blocker('sub-01', 'registration')
+            job_id = mgr.submit(self._spec('sub-01'))['job_id']
+            self.assertTrue(entered.wait(10))
+            res = mgr.cancel(job_id)
+            self.assertEqual((res['cancel_requested'], res['status']), (True, 'running'))
+            release.set()
+            self.assertTrue(mgr.wait(job_id, 30))
+            st = mgr.status(job_id, tail_log_lines=50)
+            self.assertEqual((st['status'], st['stage'], st['error'], st['result']),
+                             ('cancelled', 'registration', None, None))
+            self.assertEqual([h['stage'] for h in st['stage_history']],
+                             ['prepare', 'load_input', 'registration'])
+            self.assertIn('[wma-mcp] cancelled in stage registration', st['log_tail'])
+            # The resident pipeline is kept: the next job reuses it.
+            self.assertFalse(self.reg.built[0].closed)
+            again = self._run('sub-01', mgr=mgr)
+            self.assertEqual(again['status'], 'succeeded')
+            self.assertEqual(len(self.reg.built), 1)
+        finally:
+            mgr.shutdown(timeout=10)
+        mgr2, _ = self._store_manager(store)
+        try:
+            back = mgr2.status(job_id)
+            self.assertEqual((back['status'], back['stage'], back['error']),
+                             ('cancelled', 'registration', None))
+            self.assertNotIn('cancel_requested', back)
+        finally:
+            mgr2.shutdown(timeout=10)
+
+    def test_cancel_in_the_last_stage_lets_the_job_succeed(self):
+        entered, release = self._stage_blocker('sub-01', 'output')
+        job_id = self.mgr.submit(self._spec('sub-01'))['job_id']
+        self.assertTrue(entered.wait(10))
+        self.assertTrue(self.mgr.cancel(job_id)['cancel_requested'])
+        release.set()
+        self.assertTrue(self.mgr.wait(job_id, 30))
+        self.assertEqual(self.mgr.status(job_id)['status'], 'succeeded')
 
     def test_clear_pipeline_cache(self):
         self._run('sub-01')
@@ -1307,6 +1368,39 @@ class JobManagerTests(_TmpDirCase):
         if 'input_files' not in kw:
             kw.setdefault('input_dir', str(self.data))
         return jobs.prepare_batch_request(self.policy, str(self.out), **kw)
+
+    def test_cancel_a_running_batch(self):
+        entered, release = self._stage_blocker('sub-02', 'clustering')
+        job_id = self.mgr.submit(self._batch_spec())['job_id']
+        self.assertTrue(entered.wait(10))
+        self.assertTrue(self.mgr.cancel(job_id)['cancel_requested'])
+        release.set()
+        self.assertTrue(self.mgr.wait(job_id, 30))
+        st = self.mgr.status(job_id)
+        self.assertEqual((st['status'], st['case_id'], st['stage'], st['error']),
+                         ('cancelled', 'sub-02', 'clustering', None))
+        self.assertIsNone(st['result'])  # this fake writes no batch_qc_summary.json
+        self.assertEqual([cid for cid, _ in self.reg.run_settings], ['sub-01', 'sub-02'])
+        self.assertFalse(self.reg.built[0].closed)
+
+    def test_cancelled_batch_result_reads_only_this_runs_summary(self):
+        spec = self._batch_spec()
+        path = self.out / 'batch_qc_summary.json'
+        started = time.time()
+        self.assertIsNone(jobs._cancelled_batch_result(spec, started))
+        self.out.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            'total_subjects': 3, 'succeeded_subjects': 1, 'failed_subjects': 0,
+            'skipped_subjects': 0, 'total_wall_seconds': 1.5,
+            'subjects': [{'case_id': 'sub-01', 'status': 'ok'},
+                         {'case_id': 'sub-02', 'status': 'interrupted',
+                          'error': 'JobCancelled: cancelled before stage clustering'}]}))
+        res = jobs._cancelled_batch_result(spec, started)
+        self.assertEqual((res['total_subjects'], res['succeeded_subjects'], res['errors']),
+                         (3, 1, {}))
+        self.assertEqual(res['subjects'][1], {'case_id': 'sub-02', 'status': 'interrupted'})
+        os.utime(path, (started - 600, started - 600))  # a summary of an earlier run
+        self.assertIsNone(jobs._cancelled_batch_result(spec, started))
 
     def test_batch_request_checks(self):
         spec = self._batch_spec()
@@ -1777,6 +1871,60 @@ class HardenJobTests(_TmpDirCase):
         else:
             os.kill(pid, 9)
             self.fail('the Slicer worker outlived the server shutdown')
+
+    def _wait_for_pid(self, pid_file):
+        for _ in range(400):
+            if pid_file.is_file() and pid_file.read_text():
+                return int(pid_file.read_text())
+            threading.Event().wait(0.05)
+        self.fail('the fake Slicer did not start')
+
+    def _assert_gone(self, pid):
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            threading.Event().wait(0.05)
+        os.kill(pid, 9)
+        self.fail('the Slicer worker outlived the cancel')
+
+    def test_cancel_stops_a_running_harden_job(self):
+        calls = self._slicer_manager('hang')
+        job_id = self.mgr.submit(jobs.prepare_harden_request(
+            self.policy, str(self.inp), str(self.out), str(self.tfm), engine='slicer',
+            slicer_configured=True))['job_id']
+        pid = self._wait_for_pid(Path(str(calls) + '.pid'))
+        t0 = time.monotonic()
+        res = self.mgr.cancel(job_id)
+        self.assertEqual((res['cancel_requested'], res['status']), (True, 'running'))
+        self.assertIn('remove them', res['message'])
+        self.assertTrue(self.mgr.wait(job_id, 30))
+        self.assertLess(time.monotonic() - t0, 20)  # the fake sleeps 60 s
+        st = self.mgr.status(job_id)
+        self.assertEqual((st['status'], st['stage'], st['error']), ('cancelled', 'harden', None))
+        self._assert_gone(pid)
+        # The output target is free again.
+        self.mgr.submit(self._spec(skip_existing=True))
+
+    def test_cancel_before_the_harden_subprocess_starts(self):
+        reached, release = threading.Event(), threading.Event()
+        real = self.mgr._harden_command
+
+        def slow_command(spec):
+            reached.set()
+            release.wait(30)
+            return real(spec)
+        with mock.patch.object(self.mgr, '_harden_command', side_effect=slow_command):
+            job_id = self.mgr.submit(self._spec())['job_id']
+            self.assertTrue(reached.wait(10))
+            self.assertTrue(self.mgr.cancel(job_id)['cancel_requested'])
+            release.set()
+            self.assertTrue(self.mgr.wait(job_id, 30))
+        st = self.mgr.status(job_id, tail_log_lines=50)
+        self.assertEqual((st['status'], st['error']), ('cancelled', None))
+        self.assertFalse(any(line.startswith('[wma-mcp] run: ') for line in st['log_tail']))
+        self.assertFalse(self.out.exists() and any(self.out.iterdir()))
 
     def test_job_matches_in_process_hardening(self):
         for inverse in (False, True):

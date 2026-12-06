@@ -128,6 +128,53 @@ class PipelinesSDKTests(unittest.TestCase):
                 self.assertEqual(res.qc_summary['retained_clustered_fibers'],
                                  plain.qc_summary['retained_clustered_fibers'])
 
+    def test_progress_base_exception_stops_the_run_and_leaves_no_output(self):
+        from whitematteranalysis.pipelines.org import PIPELINE_STAGES
+
+        class Stop(BaseException):
+            pass
+
+        with tempfile.TemporaryDirectory(prefix='wma_sdk_stop_') as tmp:
+            root = Path(tmp)
+            atlas_dir = root / 'atlas'
+            _build_synthetic_org_atlas(atlas_dir)
+            subj = root / 'sub-A.vtp'
+            _write_synthetic_subject(subj, seed_offset=1)
+            with ORGParcellationPipeline(atlas_dir, gpu=False, jobs=1, keep_resident=True) as pipe:
+                plain = pipe.run(subj, root / 'plain')
+                for stage in PIPELINE_STAGES:
+                    with self.subTest(stage=stage):
+                        def stop_at(name, stage=stage):
+                            if name == stage:
+                                raise Stop(stage)
+                        out = root / f'stopped-{stage}'
+                        with self.assertRaises(Stop):
+                            pipe.run(subj, out, progress=stop_at)
+                        left = sorted(p.name for p in out.iterdir()) if out.exists() else []
+                        self.assertEqual(left, [])  # no sub-A/, no .staging_*
+                # The same resident pipeline still gives the plain result.
+                again = pipe.run(subj, root / 'again')
+
+                # A batch records the stopped subject and writes its summary.
+                inputs = [('sub-A', subj), ('sub-B', subj), ('sub-C', subj)]
+
+                def stop_b(cid, name):
+                    if cid == 'sub-B' and name == 'clustering':
+                        raise Stop('sub-B')
+                with self.assertRaises(Stop):
+                    pipe.run_batch(inputs, root / 'batch', progress=stop_b)
+            self.assertEqual(again.qc_summary['tracts'], plain.qc_summary['tracts'])
+            self.assertEqual(again.qc_summary['retained_clustered_fibers'],
+                             plain.qc_summary['retained_clustered_fibers'])
+            summary = json.loads((root / 'batch' / 'batch_qc_summary.json').read_text())
+            self.assertEqual((summary['total_subjects'], summary['succeeded_subjects'],
+                              summary['failed_subjects']), (3, 1, 0))
+            self.assertEqual([(r['case_id'], r['status']) for r in summary['subjects']],
+                             [('sub-A', 'ok'), ('sub-B', 'interrupted')])
+            self.assertEqual(summary['subjects'][1]['error'], 'Stop: sub-B')
+            self.assertEqual(sorted(p.name for p in (root / 'batch').iterdir()),
+                             ['batch_qc_summary.json', 'sub-A'])
+
     def test_run_batch_progress_names_each_subject(self):
         from whitematteranalysis.pipelines.org import PIPELINE_STAGES
         with tempfile.TemporaryDirectory(prefix='wma_sdk_batch_progress_') as tmp:

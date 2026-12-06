@@ -100,7 +100,7 @@ class BatchSubjectRecord(TypedDict, total=False):
     case_id: str
     input_file: str
     output_dir: str
-    status: Literal['ok', 'failed', 'skipped']
+    status: Literal['ok', 'failed', 'skipped', 'interrupted']
     total_seconds: float
     retained_clustered_fibers: Optional[int]  # None for a skipped subject with an old qc_summary
     stage_timings_s: Dict[str, float]
@@ -1050,7 +1050,11 @@ PIPELINE_STAGES = ('load_input', 'registration', 'clustering', 'outlier_removal'
 
 
 def _report_stage(progress, stage):
-    """Call ``progress(stage)``; a failing callback must not fail the run."""
+    """Call ``progress(stage)``; a failing callback must not fail the run.
+
+    Only an ``Exception`` is caught: a ``BaseException`` that is not one (a
+    caller's stop request, ``KeyboardInterrupt``) stops the run here, at a stage
+    boundary."""
     if progress is None:
         return
     try:
@@ -1635,7 +1639,10 @@ def _run_batch_loop(input_paths, output_root, run_one, *, atlas_dir, atlas_famil
     Shared by ``ORGParcellationPipeline.run_batch`` and the ``wma org`` batch CLI.
     Writes ``batch_qc_summary.json`` (also before re-raising when
     ``continue_on_error`` is false) and returns
-    ``(summary, summary_path, results, errors, failed)``.
+    ``(summary, summary_path, results, errors, failed)``. A ``BaseException`` that
+    is not an ``Exception`` (a stop request, ``KeyboardInterrupt``) is never
+    absorbed: the subject is recorded as ``interrupted``, the summary is written
+    with the subjects so far, and the exception goes on.
     """
     output_root.mkdir(parents=True, exist_ok=True)
     batch_start = time.perf_counter()
@@ -1685,6 +1692,23 @@ def _run_batch_loop(input_paths, output_root, run_one, *, atlas_dir, atlas_famil
                     atlas_dir, atlas_family, reg_mode,
                     len(input_paths), succeeded, failed, skipped, batch_start, records))
                 raise
+        except BaseException as exc:
+            records.append({
+                'index': idx,
+                'case_id': case_id,
+                'input_file': str(subj_path),
+                'status': 'interrupted',
+                'total_seconds': round(time.perf_counter() - subj_start, 6),
+                'error': f'{type(exc).__name__}: {exc}',
+            })
+            try:
+                _write_batch_summary(output_root, _batch_summary(
+                    atlas_dir, atlas_family, reg_mode,
+                    len(input_paths), succeeded, failed, skipped, batch_start, records))
+            except Exception as write_exc:  # the stop request must go on, not this error
+                print(f'[wma] could not write batch_qc_summary.json: {write_exc}',
+                      file=sys.stderr)
+            raise
         finally:
             gc.collect()
 
@@ -1998,8 +2022,10 @@ class ORGParcellationPipeline:
         """Run parcellation on a single subject tractogram (``.vtp`` or ``.vtk``).
 
         ``progress``, if given, is called with each name in ``PIPELINE_STAGES``
-        as that stage starts, on the calling thread. An exception it raises is
-        printed and ignored.
+        as that stage starts, on the calling thread. An ``Exception`` it raises is
+        printed and ignored. A ``BaseException`` that is not an ``Exception`` (a
+        caller's stop request) stops the run at that stage: the staging directory
+        is removed, nothing is published, and the exception goes on.
 
         ``jobs``, ``verbose``, ``keep_intermediates``, ``reg_mode``,
         ``fiber_length``, ``fiber_length_max``, ``outlier_std`` and
