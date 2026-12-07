@@ -933,6 +933,28 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
     16-thread transforms. The max is at the same point as with the 41.7°
     transform (row 1 of the table above): input angle 34.4°, J condition
     number 1.33, and J predicts 41.0°.
+  - A third one-thread run stopped after the same iterations (47 / 25 / 4) and
+    took 157 s (user time 156 s) with 0.81 GB peak memory. Its `.tfm` differs
+    from both earlier one-thread transforms (all three MD5 sums differ).
+    Hardening the full-size file with it (default direction) took 216.1 s,
+    with 6.15 GB peak memory. The four transforms from the same command
+    compare as follows (default direction, full-size file):
+
+    | Transform | PPD angle, median / p95 / max | Change, median / max | J condition number at the max point |
+    |---|---|---|---|
+    | 16 threads, first run | 0.644 / 2.209 / 44.2 | 0.05 / 9.9 | – |
+    | 16 threads, second run | 0.647 / 2.206 / 41.7 | 0.043 / 7.31 | 1.43 |
+    | 1 thread, run 1 | 0.647 / 2.203 / 40.8 | 0.040 / 6.42 | 1.33 |
+    | 1 thread, run 3 | 0.645 / 2.207 / 43.6 | 0.046 / 9.27 | 1.45 |
+
+  - The last three maxima are all at the same point (row 1 of the table
+    above: input angle 34.4°, (λ1−λ2)/λ1 = 0.482). The first `.tfm` was not
+    kept, so the point of the 44.2° max is not known. In run 3, J at that
+    point has singular values 1.25, 0.97 and 0.86 (run 1: 1.13, 0.97 and
+    0.85), J predicts 44.0° against the measured 43.6°, and the output main
+    eigenvector is unit(J·e1) to 0.00°. The max follows the local BSpline at
+    that point: the transforms differ there, and the point has a large input
+    angle, so a non-conformal J changes its angle the most.
   - So a rerun of BRAINSFit, with any number of threads, can move the largest
     PPD angle by a few degrees, while the median and p95 stay the same. Keep
     the `.tfm` if you need to repeat a result exactly.
