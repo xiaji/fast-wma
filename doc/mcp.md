@@ -910,6 +910,35 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
     (or transform one point) first: on a newly read `vtkGeneralTransform` it
     returns the identity. Hardening gets J through `vtkTransformFilter`, which
     updates the transform first.
+- BRAINSFit with one thread: the same registration was run twice with
+  `--numberOfThreads 1`. The two composite transforms are not bit-identical:
+
+  | | Run 1 | Run 2 |
+  |---|---|---|
+  | Wall time (user time) | 131 s (130 s) | 123 s (122 s) |
+  | Peak memory (maximum resident set size) | 0.81 GB | 0.81 GB |
+  | Iterations: rigid / affine / BSpline | 47 / 25 / 4 | 47 / 25 / 4 |
+
+  - The rigid and affine stages gave bit-identical parameters. The BSpline
+    coefficients differ by up to 5.6 mm (the grid is the same), and the two
+    registered images differ, so the `.tfm` files differ too. User time equals
+    wall time, so the runs used one thread. BRAINSFit samples the fixed image
+    at random (`--metricSamplingStrategy` supports only `Random`) and has no
+    seed option; why only the BSpline stage changes was not found.
+  - With one thread, BRAINSFit's peak memory was 0.81 GB, against about
+    80.5 GB with 16 threads, and it took 123 to 131 s, against 100 to 108 s.
+  - Hardening the full-size file with the run 1 `.tfm` (default direction)
+    took 200.0 s, with 6.16 GB peak memory. The PPD angle is 0.647 / 2.203 /
+    40.8 (median / p95 / max), against 41.7 and 44.2 as the max with the two
+    16-thread transforms. The max is at the same point as with the 41.7°
+    transform (row 1 of the table above): input angle 34.4°, J condition
+    number 1.33, and J predicts 41.0°.
+  - So a rerun of BRAINSFit, with any number of threads, can move the largest
+    PPD angle by a few degrees, while the median and p95 stay the same. Keep
+    the `.tfm` if you need to repeat a result exactly.
+  - BRAINSFit writes a composite only as `.h5` and drops the folder given in
+    `--outputTransform`: it writes `<name>Composite.h5` in the current
+    folder. Two runs from the same folder overwrite each other's transform.
 
 ## Exit codes
 
