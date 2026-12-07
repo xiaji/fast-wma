@@ -1268,8 +1268,12 @@ class JobManager(object):
             # log, which _append_slicer_logs just added.
             refused = next((line.strip() for line in reversed(job.log)
                             if 'has tensor data' in line), None)
+            if refused is None and '--drop-tensors' in last:
+                refused = last  # a tensor array that pure Python cannot rotate
             if refused is not None:
-                last = (refused.replace('--drop-tensors', 'drop_tensors=True')
+                last = (refused.replace('Pass --drop-tensors to harden it with 3D Slicer',
+                                        "Pass drop_tensors=True with engine='slicer' to harden it")
+                        .replace('--drop-tensors', 'drop_tensors=True')
                         .replace('(--pure-python, or auto when it reads the transform)',
                                  "(engine='pure_python', or 'auto' when it reads the transform)"))
             elif 'vector/normal' in last and spec.get('engine', 'pure_python') == 'pure_python':

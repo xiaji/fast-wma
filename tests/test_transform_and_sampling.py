@@ -552,6 +552,14 @@ class ReorientTensorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unnamed 9-component point-data array'):
             self._reorient(pd, np.eye(4))
 
+    def test_six_component_tensors_are_refused(self):
+        pd = _build_polydata([np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])])
+        six = numpy_to_vtk(np.ones((2, 6)), deep=True)
+        six.SetName('t6')
+        pd.GetPointData().SetTensors(six)
+        with self.assertRaisesRegex(ValueError, 'tensor array t6 has 6 components'):
+            self._reorient(pd, np.eye(4))
+
 
 class DirectSamplingTests(unittest.TestCase):
     def _non_integer_float64_polydata(self):

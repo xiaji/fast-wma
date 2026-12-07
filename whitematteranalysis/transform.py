@@ -182,6 +182,10 @@ def reorient_tensor_data(source, hardened, transform_or_matrix):
         return []
     for kind, arrays, _ in groups:
         for arr, active in arrays:
+            if arr.GetNumberOfComponents() != 9:
+                raise ValueError('tensor array %s has %d components; only 9-component tensors '
+                                 'can be rotated; pass --drop-tensors'
+                                 % (arr.GetName() or '(active tensors)', arr.GetNumberOfComponents()))
             if not arr.GetName() and not active:
                 raise ValueError('an unnamed 9-component %s-data array cannot be matched in the '
                                  'output; name it, or pass --drop-tensors' % kind)

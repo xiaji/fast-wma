@@ -2030,6 +2030,18 @@ class HardenJobTests(_TmpDirCase):
         np.testing.assert_allclose(vtk_to_numpy(out.GetPointData().GetArray('tensor1')),
                                    np.tile(np.eye(3).ravel(), (15, 1)), atol=1e-6)
 
+    def test_a_tensor_array_pure_python_cannot_rotate_fails_with_the_mcp_flag(self):
+        pd = _polydata(tensor=True)
+        bad = vtk_to_numpy(pd.GetPointData().GetArray('tensor1'))
+        bad[0, 1] = 5.0  # not symmetric
+        _write_vtp(pd, self.inp / 'c.vtp')
+        job_id = self.mgr.submit(self._spec())['job_id']
+        self.assertTrue(self.mgr.wait(job_id, 120))
+        message = self.mgr.status(job_id)['error']['message']
+        self.assertIn('not symmetric at 1 tuple(s)', message)
+        self.assertIn('pass drop_tensors=True', message)
+        self.assertNotIn('--drop-tensors', message)
+
     def test_drop_tensors_hardens_tensor_input_without_tensors(self):
         _write_vtp(_polydata(tensor=True, active_tensor=True), self.inp / 'c.vtp')
         submitted = self.mgr.submit(self._spec(drop_tensors=True))
