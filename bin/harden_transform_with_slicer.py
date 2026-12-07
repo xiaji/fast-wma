@@ -84,7 +84,7 @@ def _tensor_data_arrays(polydata):
     return names
 
 
-_TENSOR_DATA_MESSAGE = ('{path} has tensor data ({names}). ' + '3D Slicer hardening moves the points but keeps tensor values as they are (measured with Slicer 5.10 and SlicerDMRI), and pure-Python hardening does not handle them, so the hardened file would have wrong tensors. Remove the tensor arrays first, or pass --drop-tensors to leave them out of the outputs.')
+_TENSOR_DATA_MESSAGE = ('{path} has tensor data ({names}). ' + '3D Slicer hardening moves the points but keeps tensor values as they are (measured with Slicer 5.10 and SlicerDMRI), so the hardened file would have wrong tensors. Pure-Python hardening rotates them (--pure-python, or auto when it reads the transform); or pass --drop-tensors to leave them out of the outputs.')
 
 
 def _drop_tensor_data(polydata):

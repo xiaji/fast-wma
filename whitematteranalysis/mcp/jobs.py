@@ -356,9 +356,10 @@ def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=Fal
     server's 3D Slicer (``slicer_configured``), and ``auto`` uses pure Python if
     it reads every transform, else Slicer if the server has it. The inputs are
     not read here, so a file with active vector or normal arrays needs
-    ``engine='slicer'``. A file with tensor data (active tensors or 9-component
-    arrays) fails the job with either engine, as neither rotates tensors, unless
-    ``drop_tensors`` removes those arrays from the outputs (``--drop-tensors``).
+    ``engine='slicer'``. Pure Python rotates tensor data (active tensors or
+    9-component arrays); the Slicer engine keeps it unrotated, so such a file fails
+    that job unless ``drop_tensors`` removes those arrays from the outputs
+    (``--drop-tensors``).
     """
     from ..transform import read_itk_transform_ras, slicer_transform_problem
 
@@ -1262,12 +1263,19 @@ class JobManager(object):
             last = next((line for line in reversed(job.log) if line.strip()), '')
             if spec.get('engine') == 'slicer':
                 _append_slicer_logs(job)
-            # A file with tensor data is refused by both engines; with Slicer the
-            # reason is in a worker log, which _append_slicer_logs just added.
+            # Slicer refuses a file with tensor data, and both engines one with
+            # tensors plus vectors or normals; with Slicer the reason is in a worker
+            # log, which _append_slicer_logs just added.
             refused = next((line.strip() for line in reversed(job.log)
                             if 'has tensor data' in line), None)
+            if refused is None and '--drop-tensors' in last:
+                refused = last  # a tensor array that pure Python cannot rotate
             if refused is not None:
-                last = refused.replace('pass --drop-tensors', 'pass drop_tensors=True')
+                last = (refused.replace('Pass --drop-tensors to harden it with 3D Slicer',
+                                        "Pass drop_tensors=True with engine='slicer' to harden it")
+                        .replace('--drop-tensors', 'drop_tensors=True')
+                        .replace('(--pure-python, or auto when it reads the transform)',
+                                 "(engine='pure_python', or 'auto' when it reads the transform)"))
             elif 'vector/normal' in last and spec.get('engine', 'pure_python') == 'pure_python':
                 last += (" (engine='slicer' transforms them" if self.slicer
                          else ' (they need a server with 3D Slicer')

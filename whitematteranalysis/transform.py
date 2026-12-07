@@ -4,7 +4,7 @@
 from pathlib import Path
 import numpy
 import vtk
-from vtk.util.numpy_support import vtk_to_numpy
+from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
 
 def has_tensor_arrays(polydata):
@@ -29,7 +29,8 @@ def has_tensor_arrays(polydata):
 
 def tensor_data_arrays(polydata):
     """Names of the tensor arrays in polydata: active tensors and other
-    9-component arrays, in point and cell data. No hardening rotates them."""
+    9-component arrays, in point and cell data. Pure-Python hardening rotates them
+    (``reorient_tensor_data``); 3D Slicer hardening keeps them as they are."""
     names = []
     if polydata is None:
         return names
@@ -52,7 +53,7 @@ def has_tensor_data(polydata):
     return bool(tensor_data_arrays(polydata))
 
 
-TENSOR_DATA_MESSAGE = ('{path} has tensor data ({names}). ' + '3D Slicer hardening moves the points but keeps tensor values as they are (measured with Slicer 5.10 and SlicerDMRI), and pure-Python hardening does not handle them, so the hardened file would have wrong tensors. Remove the tensor arrays first, or pass --drop-tensors to leave them out of the outputs.')
+TENSOR_DATA_MESSAGE = ('{path} has tensor data ({names}). ' + '3D Slicer hardening moves the points but keeps tensor values as they are (measured with Slicer 5.10 and SlicerDMRI), so the hardened file would have wrong tensors. Pure-Python hardening rotates them (--pure-python, or auto when it reads the transform); or pass --drop-tensors to leave them out of the outputs.')
 
 
 def drop_tensor_data(polydata):
@@ -78,6 +79,172 @@ def drop_tensor_data(polydata):
 def tensor_data_error(path, polydata):
     """The error text for a file with tensor data that a harden run refuses."""
     return TENSOR_DATA_MESSAGE.format(path=path, names=', '.join(tensor_data_arrays(polydata)))
+
+
+def has_vector_or_normal_arrays(polydata):
+    """Return True if point or cell data has active vectors or active normals."""
+    if polydata is None:
+        return False
+    return any(data is not None and (data.GetVectors() is not None or data.GetNormals() is not None)
+               for data in (polydata.GetPointData(), polydata.GetCellData()))
+
+
+TENSOR_SYMMETRY_TOLERANCE = 1e-4
+_REORIENT_CHUNK = 1 << 20
+
+
+def _tensor_arrays(data):
+    """[(array, is_active)] for the active tensors and other 9-component arrays of data."""
+    found = []
+    if data is None:
+        return found
+    tensors = data.GetTensors()
+    for idx in range(data.GetNumberOfArrays()):
+        arr = data.GetAbstractArray(idx)
+        if arr is not None and isinstance(arr, vtk.vtkDataArray) and (
+                arr is tensors or arr.GetNumberOfComponents() == 9):
+            found.append((arr, arr is tensors))
+    if tensors is not None and not any(active for _, active in found):
+        found.append((tensors, True))
+    return found
+
+
+def _point_jacobians(points, transform):
+    """(n, 3, 3) Jacobians of a VTK transform at points (n, 3), computed by VTK in C++.
+
+    ``vtkTransformFilter`` with ``TransformAllInputVectors`` maps each vector array
+    by the transform's derivative at its point, so the three basis vectors give the
+    three columns of J.
+    """
+    chunk = numpy.ascontiguousarray(points, dtype=numpy.float64)
+    polydata = vtk.vtkPolyData()
+    vtk_points = vtk.vtkPoints()
+    vtk_points.SetData(numpy_to_vtk(chunk, deep=True))
+    polydata.SetPoints(vtk_points)
+    names = ('wma_jacobian_x', 'wma_jacobian_y', 'wma_jacobian_z')
+    for axis, name in enumerate(names):
+        basis = numpy.zeros_like(chunk)
+        basis[:, axis] = 1.0
+        arr = numpy_to_vtk(basis, deep=True)
+        arr.SetName(name)
+        polydata.GetPointData().AddArray(arr)
+    mapper = vtk.vtkTransformFilter()
+    mapper.SetInputData(polydata)
+    mapper.SetTransform(transform)
+    mapper.TransformAllInputVectorsOn()
+    mapper.SetOutputPointsPrecision(vtk.vtkAlgorithm.DOUBLE_PRECISION)
+    mapper.Update()
+    out = mapper.GetOutput().GetPointData()
+    return numpy.stack([vtk_to_numpy(out.GetArray(name)).astype(numpy.float64)
+                        for name in names], axis=2)
+
+
+def _ppd_reorient(tensors, jacobians):
+    """Reorient symmetric (n, 3, 3) tensors by preservation of principal directions.
+
+    Alexander et al. 2001: e1' = J e1 / |J e1|; e3' is the unit normal of the
+    plane of J e1 and J e2, which is J^-T e3 / |J^-T e3|; e2' = e3' x e1'. The
+    eigenvalues are kept. ``jacobians`` is (n, 3, 3) or one (3, 3) matrix.
+    """
+    values, vectors = numpy.linalg.eigh(tensors)  # ascending eigenvalues
+    jac = numpy.broadcast_to(jacobians, tensors.shape)
+    e1 = numpy.einsum('nij,nj->ni', jac, vectors[:, :, 2])
+    e1 /= numpy.linalg.norm(e1, axis=1, keepdims=True)
+    e3 = numpy.linalg.solve(numpy.swapaxes(jac, 1, 2), vectors[:, :, 0][:, :, None])[:, :, 0]
+    e3 -= numpy.sum(e3 * e1, axis=1, keepdims=True) * e1
+    e3 /= numpy.linalg.norm(e3, axis=1, keepdims=True)
+    e2 = numpy.cross(e3, e1)
+    return sum(values[:, k, None, None] * vec[:, :, None] * vec[:, None, :]
+               for k, vec in ((2, e1), (1, e2), (0, e3)))
+
+
+def reorient_tensor_data(source, hardened, transform_or_matrix):
+    """Write the tensor data of ``source``, reoriented by the transform, into ``hardened``.
+
+    ``hardened`` is ``source`` with its points mapped by ``transform_or_matrix`` (a
+    4x4 RAS matrix or a VTK transform). Each tensor array (``tensor_data_arrays``)
+    is reoriented by PPD (``_ppd_reorient``) with the Jacobian of the transform at
+    the input point, and replaces the array of the same name in ``hardened``; the
+    eigenvalues (FA, MD, trace) are kept. Returns the names of the arrays.
+
+    Raises ValueError, and changes nothing, for: a non-finite or non-symmetric
+    tensor (beyond ``TENSOR_SYMMETRY_TOLERANCE``, relative), an unnamed
+    non-active 9-component array, cell-data tensors under a nonlinear transform
+    (no per-point Jacobian), or a Jacobian that is singular, not finite, or folds
+    (its determinant has both signs in one file).
+    """
+    matrix = _extract_linear_matrix(transform_or_matrix)
+    groups = [(kind, _tensor_arrays(src), dst) for kind, src, dst in (
+        ('point', source.GetPointData(), hardened.GetPointData()),
+        ('cell', source.GetCellData(), hardened.GetCellData()))]
+    groups = [group for group in groups if group[1]]
+    if not groups:
+        return []
+    for kind, arrays, _ in groups:
+        for arr, active in arrays:
+            if arr.GetNumberOfComponents() != 9:
+                raise ValueError('tensor array %s has %d components; only 9-component tensors '
+                                 'can be rotated; pass --drop-tensors'
+                                 % (arr.GetName() or '(active tensors)', arr.GetNumberOfComponents()))
+            if not arr.GetName() and not active:
+                raise ValueError('an unnamed 9-component %s-data array cannot be matched in the '
+                                 'output; name it, or pass --drop-tensors' % kind)
+            if kind == 'cell' and matrix is None:
+                raise ValueError('cell-data tensor arrays (%s) cannot be rotated by a nonlinear '
+                                 'transform, which has no single Jacobian per cell; pass '
+                                 '--drop-tensors' % ', '.join(a.GetName() or '(active tensors)'
+                                                             for a, _ in arrays))
+    points = None
+    if matrix is None and source.GetPoints() is not None:
+        points = vtk_to_numpy(source.GetPoints().GetData())
+    signs = set()
+    results = []
+    for kind, arrays, dst in groups:
+        named = [(arr, active, arr.GetName() or '(active tensors)', vtk_to_numpy(arr).reshape(-1, 3, 3))
+                 for arr, active in arrays]
+        outs = [numpy.empty(values.shape, dtype=values.dtype) for _, _, _, values in named]
+        count = len(named[0][3])
+        for start in range(0, count, _REORIENT_CHUNK):
+            stop = min(start + _REORIENT_CHUNK, count)
+            if matrix is not None:
+                jac = matrix[None, :3, :3]
+            else:
+                jac = _point_jacobians(points[start:stop], transform_or_matrix)
+            det = numpy.linalg.det(jac)
+            broken = ~numpy.isfinite(det) | (det == 0)
+            if broken.any():
+                raise ValueError('the transform has a singular or non-finite Jacobian at %d '
+                                 'point(s), so tensors cannot be reoriented there'
+                                 % (count if matrix is not None else int(numpy.count_nonzero(broken))))
+            signs.update(numpy.unique(numpy.sign(det)).tolist())
+            if len(signs) > 1:
+                raise ValueError('the transform folds space (its Jacobian determinant has '
+                                 'both signs), so tensors cannot be reoriented')
+            for (_, _, name, values), out in zip(named, outs):
+                tens = values[start:stop].astype(numpy.float64)
+                if not numpy.isfinite(tens).all():
+                    raise ValueError('tensor array %s has NaN or Inf values' % name)
+                asym = numpy.abs(tens - numpy.swapaxes(tens, 1, 2)).max(axis=(1, 2))
+                scale = numpy.abs(tens).max(axis=(1, 2))
+                bad = int(numpy.count_nonzero(asym > TENSOR_SYMMETRY_TOLERANCE * scale))
+                if bad:
+                    raise ValueError('9-component array %s is not symmetric at %d tuple(s), so it '
+                                     'is not a diffusion tensor that a rotation can map; pass '
+                                     '--drop-tensors' % (name, bad))
+                tens = 0.5 * (tens + numpy.swapaxes(tens, 1, 2))
+                out[start:stop] = _ppd_reorient(tens, jac)
+        results.extend((dst, arr, active, out) for (arr, active, _, _), out in zip(named, outs))
+    names = []
+    for dst, arr, active, out in results:
+        new = numpy_to_vtk(out.reshape(-1, 9), deep=True, array_type=arr.GetDataType())
+        new.SetName(arr.GetName())
+        if arr.GetName():
+            dst.AddArray(new)
+        if active:
+            dst.SetTensors(new)
+        names.append(arr.GetName() or '(active tensors)')
+    hardened.Modified()
+    return names
 
 
 def _parse_itk_text_blocks(text):

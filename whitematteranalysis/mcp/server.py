@@ -252,10 +252,10 @@ def create_server(cfg, manager, policy):
     async def wma_inspect_tractogram(path: str, full_read: bool = False) -> Dict[str, Any]:
         """Report fiber/point counts, arrays and whether 3D Slicer is needed for a .vtp/.vtk
         file. has_tensor_data marks tensors (active tensors or 9-component arrays):
-        wma_harden_transform refuses such a file, as no engine rotates tensors, unless
-        drop_tensors=True removes those arrays, while
-        wma_parcellate_subject runs it with 3D Slicer (its outputs are hardened back to
-        subject space, where the input tensors are right). Reads only the header when it
+        wma_harden_transform rotates them with engine 'pure_python' or 'auto' and
+        refuses them with engine 'slicer', which keeps tensors unrotated (drop_tensors=True
+        removes them), while wma_parcellate_subject runs such a file with 3D Slicer (its
+        outputs are hardened back to subject space, where the input tensors are right). Reads only the header when it
         can; full_read=True also returns bounds_ras."""
         return await in_thread(core.inspect_tractogram, policy, path, full_read)
 
@@ -340,15 +340,17 @@ def create_server(cfg, manager, policy):
         and writes them under the same names to output_dir (wraps `wma harden`).
         transform is one file for all inputs (-t), or a directory whose *.tfm files pair
         with the inputs by sorted name (-ts; the reply lists the pairs). engine:
-        'pure_python' (linear, BSpline or a composite of them; no vector, normal or tensor
+        'pure_python' (linear, BSpline or a composite of them; no active vector or normal
         arrays), 'slicer' (the server's 3D Slicer; also other transforms, and active vector
         and normal arrays), or 'auto' (pure Python if it reads every transform, else Slicer
         if the server has it). The Slicer engine refuses a composite .tfm whose
         CompositeTransform block has a FixedParameters line, which 3D Slicer 5.10.0
-        cannot load. A file with tensor data (active tensors or 9-component
-        arrays; has_tensor_data in wma_inspect_tractogram) fails the job with either engine,
-        as neither rotates tensors; drop_tensors=True removes those arrays instead, so the
-        outputs have no tensors (other arrays are kept). split_output_dir also writes each file's left, right and commissural fibers
+        cannot load. Tensor data (active tensors or 9-component arrays; has_tensor_data
+        in wma_inspect_tractogram) is rotated by pure Python with the transform's Jacobian
+        (preservation of principal directions; eigenvalues, so FA and MD, are kept). The
+        Slicer engine keeps tensors unrotated, so it fails such a job, as does a file with
+        tensors and active vectors or normals; drop_tensors=True removes the tensor arrays
+        instead, so the outputs have no tensors (other arrays are kept). split_output_dir also writes each file's left, right and commissural fibers
         to tracts_left_hemisphere/, tracts_right_hemisphere/ and tracts_commissural/
         (needs the HemisphereLocation point array). inverse=True passes -i. Existing
         output files refuse the job unless skip_existing=True, which keeps them (each

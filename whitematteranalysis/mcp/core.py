@@ -521,7 +521,8 @@ def inspect_tractogram(policy, path, full_read=False):
             has_tensor_data=tensor_data,
         )
     # Slicer is needed for active vectors/normals, and by wma org for tensor
-    # data too; wma harden refuses tensor data with any engine (has_tensor_data).
+    # data too; wma harden rotates tensor data with pure Python and refuses it
+    # with Slicer (has_tensor_data).
     result['slicer_required_for_arrays'] = result['has_tensor_arrays']
     return result
 
@@ -695,9 +696,8 @@ def inspect_transform(policy, path, case_id=None, slicer_configured=False):
         server_has_slicer=bool(slicer_configured),
     )
     if supported:
-        result['job_outcome'] = ("pure-Python hardening (a file with active vector or normal "
-                                 "arrays needs engine='slicer'; one with tensor data is refused "
-                                 "unless drop_tensors=True)")
+        result['job_outcome'] = ("pure-Python hardening, which rotates tensor data (a file "
+                                 "with active vector or normal arrays needs engine='slicer')")
     elif slicer_configured:
         result['job_outcome'] = "hardened with the server's 3D Slicer (engine 'auto' or 'slicer')"
     else:
