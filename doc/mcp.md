@@ -822,6 +822,34 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
   - BRAINSFit's `--maskProcessingMode ROIAUTO` gave an empty mask on FA maps,
     because its threshold starts at 1 and FA is at most 1. Use `NOMASK`, or
     scale the FA map first.
+- The same registration for the full-size UKF file: BRAINSFit with the same
+  settings and the same moving FA map, but with the 1.25 mm FA map of the
+  full-size file's own run as the fixed image (BSpline grid 17×13×15). After
+  registration, the two FA maps have a correlation of 0.575 and a Dice of 0.697
+  for FA > 0.2. BRAINSFit took 108 s, and its peak memory was about 80.5 GB
+  (maximum resident set size; the fixed image is 145×174×145 and the moving
+  image 320×320×320). The composite `.h5` was again rewritten as a `.tfm`
+  with the same point mapping. The full-size file (22,812,623 points) was
+  hardened with `--pure-python` in both directions:
+
+  | | `-i` (the ITK point mapping) | Default (inverse) |
+  |---|---|---|
+  | Point shift, median / p95 / max | 4.13 / 8.24 / 11.2 mm | 4.01 / 8.10 / 10.9 mm |
+  | Points outside the BSpline grid | 0% | 0% |
+  | Tensors kept as they are | 5.925 / 13.642 / 38.0 | 5.958 / 13.228 / 42.4 |
+  | PPD | 0.636 / 2.195 / 32.4 | 0.644 / 2.209 / 44.2 |
+  | Time for the whole command | 142.0 s | 208.3 s |
+  | Peak memory (maximum resident set size) | 6.16 GB | 6.15 GB |
+
+  - The angles are those of `tensor1` against the fiber tangent; the input is
+    0.645 / 2.174 / 35.6.
+  - Mapping the inverse output forward again gives the input points back
+    within 9e-6 mm (float32 precision).
+  - FA of `tensor1` and `tensor2` changed by about 6e-8 at most (median 7e-9).
+    Both arrays stayed float32, and `tensor2` stayed active.
+  - Per point, the PPD angle differs from the input angle by a median of
+    0.05°. It differs by more than 0.5° at 1.31% of the points (inverse 1.33%)
+    and by more than 1° at 0.148% (0.152%); the largest change is 7.7° (9.9°).
 
 ## Exit codes
 
