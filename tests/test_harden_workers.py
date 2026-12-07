@@ -179,7 +179,9 @@ class HardenWorkerTests(unittest.TestCase):
         harr.SetName('HemisphereLocation')
         pd.GetPointData().AddArray(harr)
         if tensors:
-            tarr = numpy_to_vtk(np.zeros((pd.GetNumberOfPoints(), 9), dtype=np.float32), deep=True)
+            # diag(3, 2, 1): distinct eigenvalues, so a rotation shows in the values.
+            tarr = numpy_to_vtk(np.tile(np.diag([3.0, 2.0, 1.0]).ravel(), (pd.GetNumberOfPoints(), 1))
+                                .astype(np.float32), deep=True)
             tarr.SetName('tensors')
             pd.GetPointData().AddArray(tarr)
             pd.GetPointData().SetActiveTensors('tensors')
@@ -243,11 +245,10 @@ class HardenWorkerTests(unittest.TestCase):
                     self.assertEqual(
                         wma.io.read_polydata(str(splitdir / 'tracts_commissural' / 'cluster_00002.vtp')).GetNumberOfLines(), 1)
 
-            # Pure Python refuses tensor data with the tensor message, and active
-            # vectors with a message that points to 3D Slicer.
+            # Pure Python rotates tensor data, and refuses active vectors with a
+            # message that points to 3D Slicer.
             coords = [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]]
-            for kind, pattern in (('tensors', 'has tensor data \\(tensors\\).*Remove the tensor arrays'),
-                                  ('vectors', 'vector/normal arrays; use 3D Slicer')):
+            for kind in ('tensors', 'vectors'):
                 src = root / (kind + '_input')
                 src.mkdir()
                 wma.io.write_polydata(
@@ -255,9 +256,18 @@ class HardenWorkerTests(unittest.TestCase):
                     str(src / 'cluster_00001.vtp'))
                 with patch('sys.argv', ['wm_harden_transform.py', str(src),
                                         str(root / ('out_' + kind)), 'none', '-t', str(tfm), '-i']):
-                    with self.assertRaisesRegex(RuntimeError, pattern):
+                    if kind == 'vectors':
+                        with self.assertRaisesRegex(RuntimeError, 'vector/normal arrays; use 3D Slicer'):
+                            launcher.main()
+                        self.assertEqual(list((root / ('out_' + kind)).glob('*.vtp')), [])
+                    else:
                         launcher.main()
-                self.assertEqual(list((root / ('out_' + kind)).glob('*.vtp')), [])
+            out = wma.io.read_polydata(str(root / 'out_tensors' / 'cluster_00001.vtp'))
+            rotation = tx.GetLinearInverse().GetMatrix()
+            R = np.array([[rotation.GetElement(i, j) for j in range(3)] for i in range(3)])
+            np.testing.assert_allclose(
+                vtk_to_numpy(out.GetPointData().GetTensors()).reshape(-1, 3, 3),
+                np.broadcast_to(R @ np.diag([3.0, 2.0, 1.0]) @ R.T, (2, 3, 3)), atol=1e-5)
 
     def test_atomic_output_renames_only_a_complete_file(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -473,41 +483,51 @@ class HardenWorkerTests(unittest.TestCase):
             self.assertIn('pure-Python affine', stdout_free.getvalue())
             self.assertTrue((out_free / 'transform_complete.log').is_file())
 
-    def test_auto_refuses_tensor_data_unless_kept_unrotated(self):
+    def test_auto_rotates_tensor_data_and_slicer_refuses_it(self):
         with tempfile.TemporaryDirectory(prefix='wma auto tensor ') as temporary:
             root = Path(temporary)
             fake_slicer = root / 'Slicer'
             fake_slicer.write_text('#!/bin/sh\nexit 0\n')
             tx = vtk.vtkTransform()
             tx.Translate(2.0, -3.0, 4.0)
+            tx.RotateZ(30.0)
             linear_tfm = wma.io.write_transforms_to_itk_format([tx], str(root), ['lin'])[0]
             src = root / 'in'
             src.mkdir()
             wma.io.write_polydata(self._make_cluster_polydata(
                 [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]], hemi_labels=[1.0], tensors=True),
                 str(src / 'cluster_00001.vtp'))
-            calls = []
-
-            def fake_worker(polydata, transform, inverse, slicer_path, helper, outdir,
-                            partition, partitions, log, *args, **kwargs):
-                calls.append(kwargs)
-                for name in sorted(p.name for p in src.glob('*.vtp'))[partition::partitions]:
-                    (outdir / name).write_bytes(b'hardened')
-                log.write_text('ok')
-
-            base = ['wm_harden_transform.py', str(src), None, 'auto', '-t', linear_tfm, '-i']
-            with patch.object(launcher.shutil, 'which', return_value=str(fake_slicer)), \
-                    patch.object(launcher, '_run_slicer', side_effect=fake_worker):
-                base[2] = str(root / 'out_refused')
-                with patch('sys.argv', base):
-                    with self.assertRaisesRegex(RuntimeError, 'has tensor data \\(tensors\\)'):
-                        launcher.main()
-                self.assertEqual(calls, [])
-                base[2] = str(root / 'out_kept')
-                with patch('sys.argv', base + ['--keep-tensors-unrotated']):
+            matrix = wma.transform.read_itk_transform_ras(linear_tfm, inverse=True)
+            R = matrix[:3, :3]
+            diag = np.diag([3.0, 2.0, 1.0])
+            worker = patch.object(launcher, '_run_slicer', side_effect=AssertionError('Slicer started'))
+            for name, extra, expected in (('out_rotated', [], R @ diag @ R.T),
+                                          ('out_kept', ['--keep-tensors-unrotated'], diag)):
+                stdout = io.StringIO()
+                argv = ['wm_harden_transform.py', str(src), str(root / name), 'auto', '-t', linear_tfm, '-i']
+                with patch.object(launcher.shutil, 'which', return_value=str(fake_slicer)), worker, \
+                        patch('sys.stdout', stdout), patch('sys.argv', argv + extra):
                     launcher.main()
-            self.assertEqual(calls, [{'keep_tensors_unrotated': True}])
-            self.assertTrue((root / 'out_kept' / 'cluster_00001.vtp').is_file())
+                self.assertEqual('Rotated tensor data (tensors)' in stdout.getvalue(), not extra)
+                out = wma.io.read_polydata(str(root / name / 'cluster_00001.vtp'))
+                self.assertEqual(out.GetPointData().GetTensors().GetName(), 'tensors')
+                np.testing.assert_allclose(
+                    vtk_to_numpy(out.GetPointData().GetTensors()).reshape(-1, 3, 3),
+                    np.broadcast_to(expected, (2, 3, 3)), atol=1e-5)
+
+            # Tensors with active vectors: pure Python cannot map the vectors and
+            # Slicer keeps the tensors, so auto refuses before it starts Slicer.
+            src_vec = root / 'in_vec'
+            src_vec.mkdir()
+            wma.io.write_polydata(self._make_cluster_polydata(
+                [[[-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]]], hemi_labels=[1.0], tensors=True, vectors=True),
+                str(src_vec / 'c.vtp'))
+            with patch.object(launcher.shutil, 'which', return_value=str(fake_slicer)), worker, \
+                    patch('sys.argv', ['wm_harden_transform.py', str(src_vec), str(root / 'out_vec'),
+                                       'auto', '-t', linear_tfm, '-i']):
+                with self.assertRaisesRegex(RuntimeError, 'has tensor data \\(tensors\\) and active '
+                                            'vectors or normals.*--drop-tensors'):
+                    launcher.main()
 
             # A worker that the helper refuses: the launcher raises the helper's text.
             def refusing_worker(polydata, transform, inverse, slicer_path, helper, outdir,
@@ -726,6 +746,26 @@ class HardenWorkerTests(unittest.TestCase):
                 atol=1e-5,
             )
             self.assertEqual(out3.GetFieldData().GetAbstractArray('SPACE').GetValue(0), 'RAS')
+
+            # Tensors in an LPS file are LPS tensors: they flip with the points.
+            tensor_lps = np.array([[2.0, 0.3, 0.4], [0.3, 1.0, 0.2], [0.4, 0.2, 0.5]])
+            pd_tensor = self._make_cluster_polydata(
+                [[[10.0, 20.0, 30.0], [-10.0, -20.0, 30.0]]], hemi_labels=[1.0])
+            tarr = numpy_to_vtk(np.tile(tensor_lps.ravel(), (2, 1)), deep=True)
+            tarr.SetName('tensor1')
+            pd_tensor.GetPointData().AddArray(tarr)
+            _add_space(pd_tensor, 'LPS')
+            tensor_src = root / 'tensor_input'
+            tensor_src.mkdir()
+            wma.io.write_polydata(pd_tensor, str(tensor_src / 'c.vtp'))
+            with patch('sys.argv', ['wm_harden_transform.py', str(tensor_src), str(root / 'out_tensor'),
+                                    '-t', str(id_tfm), '--pure-python']):
+                launcher.main()
+            flip = np.diag([-1.0, -1.0, 1.0])
+            np.testing.assert_allclose(
+                vtk_to_numpy(wma.io.read_polydata(str(root / 'out_tensor' / 'c.vtp'))
+                             .GetPointData().GetArray('tensor1')).reshape(-1, 3, 3),
+                np.broadcast_to(flip @ tensor_lps @ flip, (2, 3, 3)), atol=1e-12)
 
             # Translated ITK transform applied after LPS->RAS conversion
             shift_tx = vtk.vtkTransform()

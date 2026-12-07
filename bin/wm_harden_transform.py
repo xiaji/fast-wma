@@ -45,17 +45,18 @@ def _build_arg_parser():
     parser.add_argument('--split-output-directory', default=None,
                         help='Also write hemisphere subsets from each hardened file.')
     parser.add_argument('--pure-python', action='store_true', dest='pure_python',
-                        help='Apply ITK affine, BSpline, or Composite (.tfm/.h5) transforms directly in Python (no vector, normal or tensor arrays; see --drop-tensors).')
+                        help='Apply ITK affine, BSpline, or Composite (.tfm/.h5) transforms directly in Python (no active vector or normal arrays). Tensor data is rotated with the transform.')
     tensors = parser.add_mutually_exclusive_group()
     tensors.add_argument('--drop-tensors', action='store_true',
                          help='Remove tensor data (active tensors and 9-component arrays) '
-                              'before hardening, so the outputs have no tensors. Without it '
-                              'files with tensor data are refused: no engine rotates tensors.')
+                              'before hardening, so the outputs have no tensors. Without it, '
+                              'pure Python rotates tensor data and 3D Slicer refuses it '
+                              '(Slicer does not rotate tensors).')
     tensors.add_argument('--keep-tensors-unrotated', action='store_true',
-                        help='Harden files with tensor data (active tensors or 9-component '
-                             'arrays) with 3D Slicer and keep the tensor values as they are '
-                             '(Slicer does not rotate them). Without it (or --drop-tensors) '
-                             'such files are refused. '
+                        help='Keep the values of tensor data (active tensors or 9-component '
+                             'arrays) as they are: pure Python does not rotate them, and 3D '
+                             'Slicer hardens such files (without it, or --drop-tensors, '
+                             'Slicer refuses them). '
                              'wma org uses it: it hardens clusters back to subject space, '
                              'where the unrotated tensors are right.')
     parser.add_argument('-no_xvfb', '--no-xvfb', action='store_true', dest='no_xvfb',
@@ -202,6 +203,12 @@ def _set_ras_space_field(polydata):
     polydata.GetFieldData().AddArray(space)
 
 
+_MIXED_ARRAYS_MESSAGE = (
+    '%s has tensor data (%s) and active vectors or normals. Pure-Python hardening rotates '
+    'tensors but does not map vectors or normals, and 3D Slicer maps vectors and normals but '
+    'keeps tensors as they are. Pass --drop-tensors to harden it with 3D Slicer without tensors.')
+
+
 def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                      split_output_dir=None, allow_fallback=False, keep_tensors_unrotated=False,
                      drop_tensors=False):
@@ -214,9 +221,11 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
             pd = wma.io.read_polydata(str(pd_path))
             if drop_tensors:
                 wma.transform.drop_tensor_data(pd)
-            if not keep_tensors_unrotated and wma.transform.has_tensor_data(pd):
-                raise RuntimeError(wma.transform.tensor_data_error(pd_path, pd))
-            if wma.transform.has_tensor_arrays(pd):
+            if wma.transform.has_vector_or_normal_arrays(pd):
+                # Only 3D Slicer maps vectors and normals, and it keeps tensors as they are.
+                if not keep_tensors_unrotated and wma.transform.has_tensor_data(pd):
+                    raise RuntimeError(_MIXED_ARRAYS_MESSAGE % (pd_path, ', '.join(
+                        wma.transform.tensor_data_arrays(pd))))
                 cached_polydatas.clear()
                 return False
             cached_polydatas[str(pd_path)] = pd
@@ -249,9 +258,7 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                 pd = wma.io.read_polydata(str(pd_path))
             if drop_tensors:
                 wma.transform.drop_tensor_data(pd)
-            if wma.transform.has_tensor_data(pd):
-                raise RuntimeError(wma.transform.tensor_data_error(pd_path, pd))
-            if wma.transform.has_tensor_arrays(pd):
+            if wma.transform.has_vector_or_normal_arrays(pd):
                 raise RuntimeError(
                     'Pure-Python hardening cannot transform active vector/normal arrays; '
                     'use 3D Slicer (with SlicerDMRI for fiber bundles): ' + str(pd_path))
@@ -269,6 +276,13 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                 if is_lps:
                     tx = wma.transform.compose_ras_transforms([lps_to_ras, tx])
                 hardened = wma.transform.apply_transform_to_polydata(pd, tx)
+                if not keep_tensors_unrotated and wma.transform.has_tensor_data(pd):
+                    try:
+                        rotated = wma.transform.reorient_tensor_data(pd, hardened, tx)
+                    except ValueError as exc:
+                        raise RuntimeError('%s: %s' % (pd_path, exc)) from None
+                    print('Rotated tensor data (%s) of %s with the transform (PPD).'
+                          % (', '.join(rotated), Path(pd_path).name), flush=True)
                 if out_name.suffix.lower() == '.vtp' or is_lps:
                     _set_ras_space_field(hardened)
                 with wma.io.atomic_output(out_name) as tmp:

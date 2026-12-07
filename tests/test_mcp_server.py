@@ -16,7 +16,9 @@ import types
 import unittest
 from unittest import mock
 
+import numpy as np
 import vtk
+from vtk.util.numpy_support import vtk_to_numpy
 
 import whitematteranalysis as wma
 from whitematteranalysis.mcp import core, jobs
@@ -1594,8 +1596,9 @@ if MODE == 'straggle':
     time.sleep(3)
 if MODE == 'tensor':  # the real helper's refusal, as its traceback ends
     print('Traceback (most recent call last):', flush=True)
-    print('RuntimeError: ' + polydata + ' has tensor data (tensor1). Remove the tensor '
-          'arrays first, or pass --drop-tensors to leave them out of the outputs.', flush=True)
+    print('RuntimeError: ' + polydata + ' has tensor data (tensor1). Pure-Python hardening '
+          'rotates them (--pure-python, or auto when it reads the transform); or pass '
+          '--drop-tensors to leave them out of the outputs.', flush=True)
     sys.exit(1)
 if os.path.isfile(polydata):  # -ts: one file per worker, as the real helper
     files = [polydata]
@@ -1906,7 +1909,8 @@ class HardenJobTests(_TmpDirCase):
         # The MCP job never keeps tensors unrotated: that flag is only for wma org.
         for line in calls.read_text().splitlines():
             self.assertNotIn('--keep-tensors-unrotated', json.loads(line))
-        self.assertIn('drop_tensors=True', message)
+        self.assertIn("rotates them (engine='pure_python', or 'auto' when it reads the transform); "
+                      'or pass drop_tensors=True', message)
 
     def test_shutdown_stops_the_slicer_workers(self):
         calls = self._slicer_manager('hang')
@@ -2014,17 +2018,17 @@ class HardenJobTests(_TmpDirCase):
                     moved = wma.io.read_polydata(str(self.inp / name)).GetPoint(0)
                     self.assertNotAlmostEqual(got_pts[0][0], moved[0], places=3)
 
-    def test_tensor_input_fails_the_job_with_the_script_error(self):
+    def test_tensor_input_is_rotated_by_the_pure_python_job(self):
         _write_vtp(_polydata(tensor=True), self.inp / 'c.vtp')
         job_id = self.mgr.submit(self._spec())['job_id']
         self.assertTrue(self.mgr.wait(job_id, 120))
-        status = self.mgr.status(job_id)
-        self.assertEqual((status['status'], status['error']['type']), ('failed', 'RuntimeError'))
-        message = status['error']['message']
-        self.assertIn('exited with code', message)
-        self.assertIn('has tensor data (tensor1)', message)
-        self.assertIn('Remove the tensor arrays first, or pass drop_tensors=True', message)
-        self.assertNotIn("engine='slicer'", message)
+        status = self.mgr.status(job_id, tail_log_lines=200)
+        self.assertEqual(status['status'], 'succeeded', status.get('error'))
+        self.assertIn('Rotated tensor data (tensor1) of c.vtp with the transform (PPD).', status['log_tail'])
+        out = wma.io.read_polydata(str(self.out / 'c.vtp'))
+        # An isotropic tensor stays isotropic under any rotation.
+        np.testing.assert_allclose(vtk_to_numpy(out.GetPointData().GetArray('tensor1')),
+                                   np.tile(np.eye(3).ravel(), (15, 1)), atol=1e-6)
 
     def test_drop_tensors_hardens_tensor_input_without_tensors(self):
         _write_vtp(_polydata(tensor=True, active_tensor=True), self.inp / 'c.vtp')

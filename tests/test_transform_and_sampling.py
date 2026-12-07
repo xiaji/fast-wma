@@ -70,7 +70,7 @@ class TransformModuleTests(unittest.TestCase):
         self.assertTrue(wma.transform.has_tensor_data(pd))
         message = wma.transform.tensor_data_error('/d/a.vtp', pd)
         self.assertTrue(message.startswith('/d/a.vtp has tensor data (tensor1, cell9). '))
-        self.assertIn('Remove the tensor arrays first, or pass --drop-tensors', message)
+        self.assertIn('Pure-Python hardening rotates them', message)
 
     def test_drop_tensor_data_keeps_vectors_normals_and_scalars(self):
         coords = [np.column_stack([np.arange(5, dtype=np.float64), np.zeros(5), np.zeros(5)])]
@@ -364,6 +364,193 @@ class TransformModuleTests(unittest.TestCase):
             (root / 'x.h5').write_bytes(b'\x89HDF\r\n\x1a\n\x00\x00')
             self.assertIsNone(wma.transform.slicer_transform_problem(str(root / 'x.h5')))
             self.assertIsNone(wma.transform.slicer_transform_problem(str(root / 'missing.tfm')))
+
+
+def _random_spd(rng, n):
+    """n symmetric positive-definite tensors with distinct eigenvalues."""
+    q, _ = np.linalg.qr(rng.normal(size=(n, 3, 3)))
+    values = np.sort(rng.uniform(0.1, 2.0, size=(n, 3)), axis=1) + np.array([0.0, 0.5, 1.0])
+    return np.einsum('nij,nj,nkj->nik', q, values, q)
+
+
+def _reference_ppd(tensor, jac):
+    """PPD in the Gram-Schmidt form of Alexander et al. 2001, one tensor at a time."""
+    values, vectors = np.linalg.eigh(tensor)
+    e1 = jac @ vectors[:, 2]
+    e1 /= np.linalg.norm(e1)
+    e2 = jac @ vectors[:, 1]
+    e2 -= (e2 @ e1) * e1
+    e2 /= np.linalg.norm(e2)
+    e3 = np.cross(e1, e2)
+    return values[2] * np.outer(e1, e1) + values[1] * np.outer(e2, e2) + values[0] * np.outer(e3, e3)
+
+
+def _tensor_polydata(points, tensors, name='tensor1', active=True, cell_tensors=None):
+    pd = _build_polydata([np.asarray(points, dtype=np.float64)])
+    arr = numpy_to_vtk(np.ascontiguousarray(np.asarray(tensors).reshape(-1, 9)), deep=True)
+    arr.SetName(name)
+    pd.GetPointData().AddArray(arr)
+    if active:
+        pd.GetPointData().SetActiveTensors(name)
+    if cell_tensors is not None:
+        carr = numpy_to_vtk(np.ascontiguousarray(np.asarray(cell_tensors).reshape(-1, 9)), deep=True)
+        carr.SetName('cell_tensor')
+        pd.GetCellData().AddArray(carr)
+    return pd
+
+
+def _bspline_tfm(path, seed=77):
+    rng = np.random.default_rng(seed)
+    coeffs = rng.uniform(-1.5, 1.5, size=(64, 3))
+    Path(path).write_text(
+        '#Insight Transform File V1.0\n# Transform 0\nTransform: BSplineTransform_double_3_3\n'
+        'Parameters: ' + ' '.join(f'{v:.15g}' for v in coeffs.T.ravel()) + '\n'
+        'FixedParameters: 4 4 4 -90 -90 -90 60 60 60 1 0 0 0 1 0 0 0 1\n', encoding='utf-8')
+    return str(path)
+
+
+class ReorientTensorTests(unittest.TestCase):
+    def _reorient(self, pd, tx):
+        hardened = wma.transform.apply_transform_to_polydata(pd, tx)
+        names = wma.transform.reorient_tensor_data(pd, hardened, tx)
+        return hardened, names
+
+    def test_rigid_transform_rotates_tensors_exactly(self):
+        rng = np.random.default_rng(1)
+        tensors = _random_spd(rng, 40)
+        tensors[3] = 0.0  # a zero tensor stays zero
+        pd = _tensor_polydata(rng.uniform(-50, 50, size=(40, 3)), tensors)
+        tx = vtk.vtkTransform()
+        tx.Translate(5.0, -7.0, 2.0)
+        tx.RotateWXYZ(37.0, 0.3, -0.5, 0.8)
+        R = np.array([[tx.GetMatrix().GetElement(i, j) for j in range(3)] for i in range(3)])
+        hardened, names = self._reorient(pd, tx)
+        self.assertEqual(names, ['tensor1'])
+        out = vtk_to_numpy(hardened.GetPointData().GetTensors()).reshape(-1, 3, 3)
+        np.testing.assert_allclose(out, R @ tensors @ R.T, atol=1e-12)
+        self.assertEqual(hardened.GetPointData().GetTensors().GetName(), 'tensor1')
+        # The source is unchanged.
+        np.testing.assert_array_equal(
+            vtk_to_numpy(pd.GetPointData().GetTensors()).reshape(-1, 3, 3), tensors)
+
+    def test_shear_keeps_eigenvalues_and_follows_the_principal_direction(self):
+        rng = np.random.default_rng(2)
+        tensors = _random_spd(rng, 30).astype(np.float32)
+        pd = _tensor_polydata(rng.uniform(-50, 50, size=(30, 3)), tensors)
+        A = np.eye(4)
+        A[:3, :3] = [[1.0, 0.6, 0.0], [0.0, 1.2, 0.3], [0.1, 0.0, 0.9]]
+        A[:3, 3] = [1.0, 2.0, 3.0]
+        hardened, _ = self._reorient(pd, A)
+        arr = hardened.GetPointData().GetTensors()
+        self.assertEqual(arr.GetDataType(), vtk.VTK_FLOAT)
+        out = vtk_to_numpy(arr).reshape(-1, 3, 3).astype(np.float64)
+        src = tensors.astype(np.float64)
+        np.testing.assert_allclose(np.linalg.eigvalsh(out), np.linalg.eigvalsh(src), rtol=1e-5)
+        e1_src = np.linalg.eigh(src)[1][:, :, 2]
+        e1_out = np.linalg.eigh(out)[1][:, :, 2]
+        expected = (A[:3, :3] @ e1_src.T).T
+        expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+        np.testing.assert_allclose(np.abs(np.sum(e1_out * expected, axis=1)), 1.0, atol=1e-5)
+        for k in range(len(src)):
+            np.testing.assert_allclose(out[k], _reference_ppd(src[k], A[:3, :3]), atol=1e-5)
+
+    def test_bspline_matches_per_point_ppd_and_round_trips(self):
+        rng = np.random.default_rng(3)
+        n = 60
+        points = rng.uniform(-40, 40, size=(n, 3))
+        tensors = _random_spd(rng, n)
+        pd = _tensor_polydata(points, tensors, active=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tfm = _bspline_tfm(Path(tmpdir) / 'bs.tfm')
+            tx_inv = wma.transform.read_itk_transform_ras(tfm, inverse=True)
+            tx_fwd = wma.transform.read_itk_transform_ras(tfm, inverse=False)
+        hardened, names = self._reorient(pd, tx_inv)
+        self.assertEqual(names, ['tensor1'])
+        out = vtk_to_numpy(hardened.GetPointData().GetArray('tensor1')).reshape(-1, 3, 3)
+        tx_inv.Update()
+        for k in range(n):
+            mapped, jac = [0.0] * 3, [[0.0] * 3 for _ in range(3)]
+            tx_inv.InternalTransformDerivative(points[k].tolist(), mapped, jac)
+            jac = np.array(jac)
+            self.assertGreater(np.abs(jac - np.eye(3)).max(), 1e-3)  # really nonlinear
+            np.testing.assert_allclose(out[k], _reference_ppd(tensors[k], jac), atol=1e-10)
+        back, _ = self._reorient(hardened, tx_fwd)
+        np.testing.assert_allclose(vtk_to_numpy(back.GetPointData().GetArray('tensor1')).reshape(-1, 3, 3),
+                                   tensors, atol=1e-6)
+
+    def test_bspline_chunks_give_the_same_result(self):
+        rng = np.random.default_rng(4)
+        points = rng.uniform(-40, 40, size=(25, 3))
+        pd = _tensor_polydata(points, _random_spd(rng, 25))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tx = wma.transform.read_itk_transform_ras(_bspline_tfm(Path(tmpdir) / 'bs.tfm'), inverse=True)
+        whole, _ = self._reorient(pd, tx)
+        with patch.object(wma.transform, '_REORIENT_CHUNK', 7):
+            chunked, _ = self._reorient(pd, tx)
+        np.testing.assert_array_equal(vtk_to_numpy(whole.GetPointData().GetTensors()),
+                                      vtk_to_numpy(chunked.GetPointData().GetTensors()))
+
+    def test_cell_data_is_rotated_by_a_linear_transform_and_refused_by_a_nonlinear_one(self):
+        rng = np.random.default_rng(5)
+        cell = _random_spd(rng, 1)
+        pd = _tensor_polydata(rng.uniform(-40, 40, size=(4, 3)), _random_spd(rng, 4), cell_tensors=cell)
+        tx = vtk.vtkTransform()
+        tx.RotateX(25.0)
+        R = np.array([[tx.GetMatrix().GetElement(i, j) for j in range(3)] for i in range(3)])
+        hardened, names = self._reorient(pd, tx)
+        self.assertEqual(names, ['tensor1', 'cell_tensor'])
+        np.testing.assert_allclose(
+            vtk_to_numpy(hardened.GetCellData().GetArray('cell_tensor')).reshape(3, 3),
+            R @ cell[0] @ R.T, atol=1e-12)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bs = wma.transform.read_itk_transform_ras(_bspline_tfm(Path(tmpdir) / 'bs.tfm'), inverse=True)
+        hardened = wma.transform.apply_transform_to_polydata(pd, bs)
+        before = vtk_to_numpy(hardened.GetPointData().GetTensors()).copy()
+        with self.assertRaisesRegex(ValueError, 'cell-data tensor arrays \\(cell_tensor\\)'):
+            wma.transform.reorient_tensor_data(pd, hardened, bs)
+        np.testing.assert_array_equal(vtk_to_numpy(hardened.GetPointData().GetTensors()), before)
+
+    def test_refuses_asymmetric_non_finite_and_singular_cases(self):
+        rng = np.random.default_rng(6)
+        points = rng.uniform(-40, 40, size=(5, 3))
+        good = _random_spd(rng, 5)
+        asym = good.copy()
+        asym[2, 0, 1] += 0.5
+        nan = good.copy()
+        nan[1, 1, 1] = np.nan
+        tx = vtk.vtkTransform()
+        tx.RotateZ(10.0)
+        for tensors, pattern in ((asym, 'not symmetric at 1 tuple'), (nan, 'NaN or Inf')):
+            pd = _tensor_polydata(points, tensors)
+            with self.assertRaisesRegex(ValueError, pattern):
+                self._reorient(pd, tx)
+        flat = np.diag([1.0, 1.0, 0.0, 1.0])
+        with self.assertRaisesRegex(ValueError, 'singular or non-finite Jacobian at 5 point'):
+            self._reorient(_tensor_polydata(points, good), flat)
+        # A reflection has one sign of det(J) everywhere, so it is not a fold.
+        mirror = np.diag([-1.0, 1.0, 1.0, 1.0])
+        hardened, _ = self._reorient(_tensor_polydata(points, good), mirror)
+        M = mirror[:3, :3]
+        np.testing.assert_allclose(vtk_to_numpy(hardened.GetPointData().GetTensors()).reshape(-1, 3, 3),
+                                   M @ good @ M.T, atol=1e-12)
+
+    def test_a_folding_transform_is_refused(self):
+        rng = np.random.default_rng(8)
+        pd = _tensor_polydata(rng.uniform(-40, 40, size=(4, 3)), _random_spd(rng, 4))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bs = wma.transform.read_itk_transform_ras(_bspline_tfm(Path(tmpdir) / 'bs.tfm'), inverse=True)
+        jacobians = np.stack([np.eye(3), np.diag([-1.0, 1.0, 1.0]), np.eye(3), np.eye(3)])
+        with patch.object(wma.transform, '_point_jacobians', return_value=jacobians):
+            with self.assertRaisesRegex(ValueError, 'folds space'):
+                self._reorient(pd, bs)
+
+    def test_unnamed_nine_component_array_is_refused(self):
+        rng = np.random.default_rng(7)
+        pd = _tensor_polydata(rng.uniform(-40, 40, size=(3, 3)), _random_spd(rng, 3), active=False)
+        unnamed = numpy_to_vtk(np.zeros((3, 9)), deep=True)
+        pd.GetPointData().AddArray(unnamed)
+        with self.assertRaisesRegex(ValueError, 'unnamed 9-component point-data array'):
+            self._reorient(pd, np.eye(4))
 
 
 class DirectSamplingTests(unittest.TestCase):
