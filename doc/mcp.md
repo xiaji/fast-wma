@@ -756,6 +756,33 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
     were at points whose input angle was already 15.6° and 24.2°. Points that
     changed more than 0.5° have a smaller eigenvalue gap ((λ1−λ2)/λ1 median
     0.291 and 0.460, against 0.524 and 0.615 for all points).
+- Real DTI data from 3D Slicer: a single-tensor tractogram from Slicer's DTI
+  tractography (988 fibers, 59,906 points, 3.1 MB `.vtk`; one array `Tensors_`,
+  active, float32), hardened the same way with the same two BSpline files
+  (points moved by 1.1 / 2.5 mm and 2.5 / 4.6 mm, median / max). The tensors
+  were exactly symmetric; one was zero, and it stayed zero. Both runs logged
+  `Rotated tensor data (Tensors_)`. The angle between the main eigenvector of
+  `Tensors_` and the fiber tangent, median / p95 / max, degrees:
+
+  | Case | Tensors kept as they are | PPD |
+  |---|---|---|
+  | input, before hardening | 1.258 / 5.636 / 68.2 | – |
+  | BSpline, up to 4 mm | 2.842 / 6.882 / 69.2 | 1.250 / 5.609 / 68.1 |
+  | BSpline, up to 8 mm | 5.252 / 10.661 / 66.1 | 1.246 / 5.594 / 69.6 |
+
+  - FA changed by about 5e-8 at most (median 8e-9), which is float32 rounding.
+    `Tensors_` stayed float32 and active.
+  - The whole command took 1.3 s (4 mm) and 1.6 s (8 mm); peak memory was about
+    238 MB (maximum resident set size).
+  - Per point, the PPD angle differs from the input angle by more than 0.5° at
+    5.1% of the points and by more than 1° at 1.5% (8 mm case; largest 11.4°),
+    more often than in the UKF files. The cause is the same: J changes the angle
+    between directions that are not parallel. Here the main eigenvector is
+    farther from the tangent (input median 1.26°, against 0.39° and 0.65° for
+    UKF), and the eigenvalue gap is smaller ((λ1−λ2)/λ1 median 0.401, against
+    0.524 and 0.615). Points that changed more than 1° have a median gap of
+    0.150. The largest change was at a point with λ1 ≈ λ2 (gap 0.046), where the
+    main eigenvector is barely defined; its input angle was already 43.7°.
 
 ## Exit codes
 
