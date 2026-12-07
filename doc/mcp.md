@@ -783,6 +783,45 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
     0.524 and 0.615). Points that changed more than 1° have a median gap of
     0.150. The largest change was at a point with λ1 ≈ λ2 (gap 0.046), where the
     main eigenvector is barely defined; its input angle was already 43.7°.
+- Real registration transform: BRAINSFit (3D Slicer 5.10) registered the FA
+  map of another HCP subject (0.7 mm) to the FA map of the subject of the small
+  UKF file (2.5 mm): Rigid, then Affine, then BSpline (grid 17×13×15 control
+  points over the fixed image), Mattes mutual information, no mask. After
+  registration, the two FA maps have a correlation of 0.596 and a Dice of 0.676
+  for FA > 0.2 (two subjects, two resolutions). BRAINSFit writes the composite
+  only as `.h5`; SimpleITK rewrote it as a composite `.tfm` (Affine + BSpline)
+  with the same point mapping (2,000 random points, difference 0). The small
+  UKF file was hardened with `wm_harden_transform.py --pure-python` in both
+  directions:
+
+  | | `-i` (the ITK point mapping) | Default (inverse) |
+  |---|---|---|
+  | Point shift, median / p95 / max | 3.55 / 7.99 / 12.8 mm | 3.39 / 7.63 / 11.8 mm |
+  | Points outside the BSpline grid | 0% | 0% |
+  | Tensors kept as they are | 5.470 / 12.064 / 27.3 | 5.466 / 11.952 / 30.4 |
+  | PPD | 0.386 / 1.212 / 18.4 | 0.390 / 1.227 / 19.2 |
+  | Time for the whole command | 15.9 s | 20.5 s |
+  | Peak memory (maximum resident set size) | 1.11 GB | 1.11 GB |
+
+  - The angles are those of `tensor1` against the fiber tangent, median / p95 /
+    max, degrees; the input is 0.391 / 1.205 / 15.8. The point shift includes
+    the affine part.
+  - "Outside the grid" counts points outside the region where the cubic
+    BSpline has full support (grid index 1 to size − 2). It is taken where
+    the BSpline is evaluated: at the input points for `-i`, and at the
+    output points for the inverse.
+  - The inverse uses VTK's iterative BSpline inverse. Mapping its output
+    forward again gives the input points back within 9e-6 mm, which is
+    float32 precision.
+  - FA of `tensor1` and `tensor2` changed by about 6e-8 at most (median 7e-9).
+    Both arrays stayed float32, and `tensor2` stayed active.
+  - Per point, the PPD angle differs from the input angle by a median of
+    0.03°. It differs by more than 0.5° at 0.19% of the points (inverse
+    0.21%) and by more than 1° at 0.035% (0.039%); the largest change is 4.6°
+    (5.0°).
+  - BRAINSFit's `--maskProcessingMode ROIAUTO` gave an empty mask on FA maps,
+    because its threshold starts at 1 and FA is at most 1. Use `NOMASK`, or
+    scale the FA map first.
 
 ## Exit codes
 
