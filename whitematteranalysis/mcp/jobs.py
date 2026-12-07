@@ -360,7 +360,7 @@ def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=Fal
     arrays) fails the job with either engine, as neither rotates tensors, unless
     ``drop_tensors`` removes those arrays from the outputs (``--drop-tensors``).
     """
-    from ..transform import read_itk_transform_ras
+    from ..transform import read_itk_transform_ras, slicer_transform_problem
 
     if engine not in HARDEN_ENGINES:
         raise ValueError(f'engine must be one of {HARDEN_ENGINES}, got {engine!r}')
@@ -403,6 +403,12 @@ def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=Fal
             raise ValueError(f'Pure-Python hardening cannot read {len(unreadable)} transform '
                              f'file(s) (only linear, BSpline, or a composite of them): {shown}. '
                              f'Check them with wma_inspect_transform; {hint}.')
+    if resolved_engine == 'slicer':
+        for path in transform_files:
+            problem = slicer_transform_problem(path)
+            if problem is not None:
+                raise ValueError(f"3D Slicer cannot read {path}: {problem}. "
+                                 f"engine='pure_python' reads this form.")
 
     existing = [name for name in names if (output_root / name).exists()]
     if split_root is not None:

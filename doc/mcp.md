@@ -656,6 +656,23 @@ installed) on Ubuntu 22.04 without `DISPLAY`, so it started Slicer under
   VTK that Slicer ships.
 - An earlier check with 3D Slicer 5.12.4 on macOS also ran a per-subject
   transform directory (`-ts`); its points matched pure Python as well.
+- Nonlinear transforms, same machine and setup: a cubic BSpline (8×8×8 control
+  points), and a composite of an affine and that BSpline as `.tfm` and as the
+  `.h5` that Slicer wrote. Forward and inverse; `.vtk` and `.vtp` for the `.tfm`
+  files, `.vtp` for the `.h5`; the inverse BSpline also with split. A `-ts`
+  directory paired three `.vtp` files with a rigid, a BSpline and a composite
+  transform, forward and inverse, two workers. Slicer read the BSpline as
+  `vtkOrientedBSplineTransform` and the composite as `vtkGeneralTransform`. In all
+  13 Slicer runs the points of the 17 output files and of the split files were the
+  same as with pure Python (float32 files, difference 0 mm; the transforms moved
+  points by 1.3 to 18.8 mm). On one test point, in float64, Slicer's transform and
+  pure Python's agreed to 2e-14 mm, forward and inverse.
+- A composite `.tfm` whose `CompositeTransform` block has a `FixedParameters:` line
+  did not load in Slicer 5.10.0; with a `Parameters:` line as well, Slicer exited
+  abnormally (a `Parameters:` line alone loaded). Slicer writes a composite block
+  without these lines; pure Python reads both forms. So the Slicer engine now
+  refuses such a file before it starts Slicer, with a message that names the
+  lines to delete (`engine='slicer'` refuses it when the job is submitted).
 
 ## Exit codes
 
@@ -687,9 +704,6 @@ Open items, in planned order:
   [Linux check](#hardening-with-3d-slicer-on-linux)), so a harden job refuses tensor
   data by default. To harden such a file now, pass `drop_tensors=True`: the outputs then have
   no tensors.
-- Not tested: a BSpline or composite transform with the Slicer engine, and a
-  per-subject transform directory (`-ts`) with Slicer on Linux. The tests in CI
-  use a stand-in for Slicer.
 - Not tested: the GPU image under Docker with the NVIDIA Container Toolkit. The GPU
   image ran under udocker and Apptainer; the Docker check in CI uses the CPU image.
 - Not planned: OAuth or multi-user access, and Slurm or Kubernetes scheduling.

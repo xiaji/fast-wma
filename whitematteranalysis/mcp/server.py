@@ -343,7 +343,9 @@ def create_server(cfg, manager, policy):
         'pure_python' (linear, BSpline or a composite of them; no vector, normal or tensor
         arrays), 'slicer' (the server's 3D Slicer; also other transforms, and active vector
         and normal arrays), or 'auto' (pure Python if it reads every transform, else Slicer
-        if the server has it). A file with tensor data (active tensors or 9-component
+        if the server has it). The Slicer engine refuses a composite .tfm whose
+        CompositeTransform block has a FixedParameters line, which 3D Slicer 5.10.0
+        cannot load. A file with tensor data (active tensors or 9-component
         arrays; has_tensor_data in wma_inspect_tractogram) fails the job with either engine,
         as neither rotates tensors; drop_tensors=True removes those arrays instead, so the
         outputs have no tensors (other arrays are kept). split_output_dir also writes each file's left, right and commissural fibers

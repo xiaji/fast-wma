@@ -1728,6 +1728,15 @@ class HardenJobTests(_TmpDirCase):
         with self.assertRaisesRegex(FileNotFoundError, 'No .tfm files'):
             spec(empty)
 
+        # 3D Slicer 5.10.0 cannot load a composite block with a FixedParameters line.
+        composite = self.tmp / 'composite.tfm'
+        composite.write_text(self.AFFINE.replace(
+            '#Transform 0\n', '#Transform 0\nTransform: CompositeTransform_double_3_3\n'
+            'Parameters:\nFixedParameters:\n#Transform 1\n', 1))
+        self.assertEqual(spec(composite, slicer_configured=True)['engine'], 'pure_python')
+        with self.assertRaisesRegex(ValueError, "3D Slicer cannot read .*engine='pure_python'"):
+            spec(composite, engine='slicer', slicer_configured=True)
+
         split = self.tmp / 'split'
         got = spec(self.tfm, split_output_dir=str(split))
         self.assertEqual((got['split_output_dir'], got['targets']),
