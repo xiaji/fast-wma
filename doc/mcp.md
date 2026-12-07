@@ -691,7 +691,10 @@ installed) on Ubuntu 22.04 without `DISPLAY`, so it started Slicer under
 Pure-Python hardening rotates tensor data by preservation of principal
 directions (PPD). VTK gives the Jacobian at each point (`vtkTransformFilter`
 maps three basis vectors, in float64, in chunks of about 1M points); NumPy does
-the eigen-decomposition. Checked on an Apple M4 (macOS, VTK 9.7.2, NumPy 2.4.6):
+the eigen-decomposition. The unit tests and the synthetic check ran on an Apple
+M4 (macOS, VTK 9.7.2, NumPy 2.4.6); the timing and the real-data check also ran
+on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
+`OMP_NUM_THREADS=8`):
 
 - Unit tests: a rigid transform gives R·T·Rᵀ (error below 1e-12); a shear keeps
   the eigenvalues and moves e1 to A·e1; a BSpline matches a per-point PPD
@@ -710,9 +713,39 @@ the eigen-decomposition. Checked on an Apple M4 (macOS, VTK 9.7.2, NumPy 2.4.6):
   | BSpline, coefficients up to 8 mm, 30 mm grid | 3.7 / 12.5 | 0.0003 / 0.0015 |
 
   The PPD residual is the error of the finite-difference tangent.
-- Time for 5M points with one tensor array: BSpline, 0.35 s for the points and
-  8.0 s for the tensors; affine, 6.2 s for the tensors. Peak memory of the run
-  was 1.9 GB.
+- Time for 5M points with one tensor array (the same synthetic run on both
+  machines):
+
+  | Machine | BSpline: points | BSpline: tensors | Affine: tensors | Peak memory |
+  |---|---|---|---|---|
+  | Apple M4 | 0.35 s | 8.0 s | 6.2 s | 1.9 GB |
+  | Xeon Gold 6330 | 0.92 s | 15.3 s | 11.1 s | 1.3 GB |
+
+  The synthetic angles were the same on both machines.
+- Real UKF data: one subject from UKF two-tensor tractography (25,093 fibers,
+  2,283,859 points; `tensor1` and `tensor2`, active tensors `tensor2`, float32),
+  hardened with `wm_harden_transform.py --pure-python` and a synthetic BSpline
+  `.tfm` (12×12×12 control points, 26.4 mm apart, covering the brain; random
+  offsets up to 4 mm or 8 mm). The input tensors were exactly symmetric, with no
+  zero tensors, so no check refused them. Both runs logged
+  `Rotated tensor data (tensor2, tensor1)` and took about 20 s for the file. The
+  angle between the main eigenvector of `tensor1` and the fiber tangent (central
+  differences, interior points), median / p95 / max, degrees:
+
+  | Case | Point shift (median / max) | Tensors kept as they are | PPD |
+  |---|---|---|---|
+  | Input, before hardening | – | 0.391 / 1.205 / 15.8 | – |
+  | BSpline, up to 4 mm | 1.2 / 2.6 mm | 2.419 / 4.927 / 17.5 | 0.388 / 1.206 / 17.9 |
+  | BSpline, up to 8 mm | 2.3 / 5.3 mm | 4.418 / 9.029 / 24.2 | 0.389 / 1.214 / 19.0 |
+
+  - FA of `tensor1` and `tensor2` changed by about 6e-8 at most (median 7e-9), which is
+    float32 rounding. Both arrays stayed float32, and `tensor2` stayed active.
+  - Per point, the PPD angle differs from the input angle by more than 0.5° at
+    0.14% of the points and by more than 1° at 0.025% (8 mm case; largest 3.5°).
+    A non-rigid J changes the angle between two directions unless they are
+    parallel. The largest change was at a point whose input angle was already
+    15.6°. Points that changed more than 0.5° have a smaller eigenvalue gap
+    ((λ1−λ2)/λ1 median 0.29, against 0.52 for all points).
 
 ## Exit codes
 
