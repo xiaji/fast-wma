@@ -850,6 +850,66 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
   - Per point, the PPD angle differs from the input angle by a median of
     0.05°. It differs by more than 0.5° at 1.31% of the points (inverse 1.33%)
     and by more than 1° at 0.148% (0.152%); the largest change is 7.7° (9.9°).
+- The 20 points with the largest change, full-size file, default (inverse)
+  direction. BRAINSFit was run again with the same command, but with 16
+  threads it is not fully deterministic: the optimizers stopped after
+  different numbers of iterations (rigid 48 against 50, affine 26 against 24,
+  BSpline 5 against 6), and the earlier `.tfm` was not kept. With the new
+  transform, the PPD angle is 0.647 / 2.206 / 41.7 (median / p95 / max; the
+  earlier run gave 44.2 as the max), and the per-point change has a median of
+  0.043° and a max of 7.31°. The point with the largest PPD angle is also the
+  point with the largest change (row 1). Angles in degrees; "J predicts" is
+  the angle between J·e1 and J·t, with J the derivative of the applied
+  transform at the input point and t the input tangent; "Point" is the point
+  index along the fiber / number of points in the fiber:
+
+  | # | Input angle | PPD angle | Change | J predicts | (λ1−λ2)/λ1 | FA | J condition number | RAS (mm) | Point |
+  |---|---|---|---|---|---|---|---|---|---|
+  | 1 | 34.38 | 41.69 | 7.31 | 41.86 | 0.482 | 0.389 | 1.43 | (−13.3, −31.1, 68.3) | 1/217 |
+  | 2 | 14.21 | 19.77 | 5.56 | 19.83 | 0.240 | 0.163 | 1.47 | (−17.1, −46.4, 51.3) | 11/28 |
+  | 3 | 12.76 | 17.77 | 5.01 | 17.77 | 0.293 | 0.207 | 1.40 | (−14.0, −61.4, 49.7) | 1/68 |
+  | 4 | 20.47 | 25.18 | 4.71 | 25.14 | 0.462 | 0.368 | 1.47 | (−14.7, −59.9, 56.2) | 103/105 |
+  | 5 | 10.81 | 15.25 | 4.44 | 15.24 | 0.301 | 0.214 | 1.58 | (−10.3, −12.1, 46.8) | 111/121 |
+  | 6 | 12.53 | 16.88 | 4.36 | 16.90 | 0.262 | 0.181 | 1.41 | (8.1, −60.4, 25.3) | 119/124 |
+  | 7 | 14.21 | 18.51 | 4.30 | 18.41 | 0.229 | 0.155 | 1.35 | (−51.4, −28.6, −13.5) | 28/60 |
+  | 8 | 22.70 | 26.84 | 4.15 | 26.90 | 0.361 | 0.267 | 1.38 | (−8.7, −71.5, 47.8) | 1/156 |
+  | 9 | 11.89 | 16.03 | 4.14 | 16.03 | 0.291 | 0.205 | 1.60 | (−5.3, −6.3, 44.7) | 201/218 |
+  | 10 | 9.60 | 13.72 | 4.12 | 13.75 | 0.288 | 0.203 | 1.57 | (−11.0, −11.5, 46.4) | 125/138 |
+  | 11 | 10.00 | 14.10 | 4.10 | 14.17 | 0.323 | 0.233 | 1.45 | (27.4, −58.1, 47.1) | 106/114 |
+  | 12 | 12.30 | 16.38 | 4.08 | 16.41 | 0.230 | 0.155 | 1.37 | (22.5, −57.6, 52.2) | 4/79 |
+  | 13 | 13.20 | 17.23 | 4.03 | 17.25 | 0.291 | 0.206 | 1.40 | (−22.9, −74.4, −2.2) | 23/42 |
+  | 14 | 10.52 | 14.55 | 4.03 | 14.54 | 0.303 | 0.216 | 1.42 | (−14.1, −60.7, 50.4) | 114/126 |
+  | 15 | 10.99 | 14.96 | 3.97 | 14.97 | 0.292 | 0.206 | 1.39 | (37.4, 7.0, −30.7) | 98/106 |
+  | 16 | 29.05 | 32.98 | 3.93 | 32.94 | 0.372 | 0.278 | 1.41 | (25.7, −63.3, 52.9) | 1/84 |
+  | 17 | 15.37 | 19.29 | 3.93 | 19.33 | 0.229 | 0.155 | 1.29 | (58.1, −7.5, 13.2) | 134/153 |
+  | 18 | 10.67 | 14.59 | 3.92 | 14.60 | 0.274 | 0.191 | 1.41 | (38.4, 6.1, −28.2) | 18/114 |
+  | 19 | 12.00 | 15.88 | 3.88 | 15.87 | 0.230 | 0.156 | 1.35 | (50.1, −37.8, −14.0) | 15/57 |
+  | 20 | 19.53 | 23.40 | 3.87 | 23.46 | 0.299 | 0.213 | 1.38 | (−8.9, −70.7, 48.4) | 71/73 |
+
+  - The largest changes come from J, not from an unclear main direction. For
+    all 20 points, the J prediction is within 0.2° of the measured PPD angle,
+    and the main eigenvector of the output tensor is unit(J·e1) to 0.00°: no
+    eigenvectors swapped.
+  - The point with the largest PPD angle has (λ1−λ2)/λ1 = 0.482; for all
+    points the median is 0.615 and the lowest 1% is below 0.26. Its main
+    direction is clear. Its input angle was already 34.4°, and its J has a
+    condition number of 1.43 (singular values 1.18, 0.97, 0.83). It is the
+    first interior point of its fiber, where the central-difference tangent
+    is least reliable.
+  - What the 20 points share is a large input angle: all are at 9.6° or more,
+    against a median of 0.645° for all points. Their eigenvalue gap is smaller
+    than usual (median 0.29; 5 of them are in the lowest 1%), and 6 of them sit
+    next to a fiber end. Their J condition numbers (1.29 to 1.60) are above
+    the median of 20,000 random points (1.25) but within its range (p99 1.53,
+    max 1.69).
+  - The point with the largest input angle (35.6°, gap 0.243) changed by only
+    2.7°, because J is nearly a scaled rotation there (condition number 1.16).
+  - For UKF tensors, (λ2−λ3)/λ1 is 0 at every point (λ2 = λ3), so e2 and e3
+    are not defined, but e1 is.
+  - To check J yourself with `InternalTransformDerivative`, call `Update()`
+    (or transform one point) first: on a newly read `vtkGeneralTransform` it
+    returns the identity. Hardening gets J through `vtkTransformFilter`, which
+    updates the transform first.
 
 ## Exit codes
 
