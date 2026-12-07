@@ -924,7 +924,7 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
     registered images differ, so the `.tfm` files differ too. User time equals
     wall time, so the runs used one thread. BRAINSFit samples the fixed image
     at random (`--metricSamplingStrategy` supports only `Random`) and has no
-    seed option; why only the BSpline stage changes was not found.
+    seed option. Why only the BSpline stage changes is explained below.
   - With one thread, BRAINSFit's peak memory was 0.81 GB, against about
     80.5 GB with 16 threads, and it took 123 to 131 s, against 100 to 108 s.
   - Hardening the full-size file with the run 1 `.tfm` (default direction)
@@ -958,6 +958,35 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
   - So a rerun of BRAINSFit, with any number of threads, can move the largest
     PPD angle by a few degrees, while the median and p95 stay the same. Keep
     the `.tfm` if you need to repeat a result exactly.
+  - Cause: the BSpline stage seeds its random sampling from the clock. With
+    `--samplingPercentage 0.05`, each stage samples 5% of the fixed image at
+    random, and the seed passed to ITK's Mersenne Twister generator picks the
+    points. A debugger breakpoint on that call printed these seeds in two
+    runs:
+
+    | Stage | Run H1 | Run H2 |
+    |---|---|---|
+    | Rigid | 121212, 121213 | 121212, 121213 |
+    | Affine | 121212, 121213 | 121212, 121213 |
+    | BSpline | 2421749513, 2421749514 | 2702139377, 2702139378 |
+
+    - In the rigid and affine stages, BRAINSFit's registration helper sets a
+      fixed seed. The BSpline stage creates its registration object directly
+      and sets no seed, so it uses the seed the object's constructor takes
+      from ITK's global generator. That generator is seeded with `time()`
+      when it is first created, so the seed changes on every run.
+    - Different sample points give a different Mattes mutual information, so
+      the BSpline optimizer takes a different path: it stopped after 4
+      iterations in one run and 6 in another. This is not last-bit rounding.
+    - Neither one thread nor `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=1` helps.
+      Two runs with both set (A1 and A2) used one thread for the whole run.
+      Their rigid and affine parameters are bit-identical, and their BSpline
+      coefficients differ by up to 10.1 mm. Between H1 and H2, run with the
+      same settings, they differ by up to 7.0 mm. A system call trace shows
+      no worker threads and no reads of `/dev/urandom`.
+    - BRAINSFit has no option to set this seed, and no environment variable
+      sets it. So keep the `.tfm` to repeat a result. Two untested ideas are
+      full sampling (`--samplingPercentage 1`) and a fixed clock (faketime).
   - BRAINSFit writes a composite only as `.h5` and drops the folder given in
     `--outputTransform`: it writes `<name>Composite.h5` in the current
     folder. Two runs from the same folder overwrite each other's transform.
