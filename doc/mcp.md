@@ -722,30 +722,40 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
   | Xeon Gold 6330 | 0.92 s | 15.3 s | 11.1 s | 1.3 GB |
 
   The synthetic angles were the same on both machines.
-- Real UKF data: one subject from UKF two-tensor tractography (25,093 fibers,
-  2,283,859 points; `tensor1` and `tensor2`, active tensors `tensor2`, float32),
-  hardened with `wm_harden_transform.py --pure-python` and a synthetic BSpline
-  `.tfm` (12×12×12 control points, 26.4 mm apart, covering the brain; random
-  offsets up to 4 mm or 8 mm). The input tensors were exactly symmetric, with no
-  zero tensors, so no check refused them. Both runs logged
-  `Rotated tensor data (tensor2, tensor1)` and took about 20 s for the file. The
-  angle between the main eigenvector of `tensor1` and the fiber tangent (central
-  differences, interior points), median / p95 / max, degrees:
+- Real UKF data: two UKF two-tensor tractograms (`tensor1` and `tensor2`, active
+  tensors `tensor2`, float32): a small one (25,093 fibers, 2,283,859 points,
+  238 MB `.vtk`) and a full-size one (223,911 fibers, 22,812,623 points, 2.4 GB
+  `.vtk`). Each was hardened with `wm_harden_transform.py --pure-python` and the
+  same two synthetic BSpline `.tfm` files (12×12×12 control points, 26.4 mm
+  apart, covering the brain; random offsets up to 4 mm or 8 mm; points moved by
+  1.2 / 2.6 mm and 2.3 / 5.3 mm, median / max). The input tensors were exactly
+  symmetric, with no zero tensors, so no check refused them. Every run logged
+  `Rotated tensor data (tensor2, tensor1)`. The angle between the main
+  eigenvector of `tensor1` and the fiber tangent (central differences, interior
+  points), median / p95 / max, degrees:
 
-  | Case | Point shift (median / max) | Tensors kept as they are | PPD |
+  | File | Case | Tensors kept as they are | PPD |
   |---|---|---|---|
-  | Input, before hardening | – | 0.391 / 1.205 / 15.8 | – |
-  | BSpline, up to 4 mm | 1.2 / 2.6 mm | 2.419 / 4.927 / 17.5 | 0.388 / 1.206 / 17.9 |
-  | BSpline, up to 8 mm | 2.3 / 5.3 mm | 4.418 / 9.029 / 24.2 | 0.389 / 1.214 / 19.0 |
+  | small | input, before hardening | 0.391 / 1.205 / 15.8 | – |
+  | small | BSpline, up to 4 mm | 2.419 / 4.927 / 17.5 | 0.388 / 1.206 / 17.9 |
+  | small | BSpline, up to 8 mm | 4.418 / 9.029 / 24.2 | 0.389 / 1.214 / 19.0 |
+  | full | input, before hardening | 0.645 / 2.174 / 35.6 | – |
+  | full | BSpline, up to 4 mm | 2.488 / 5.123 / 36.1 | 0.641 / 2.175 / 36.4 |
+  | full | BSpline, up to 8 mm | 4.551 / 9.329 / 35.4 | 0.643 / 2.191 / 35.4 |
 
-  - FA of `tensor1` and `tensor2` changed by about 6e-8 at most (median 7e-9), which is
-    float32 rounding. Both arrays stayed float32, and `tensor2` stayed active.
+  - FA of `tensor1` and `tensor2` changed by about 6e-8 at most (median 7e-9 or less)
+    in every run, which is float32 rounding. Both arrays stayed float32, and
+    `tensor2` stayed active.
+  - Time for the whole command (read, harden, rotate both arrays, write): about
+    20 s for the small file and 190 s for the full file (190.5 s and 189.4 s).
+    Peak memory of the full-file command was 6.3 GB (maximum resident set size).
   - Per point, the PPD angle differs from the input angle by more than 0.5° at
-    0.14% of the points and by more than 1° at 0.025% (8 mm case; largest 3.5°).
-    A non-rigid J changes the angle between two directions unless they are
-    parallel. The largest change was at a point whose input angle was already
-    15.6°. Points that changed more than 0.5° have a smaller eigenvalue gap
-    ((λ1−λ2)/λ1 median 0.29, against 0.52 for all points).
+    0.14% (small) and 0.59% (full) of the points, and by more than 1° at 0.025%
+    and 0.061% (8 mm case; largest 3.5° and 6.9°). A non-rigid J changes the
+    angle between two directions unless they are parallel. The largest changes
+    were at points whose input angle was already 15.6° and 24.2°. Points that
+    changed more than 0.5° have a smaller eigenvalue gap ((λ1−λ2)/λ1 median
+    0.291 and 0.460, against 0.524 and 0.615 for all points).
 
 ## Exit codes
 
