@@ -973,8 +973,9 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
     - In the rigid and affine stages, BRAINSFit's registration helper sets a
       fixed seed. The BSpline stage creates its registration object directly
       and sets no seed, so it uses the seed the object's constructor takes
-      from ITK's global generator. That generator is seeded with `time()`
-      when it is first created, so the seed changes on every run.
+      from ITK's global generator. That generator is seeded with
+      `hash(time(), clock())` when it is first created (`clock()` is the
+      process CPU time so far), so the seed changes on every run.
     - Different sample points give a different Mattes mutual information, so
       the BSpline optimizer takes a different path: it stopped after 4
       iterations in one run and 6 in another. This is not last-bit rounding.
@@ -985,8 +986,8 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
       same settings, they differ by up to 7.0 mm. A system call trace shows
       no worker threads and no reads of `/dev/urandom`.
     - BRAINSFit has no option to set this seed, and no environment variable
-      sets it. So keep the `.tfm` to repeat a result. A fixed clock
-      (faketime) is untested.
+      sets it. So keep the `.tfm` to repeat a result, or fix the clock (see
+      the end of this list).
     - Full sampling does not help either. Two runs with
       `--samplingPercentage 1` and `--numberOfThreads 1` (R1 and R2, started
       at the same time) gave:
@@ -1026,6 +1027,35 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
         in both runs. The sampling percentage cannot make the BSpline stage
         reproducible. 5% sampling works the same way: 182,917 points in
         178,457 distinct voxels, all off the voxel centre.
+    - A fixed clock makes the run reproducible, but only if both `time()`
+      and `clock()` are fixed. faketime is not installed on the server, so a
+      small `LD_PRELOAD` library made `time()` return a fixed value and, in
+      the second pair, `clock()` too. Four runs with `--numberOfThreads 1`
+      and 5% sampling, started 5 s apart, under the debugger to read the
+      seeds:
+
+      | | T1 | T2 | C1 | C2 |
+      |---|---|---|---|---|
+      | Fixed | `time()` | `time()` | `time()`, `clock()` | `time()`, `clock()` |
+      | Rigid and affine seeds | 121212, 121213 | 121212, 121213 | 121212, 121213 | 121212, 121213 |
+      | BSpline seed | 1671353001 | 1153622521 | 733771207 | 733771207 |
+      | Iterations: rigid / affine / BSpline | 47 / 25 / 4 | 47 / 25 / 6 | 47 / 25 / 6 | 47 / 25 / 6 |
+      | Wall time (user time) | 2:10 (132 s) | 2:44 (167 s) | 2:51 (174 s) | 2:53 (176 s) |
+      | Peak memory (maximum resident set size) | 0.81 GB | 0.81 GB | 0.81 GB | 0.81 GB |
+
+      - With only `time()` fixed, the BSpline seeds still differ, because
+        `clock()` differs: 5220 of the 9945 BSpline coefficients of T1 and T2
+        differ, by up to 6.5 mm.
+      - With both fixed, C1 and C2 get the same BSpline seed, and their
+        affine parameters and BSpline coefficients are bit-identical.
+      - The two `.h5` files of C1 and C2 still have different MD5 sums. They
+        have the same size and bit-identical datasets; 128 bytes differ,
+        most likely timestamps in the HDF5 object headers (not checked byte
+        by byte). So compare the transform parameters, not the file sums.
+      - The wall times include a small debugger overhead, and the four runs
+        shared a busy server. A fixed `clock()` also makes any CPU time that
+        BRAINSFit reports wrong. This works around BRAINSFit; it still has
+        no seed option.
   - BRAINSFit writes a composite only as `.h5` and drops the folder given in
     `--outputTransform`: it writes `<name>Composite.h5` in the current
     folder. Two runs from the same folder overwrite each other's transform.
