@@ -985,8 +985,26 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
       same settings, they differ by up to 7.0 mm. A system call trace shows
       no worker threads and no reads of `/dev/urandom`.
     - BRAINSFit has no option to set this seed, and no environment variable
-      sets it. So keep the `.tfm` to repeat a result. Two untested ideas are
-      full sampling (`--samplingPercentage 1`) and a fixed clock (faketime).
+      sets it. So keep the `.tfm` to repeat a result. A fixed clock
+      (faketime) is untested.
+    - Full sampling does not help either. Two runs with
+      `--samplingPercentage 1` and `--numberOfThreads 1` (R1 and R2, started
+      at the same time) gave:
+
+      | | R1 | R2 |
+      |---|---|---|
+      | Iterations: rigid / affine / BSpline | 38 / 32 / 2 | 38 / 32 / 4 |
+      | Wall time (user time) | 36 min (2163 s) | 49 min (2926 s) |
+      | Peak memory (maximum resident set size) | 0.84 GB | 0.84 GB |
+
+      The rigid and affine parameters are bit-identical. Of the 9945 BSpline
+      coefficients, 5287 differ, by up to 13.2 mm. Full sampling took 15 to
+      20 times as long as 5% sampling, and peak memory hardly changed
+      (0.84 GB against 0.81 GB). The server was busy during these runs, so
+      part of the time gap between R1 and R2 may come from load. A likely
+      cause is that ITK's random sampling also moves each sample point by a
+      random offset inside its voxel, so even 100% sampling depends on the
+      seed. This was not checked in the ITK source or with the debugger.
   - BRAINSFit writes a composite only as `.h5` and drops the folder given in
     `--outputTransform`: it writes `<name>Composite.h5` in the current
     folder. Two runs from the same folder overwrite each other's transform.
