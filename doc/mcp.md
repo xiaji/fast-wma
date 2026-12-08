@@ -1027,9 +1027,10 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
         in both runs. The sampling percentage cannot make the BSpline stage
         reproducible. 5% sampling works the same way: 182,917 points in
         178,457 distinct voxels, all off the voxel centre.
-    - A fixed clock makes the run reproducible, but only if both `time()`
-      and `clock()` are fixed. faketime is not installed on the server, so a
-      small `LD_PRELOAD` library made `time()` return a fixed value and, in
+    - A fixed clock makes a one-thread run reproducible, but only if both
+      `time()` and `clock()` are fixed (with 16 threads it is not enough;
+      see the end of this list). faketime is not installed on the server,
+      so a small `LD_PRELOAD` library made `time()` return a fixed value and, in
       the second pair, `clock()` too. Four runs with `--numberOfThreads 1`
       and 5% sampling, started 5 s apart, under the debugger to read the
       seeds:
@@ -1103,6 +1104,30 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
           against 0.646° and 2.214° in the default direction.
         - The `-i` harden took about a minute less than the default
           direction (3:17), because it needs no iterative inverse.
+      - With 16 threads, a fixed clock is not enough. Two runs with
+        `--numberOfThreads 16` and both clocks fixed (M1, M2), one after the
+        other on a busy server:
+
+        | | M1 | M2 |
+        |---|---|---|
+        | Iterations: rigid / affine / BSpline | 55 / 24 / 5 | 55 / 24 / 6 |
+        | Wall time (user time) | 1:17 (242 s) | 1:25 (273 s) |
+        | Peak memory (maximum resident set size) | 80.5 GB | 80.5 GB |
+
+        - All 12 affine parameters differ, by up to 0.139; with one thread
+          they were bit-identical. 5173 of the 9945 BSpline coefficients
+          differ, by up to 4.25 mm. The composite keeps the rigid stage
+          folded into the affine one, so whether the rigid stage alone
+          repeats cannot be told from it.
+        - The fixed clock fixes the seeds whatever the thread count, so the
+          rest comes from the threads. A likely cause is that the threads
+          add up the metric in a different order on each run, so the sums
+          differ in the last bits and the optimizer drifts. This was not
+          checked with the debugger or in the ITK source.
+        - So a bit-identical BRAINSFit result needs both
+          `--numberOfThreads 1` and fixed `time()` and `clock()`. With 16
+          threads a run is about twice as fast, but it needs about 100 times
+          the peak memory (80.5 GB against 0.81 GB).
   - BRAINSFit writes a composite only as `.h5` and drops the folder given in
     `--outputTransform`: it writes `<name>Composite.h5` in the current
     folder. Two runs from the same folder overwrite each other's transform.
