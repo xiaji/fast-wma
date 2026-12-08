@@ -698,13 +698,14 @@ class ORGPipelineCLITests(unittest.TestCase):
             wma.io.write_polydata(_make_tract_polydata(fibers), str(subj_path))
 
             # Direct check on write_polydatas_parallel(use_threads=True) on mocked Linux fork host
-            direct_pd = _make_tract_polydata(fibers[:2])
+            # One object per thread: two VTK writers sharing one input crash at random.
+            direct_pds = [_make_tract_polydata(fibers[:2]) for _ in range(2)]
             direct_paths = [str(root / 'direct_0.vtp'), str(root / 'direct_1.vtp')]
             with patch.object(sys, 'platform', 'linux'), \
                     patch.object(multiprocessing, 'get_all_start_methods', return_value=['fork', 'spawn']), \
                     patch.object(multiprocessing, 'get_context',
                                  side_effect=AssertionError('fork context must not be used when use_threads=True')):
-                wma.io.write_polydatas_parallel([direct_pd, direct_pd], direct_paths, jobs=2, use_threads=True)
+                wma.io.write_polydatas_parallel(direct_pds, direct_paths, jobs=2, use_threads=True)
             self.assertTrue(all(Path(p).is_file() for p in direct_paths))
 
             for jobs in (1, 2):
