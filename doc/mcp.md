@@ -1001,10 +1001,31 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
       coefficients, 5287 differ, by up to 13.2 mm. Full sampling took 15 to
       20 times as long as 5% sampling, and peak memory hardly changed
       (0.84 GB against 0.81 GB). The server was busy during these runs, so
-      part of the time gap between R1 and R2 may come from load. A likely
-      cause is that ITK's random sampling also moves each sample point by a
-      random offset inside its voxel, so even 100% sampling depends on the
-      seed. This was not checked in the ITK source or with the debugger.
+      part of the time gap between R1 and R2 may come from load.
+    - Why full sampling does not help, checked with the debugger: two more
+      runs with `--samplingPercentage 1` and `--numberOfThreads 1` dumped
+      each stage's sample points when `SetMetricSamplePoints` returned.
+
+      | Stage | Seeds, run 1 | Seeds, run 2 | Sample points, run 1 against run 2 |
+      |---|---|---|---|
+      | Rigid | 121212, 121213 | 121212, 121213 | bit-identical |
+      | Affine | 121212, 121213 | 121212, 121213 | bit-identical |
+      | BSpline | 1023590471, 1023590472 | 708350612, 708350613 | all differ, by up to 218 mm |
+
+      - "100%" does not mean every voxel once. Each stage takes 3,658,350
+        points, the number of voxels in the fixed image, but draws the
+        voxels at random with replacement: the points fall in about 2.31
+        million distinct voxels (63.2%, close to 1 − 1/e for sampling with
+        replacement).
+      - Each point is also moved by a random offset inside its voxel: every
+        point is off the voxel centre, by up to 0.5 voxel and 0.227 voxel on
+        average per axis.
+      - Both the voxel draw and the offset come from the stage's seed. So the
+        rigid and affine sample points repeat exactly, and the BSpline sample
+        points change on every run: no BSpline point is at the same position
+        in both runs. The sampling percentage cannot make the BSpline stage
+        reproducible. 5% sampling works the same way: 182,917 points in
+        178,457 distinct voxels, all off the voxel centre.
   - BRAINSFit writes a composite only as `.h5` and drops the folder given in
     `--outputTransform`: it writes `<name>Composite.h5` in the current
     folder. Two runs from the same folder overwrite each other's transform.
