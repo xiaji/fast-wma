@@ -1081,6 +1081,28 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
           RAS (−13.3, −31.1, 68.3). The fixed clock gives another BSpline
           seed, and so another BSpline, and its largest PPD angle falls on
           another point. The median and p95 stay the same.
+      - The same check in the `-i` direction (ITK point map): two more runs
+        with both clocks fixed, then a `-i` pure-Python harden with each
+        `.tfm`, the runs and the hardens each started together:
+
+        | | B1 | B2 |
+        |---|---|---|
+        | BRAINSFit wall time (user time) | 2:38 (157 s) | 2:29 (148 s) |
+        | BRAINSFit peak memory | 0.81 GB | 0.81 GB |
+        | Harden wall time (user time) | 2:19 (118 s) | 2:17 (116 s) |
+        | Harden peak memory | 6.15 GB | 6.16 GB |
+
+        - Both `.tfm` files have MD5 `0b71ddd3…`, the same as in the
+          default-direction check run on another occasion: with the same
+          fixed values, BRAINSFit gives the same transform every time.
+        - The two hardened files are byte-identical (MD5 `ef042441…`): the
+          points and all five point data arrays are bit-identical.
+        - The PPD angle max is 33.47404116885596° in both runs, at the same
+          point as the 37.99° max of the default direction (input RAS
+          (−30.0, −61.6, 50.0)). The median and p95 are 0.634° and 2.186°,
+          against 0.646° and 2.214° in the default direction.
+        - The `-i` harden took about a minute less than the default
+          direction (3:17), because it needs no iterative inverse.
   - BRAINSFit writes a composite only as `.h5` and drops the folder given in
     `--outputTransform`: it writes `<name>Composite.h5` in the current
     folder. Two runs from the same folder overwrite each other's transform.
