@@ -1056,6 +1056,31 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
         shared a busy server. A fixed `clock()` also makes any CPU time that
         BRAINSFit reports wrong. This works around BRAINSFit; it still has
         no seed option.
+      - End to end with the full-size UKF file: two more runs (B1, B2) with
+        both `time()` and `clock()` fixed, started together, without the
+        debugger, then a default-direction pure-Python harden with each
+        `.tfm`, also started together:
+
+        | | B1 | B2 |
+        |---|---|---|
+        | BRAINSFit wall time (user time) | 2:39 (159 s) | 2:26 (145 s) |
+        | BRAINSFit peak memory | 0.81 GB | 0.81 GB |
+        | Harden wall time (user time) | 3:17 (167 s) | 3:17 (167 s) |
+        | Harden peak memory | 6.16 GB | 6.16 GB |
+
+        - Both runs stopped after 47 / 25 / 6 iterations. The two `.tfm`
+          files are byte-identical (MD5 `0b71ddd3…`), and the two hardened
+          files are byte-identical too (MD5 `113ea32e…`): the points and all
+          five point data arrays (`tensor1`, `tensor2`, `FA1`, `FA2`,
+          `EstimatedUncertainty`) are bit-identical.
+        - So the PPD angle is bit-identical at all 22,364,801 interior
+          points. Its max is 37.98583162850025° in both runs, at the same
+          point: the first interior point of a 202-point fiber, at input RAS
+          (−30.0, −61.6, 50.0). The median and p95 are 0.646° and 2.214°.
+        - The max moved: with the 41.7°, 40.8° and 43.6° transforms it was at
+          RAS (−13.3, −31.1, 68.3). The fixed clock gives another BSpline
+          seed, and so another BSpline, and its largest PPD angle falls on
+          another point. The median and p95 stay the same.
   - BRAINSFit writes a composite only as `.h5` and drops the folder given in
     `--outputTransform`: it writes `<name>Composite.h5` in the current
     folder. Two runs from the same folder overwrite each other's transform.
