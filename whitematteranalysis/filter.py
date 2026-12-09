@@ -38,6 +38,25 @@ from ._memory import SmallPages
 verbose = 0
 
 
+class _GeometryTuple(tuple):
+    """3-tuple (offsets, conn, points) that caches whether conn is 0..N-1."""
+
+    def __new__(cls, offsets, conn, points):
+        inst = super().__new__(cls, (offsets, conn, points))
+        inst._conn_is_arange = None
+        return inst
+
+    @property
+    def conn_is_arange(self):
+        if self._conn_is_arange is None:
+            conn = self[1]
+            self._conn_is_arange = (
+                conn.size == 0
+                or (int(conn[0]) == 0 and bool(numpy.all(conn[1:] == conn[:-1] + 1)))
+            )
+        return self._conn_is_arange
+
+
 @SmallPages()
 def _lines_offsets_connectivity(inpd):
     """Fast access to the line structure of a polydata (VTK >= 9).
@@ -53,12 +72,12 @@ def _lines_offsets_connectivity(inpd):
         conn = numpy_support.vtk_to_numpy(lines.GetConnectivityArray()).astype(numpy.int64, copy=False)
         # Arithmetic callers upcast only the coordinates they actually use.
         points = numpy_support.vtk_to_numpy(inpd.GetPoints().GetData())
-        return offsets, conn, points
+        return _GeometryTuple(offsets, conn, points)
     except (AttributeError, ImportError):
         return None
 
 
-def _gather_conn(conn, offsets, keep_indices):
+def _gather_conn(conn, offsets, keep_indices, conn_is_arange=None):
     """Connectivity array of the selected lines, preserving order."""
 
     starts = offsets[:-1][keep_indices]
@@ -68,7 +87,8 @@ def _gather_conn(conn, offsets, keep_indices):
         return numpy.zeros(0, dtype=numpy.int64), numpy.zeros(keep_indices.size + 1, dtype=numpy.int64)
     out_offsets = numpy.zeros(keep_indices.size + 1, dtype=numpy.int64)
     numpy.cumsum(lengths, out=out_offsets[1:])
-    conn_is_arange = conn.size == 0 or (conn[0] == 0 and bool(numpy.all(conn[1:] == conn[:-1] + 1)))
+    if conn_is_arange is None:
+        conn_is_arange = conn.size == 0 or (conn[0] == 0 and bool(numpy.all(conn[1:] == conn[:-1] + 1)))
     # Build source IDs in line batches instead of allocating two full-size
     # temporary index arrays for a whole-brain tractogram.
     selected = numpy.empty(total, dtype=numpy.int64)
@@ -144,7 +164,8 @@ def _build_polydata_from_indexed_lines(geometry, line_indices, point_specs=(), c
 
     offsets, conn, in_points = geometry
     keep_indices = numpy.asarray(line_indices, dtype=numpy.int64)
-    src_conn, out_offsets = _gather_conn(conn, offsets, keep_indices)
+    src_conn, out_offsets = _gather_conn(
+        conn, offsets, keep_indices, conn_is_arange=getattr(geometry, 'conn_is_arange', None))
     total = int(out_offsets[-1]) if out_offsets.size else 0
 
     outpd = vtk.vtkPolyData()
@@ -678,7 +699,8 @@ def mask(inpd, fiber_mask, color=None, preserve_point_data=False, preserve_cell_
         # so output points are consecutive: the output connectivity is
         # 0..total-1, and src_conn maps each output point to its
         # original point id (used to gather coordinates and point data)
-        src_conn, out_offsets = _gather_conn(conn, offsets, keep_indices)
+        src_conn, out_offsets = _gather_conn(
+            conn, offsets, keep_indices, conn_is_arange=getattr(fast, 'conn_is_arange', None))
         total = int(out_offsets[-1]) if out_offsets.size else 0
         # points: only those referenced by kept lines, in output order
         outpoints.SetData(_select_vtk_array(in_points, src_conn, numpy.float32))

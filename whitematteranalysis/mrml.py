@@ -6,6 +6,7 @@ output in MRML scene file format (XML)
 
 """
 import os
+from xml.sax.saxutils import escape
 
 def write(pd_filenames, colors, filename, ratio=1.0):
     writer = WriteMRML()
@@ -29,19 +30,20 @@ class WriteMRML:
             color_list.append(col)
         #print color_list
         print(f"<{os.path.basename(__file__)}> Writing", len(pd_filenames), " filenames in MRML scene:", filename)
-        f = open(filename, "w")
-        f.write(self.header)
-        for pidx in range(len(pd_filenames)):
-            name = os.path.splitext(os.path.split(pd_filenames[pidx])[1])[0]
-            self.write_node(pd_filenames[pidx], color_list[pidx], name, f, ratio)
-        f.write(self.footer)
-        f.close()
+        with open(filename, "w", encoding="utf-8") as f:
+            f.write(self.header)
+            for pidx in range(len(pd_filenames)):
+                name = os.path.splitext(os.path.split(pd_filenames[pidx])[1])[0]
+                self.write_node(pd_filenames[pidx], color_list[pidx], name, f, ratio)
+            f.write(self.footer)
         
     def write_node(self, pd_fname, color, name, f, ratio):
 
         self.node_id += 1
         idx = self.node_id
         props = list()
+        safe_pd_fname = escape(pd_fname, {'"': '&quot;'})
+        safe_name = escape(name, {'"': '&quot;'})
         
         f.write(self.indent)
         f.write("<FiberBundleStorage\n")
@@ -49,7 +51,7 @@ class WriteMRML:
         f.write(self.indent)
         f.write("id=\"vtkMRMLFiberBundleStorageNode" + str(idx) + "\"  ")
         f.write("name=\"FiberBundleStorage\"  hideFromEditors=\"true\"  selectable=\"true\"  selected=\"false\"  ")
-        f.write("fileName=\"" + pd_fname+ "\"  ")
+        f.write("fileName=\"" + safe_pd_fname + "\"  ")
         f.write("useCompression=\"1\"  readState=\"0\"  writeState=\"0\" ></FiberBundleStorage>")
         f.write("\n")
                 
@@ -107,7 +109,7 @@ class WriteMRML:
         f.write(self.indent)
         f.write(self.indent)
         f.write("id=\"vtkMRMLFiberBundleNode" + str(idx) + "\"  ")
-        f.write("name=\"" + name + "\"  ")
+        f.write("name=\"" + safe_name + "\"  ")
         f.write("hideFromEditors=\"false\"  selectable=\"true\"  selected=\"false\"  ")
         f.write("displayNodeRef=\"vtkMRMLFiberBundleLineDisplayNode" + str(idx) + "  ")
         f.write("vtkMRMLFiberBundleTubeDisplayNode" + str(idx) + "  ")

@@ -929,6 +929,129 @@ class HardenWorkerTests(unittest.TestCase):
                 self.assertEqual(wma.io.read_polydata(
                     str(root / 'split' / folder / 'c.vtp')).GetNumberOfLines(), lines)
 
+    def test_io_errors_glob_escape_hemisphere_scatter_and_mrml_escape(self):
+        import xml.etree.ElementTree as ET
+        from whitematteranalysis._hemisphere import (
+            read_mask_location_from_vtk,
+            write_mask_location_to_vtk,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            # Corrupt VTP and VTK must raise OSError
+            bad_vtp = root / 'bad.vtp'
+            bad_vtp.write_text('not valid xml', encoding='utf-8')
+            with self.assertRaises(OSError):
+                wma.io.read_polydata(str(bad_vtp))
+            with self.assertRaises(OSError):
+                wma.io.read_polydata(str(bad_vtp), geometry_only=True)
+
+            bad_vtk = root / 'bad.vtk'
+            bad_vtk.write_text('not valid vtk', encoding='utf-8')
+            with self.assertRaises(OSError):
+                wma.io.read_polydata(str(bad_vtk))
+
+            # Valid empty VTP still reads cleanly after error
+            empty_vtp = root / 'empty.vtp'
+            wma.io.write_polydata(vtk.vtkPolyData(), str(empty_vtp))
+            empty_pd = wma.io.read_polydata(str(empty_vtp), geometry_only=True)
+            self.assertEqual(empty_pd.GetNumberOfPoints(), 0)
+
+            # Directories with [bracket] characters still list VTK/VTP and .tfm files
+            bracket_dir = root / 'sub[01]'
+            bracket_dir.mkdir()
+            wma.io.write_polydata(vtk.vtkPolyData(), str(bracket_dir / 'a.vtp'))
+            (bracket_dir / 'a.tfm').write_text('#tfm\n', encoding='utf-8')
+            self.assertEqual(wma.io.list_vtk_files(str(bracket_dir)), [str(bracket_dir / 'a.vtp')])
+            self.assertEqual(wma.io.list_transform_files(str(bracket_dir)), [str(bracket_dir / 'a.tfm')])
+
+            # MRML XML escaping handles '&' and quotes in tract names
+            mrml_path = root / 'scene.mrml'
+            wma.mrml.write(
+                [str(root / 'T_Intra-CBLM-I&P.vtp')],
+                np.array([[100, 150, 200]]),
+                str(mrml_path),
+            )
+            parsed = ET.parse(str(mrml_path))
+            bundle = parsed.find('.//FiberBundle')
+            self.assertEqual(bundle.attrib['name'], 'T_Intra-CBLM-I&P')
+
+        # Non-sequential connectivity scatters hemisphere labels to actual point IDs
+        pts = vtk.vtkPoints()
+        for x in range(4):
+            pts.InsertNextPoint(float(x), 0.0, 0.0)
+        lines = vtk.vtkCellArray()
+        # Line 0 uses point IDs [3, 2]; Line 1 uses point IDs [1, 0]
+        lines.InsertNextCell(2, [3, 2])
+        lines.InsertNextCell(2, [1, 0])
+        pd = vtk.vtkPolyData()
+        pd.SetPoints(pts)
+        pd.SetLines(lines)
+        # Include a non-numeric vtkStringArray to ensure _hemisphere skips array is None cleanly
+        sarr = vtk.vtkStringArray()
+        sarr.SetName('Tags')
+        for _ in range(4):
+            sarr.InsertNextValue('x')
+        pd.GetPointData().AddArray(sarr)
+
+        write_mask_location_to_vtk(pd, np.array([1.0, 2.0]))
+        found, read_labels = read_mask_location_from_vtk(pd)
+        self.assertTrue(found)
+        np.testing.assert_allclose(read_labels, [1.0, 2.0])
+
+    def test_clone_transform_is_thread_safe_for_bspline(self):
+        from concurrent.futures import ThreadPoolExecutor
+        bs = vtk.vtkBSplineTransform()
+        img = vtk.vtkImageData()
+        img.SetDimensions(4, 4, 4)
+        img.SetOrigin(-50.0, -50.0, -50.0)
+        img.SetSpacing(40.0, 40.0, 40.0)
+        img.AllocateScalars(vtk.VTK_DOUBLE, 3)
+        img.GetPointData().GetScalars().Fill(1.25)
+        bs.SetCoefficientData(img)
+        gt = vtk.vtkGeneralTransform()
+        gt.Concatenate(bs)
+        gt.Update()
+
+        pd = self._make_cluster_polydata(
+            [[[-10.0, 0.0, 0.0], [10.0, 5.0, 2.0]]], hemi_labels=[1.0])
+        expected = vtk_to_numpy(
+            wma.transform.apply_transform_to_polydata(pd, gt).GetPoints().GetData())
+
+        def _worker(_):
+            cloned = wma.transform.clone_transform(gt)
+            return vtk_to_numpy(
+                wma.transform.apply_transform_to_polydata(pd, cloned).GetPoints().GetData())
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for actual in pool.map(_worker, range(8)):
+                np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+    def test_auto_prefetch_cache_respects_memory_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            src = root / 'in'
+            out_zero = root / 'out_zero'
+            src.mkdir()
+            tx = vtk.vtkTransform()
+            tx.Translate(1.0, 2.0, 3.0)
+            tfm = wma.io.write_transforms_to_itk_format([tx], str(root), ['lin'])[0]
+            pd = self._make_cluster_polydata(
+                [[[-10.0, 0.0, 0.0], [10.0, 5.0, 2.0]]], hemi_labels=[1.0])
+            for name in ('c1.vtp', 'c2.vtp'):
+                wma.io.write_polydata(pd, str(src / name))
+
+            fake_slicer = root / 'Slicer'
+            fake_slicer.write_text('#!/bin/sh\nexit 0\n')
+            with patch.object(launcher.shutil, 'which', return_value=str(fake_slicer)), \
+                    patch.object(launcher, '_AUTO_PREFETCH_CACHE_BYTES', 0), \
+                    patch.object(wma.io, 'read_polydata', wraps=wma.io.read_polydata) as spy, \
+                    patch('sys.argv', ['wm_harden_transform.py', str(src), str(out_zero), 'auto', '-t', tfm, '-i']):
+                launcher.main()
+            self.assertEqual(spy.call_count, 4)
+            self.assertEqual(wma.io.read_polydata(str(out_zero / 'c1.vtp')).GetNumberOfLines(), 1)
+            self.assertEqual(wma.io.read_polydata(str(out_zero / 'c2.vtp')).GetNumberOfLines(), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

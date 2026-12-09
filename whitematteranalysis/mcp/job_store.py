@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import uuid
 
 STORE_VERSION = 1
 DISABLED_VALUES = ('off', 'none', '0', 'false')
@@ -82,6 +83,8 @@ class JobStore(object):
                                        dir=str(self.path.parent))
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:  # mkstemp: mode 0600
                 handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp, str(self.path))
             return True
         except Exception as exc:  # the job must not fail because the table was not saved
@@ -115,21 +118,26 @@ class JobStore(object):
             return self._disable(f'cannot read {self.path}: {exc}')
         try:
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError('store root is not a JSON object')
             version = data.get('version')
-            records = data['jobs']
-            if not isinstance(records, list):
-                raise ValueError('"jobs" is not a list')
-        except (ValueError, KeyError, AttributeError, TypeError) as exc:
+        except (ValueError, AttributeError, TypeError) as exc:
             return self._set_aside(f'unreadable ({exc})')
         if version != STORE_VERSION:
             # A newer server may have written it: keep it as it is.
             return self._disable(f'{self.path} has store version {version!r}; this server '
                                  f'reads version {STORE_VERSION}')
+        try:
+            records = data['jobs']
+            if not isinstance(records, list):
+                raise ValueError('"jobs" is not a list')
+        except (ValueError, KeyError, TypeError) as exc:
+            return self._set_aside(f'unreadable ({exc})')
         return [r for r in records if isinstance(r, dict) and r.get('job_id')]
 
     def _set_aside(self, why):
-        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-        aside = self.path.with_name(f'{self.path.name}.corrupt-{stamp}')
+        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+        aside = self.path.with_name(f'{self.path.name}.corrupt-{stamp}-{uuid.uuid4().hex[:6]}')
         try:
             os.replace(str(self.path), str(aside))
         except OSError as exc:

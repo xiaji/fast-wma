@@ -747,6 +747,61 @@ class DirectSamplingTests(unittest.TestCase):
             )
             self.assertIsNone(wma.transform.read_itk_transform_ras(str(bad_bs), inverse=True))
 
+    def test_ppd_cofactor_and_near_singular_and_h5_fallback(self):
+        rng = np.random.default_rng(42)
+        # Positive and negative determinant well-conditioned Jacobians
+        for sign in (1.0, -1.0):
+            M = rng.normal(size=(5, 3, 3)) + 2.0 * np.eye(3)
+            M[:, :, 0] *= sign
+            A = rng.normal(size=(5, 3, 3))
+            tensors = np.einsum('nij,nkj->nik', A, A) + 0.1 * np.eye(3)
+            actual = wma.transform._ppd_reorient(tensors, M)
+            values, vectors = np.linalg.eigh(tensors)
+            e1 = np.einsum('nij,nj->ni', M, vectors[:, :, 2])
+            e1 /= np.linalg.norm(e1, axis=1, keepdims=True)
+            e3 = np.linalg.solve(np.swapaxes(M, 1, 2), vectors[:, :, 0][..., None])[..., 0]
+            e3 -= np.sum(e3 * e1, axis=1, keepdims=True) * e1
+            e3 /= np.linalg.norm(e3, axis=1, keepdims=True)
+            e2 = np.cross(e3, e1)
+            expected = sum(values[:, k, None, None] * vec[:, :, None] * vec[:, None, :]
+                           for k, vec in ((2, e1), (1, e2), (0, e3)))
+            np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=1e-12)
+
+        # Near-singular Jacobian must raise ValueError (not LinAlgError or NaNs)
+        src = _build_polydata([np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])])
+        tarr = numpy_to_vtk(np.tile(np.eye(3, dtype=np.float64).ravel(), (2, 1)), deep=True)
+        tarr.SetName('tensors')
+        src.GetPointData().SetTensors(tarr)
+        dst = _build_polydata([np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])])
+        near_sing = np.diag([1.0, 1.0, 1e-16, 1.0])
+        near_sing[3, 3] = 1.0
+        with self.assertRaises(ValueError):
+            wma.transform.reorient_tensor_data(src, dst, near_sing)
+
+        # Missing points under nonlinear transform must raise ValueError
+        no_pts_src = vtk.vtkPolyData()
+        no_pts_src.GetPointData().SetTensors(tarr)
+        with self.assertRaises(ValueError):
+            wma.transform.reorient_tensor_data(no_pts_src, vtk.vtkPolyData(), vtk.vtkGeneralTransform())
+
+        # HDF5 transform stored with non-.h5 extension (.tfm) returns transform object, not list
+        try:
+            import h5py
+        except ImportError:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_as_tfm = Path(tmp) / 'composite.tfm'
+            with h5py.File(str(h5_as_tfm), 'w') as hf:
+                grp = hf.create_group('TransformGroup')
+                g0 = grp.create_group('0')
+                g0.create_dataset('TransformType', data=np.bytes_(b'AffineTransform_double_3_3'))
+                g0.create_dataset('TransformParameters', data=np.array([1, 0, 0, 0, 1, 0, 0, 0, 1, 2, -3, 4], dtype=np.float64))
+                g0.create_dataset('TransformFixedParameters', data=np.array([0, 0, 0], dtype=np.float64))
+            res = wma.transform.read_itk_transform_ras(str(h5_as_tfm), inverse=True)
+            self.assertIsInstance(res, np.ndarray)
+            expected = np.array([[1, 0, 0, -2], [0, 1, 0, 3], [0, 0, 1, 4], [0, 0, 0, 1]], dtype=np.float64)
+            np.testing.assert_allclose(res, expected, atol=1e-12)
+
 
 if __name__ == '__main__':
     unittest.main()

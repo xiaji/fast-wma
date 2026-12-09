@@ -171,7 +171,7 @@ def load_spectral_atlas(directory, atlas_name, verbose=False):
     invocations avoid unpickling the full ``atlas.p`` and reading/resampling
     ``atlas.vtp``. Falls back cleanly to ``ClusterAtlas.load`` on miss or corruption.
     """
-    from .. import cluster
+    from .. import cluster, io
 
     if not os.path.isdir(directory):
         return cluster.ClusterAtlas().load(directory, atlas_name, verbose=verbose)
@@ -223,8 +223,11 @@ def load_spectral_atlas(directory, atlas_name, verbose=False):
             compact.version = meta.get('version', 1.0)
             compact.nystrom_coords = nystrom_coords
             compact.nystrom_count = m
-            compact.nystrom_polydata = None
             compact.polydata_filename = str(Path(atlas_vtp).resolve())
+            compact.nystrom_polydata = (
+                None if fiber_tensors.distance_supported(compact.distance_method)
+                else io.read_polydata(compact.polydata_filename)
+            )
             return compact
         except (OSError, ValueError, TypeError, AttributeError, EOFError, KeyError, zipfile.BadZipFile, json.JSONDecodeError):
             pass

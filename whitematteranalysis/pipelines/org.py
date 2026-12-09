@@ -1417,13 +1417,23 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path, progr
                         else 'pure_python_vtk_nonrigid'
                     )
                     hardened_for_save = [None] * number_of_clusters if keep >= 2 else None
+                    _tx_local = threading.local()
+
+                    def _thread_inv_tx():
+                        if workers <= 1 or isinstance(total_inv_tx, numpy.ndarray):
+                            return total_inv_tx
+                        tx = getattr(_tx_local, 'tx', None)
+                        if tx is None:
+                            tx = wma.transform.clone_transform(total_inv_tx)
+                            _tx_local.tx = tx
+                        return tx
 
                     def _harden_and_split_one(c_idx):
                         name = atlas_cluster_names[c_idx]
                         pd_clean = cleaned_pds[c_idx]
                         cleaned_pds[c_idx] = None
                         with SmallPages():
-                            pd_h = wma.transform.apply_transform_to_polydata(pd_clean, total_inv_tx)
+                            pd_h = wma.transform.apply_transform_to_polydata(pd_clean, _thread_inv_tx())
                             _add_ras_space_field(pd_h)
                             found, labels = read_mask_location_from_vtk(pd_h)
                             if not found or (labels == 0).sum() > 1:

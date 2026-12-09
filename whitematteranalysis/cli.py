@@ -6,12 +6,16 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
+import threading
 from typing import Dict, List, Optional, TypedDict
 
 from . import __version__
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 class AtlasCacheInfo(TypedDict):
@@ -469,8 +473,22 @@ def main(argv=None):
             existing_pp = env.get('PYTHONPATH', '')
             if root_str not in existing_pp.split(os.pathsep):
                 env['PYTHONPATH'] = f'{root_str}{os.pathsep}{existing_pp}' if existing_pp else root_str
-        completed = subprocess.run([sys.executable, script_path, *rest], env=env)
-        returncode = int(completed.returncode)
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            completed = subprocess.run([sys.executable, script_path, *rest], env=env)
+            returncode = int(completed.returncode)
+        else:
+            proc = subprocess.Popen([sys.executable, script_path, *rest], env=env)
+            forward_sigterm = (os.name == 'posix'
+                               and threading.current_thread() is threading.main_thread())
+            prev_handler = None
+            if forward_sigterm:
+                prev_handler = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, lambda signum, frame: proc.terminate())
+            try:
+                returncode = int(proc.wait())
+            finally:
+                if forward_sigterm:
+                    signal.signal(signal.SIGTERM, prev_handler)
         if returncode < 0:
             # Killed by a signal (e.g. SIGKILL from the OOM killer). Report it
             # and return the documented runtime-failure code instead of the

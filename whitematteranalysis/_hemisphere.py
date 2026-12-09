@@ -26,6 +26,8 @@ def read_mask_location_from_vtk(polydata):
     point_data = polydata.GetPointData()
     for index in range(point_data.GetNumberOfArrays()):
         array = point_data.GetArray(index)
+        if array is None:
+            continue
         if array.GetName() not in ('HemisphereLocataion', 'HemisphereLocation'):
             continue
         if array.GetName() == 'HemisphereLocataion':
@@ -52,6 +54,8 @@ def write_mask_location_to_vtk(polydata, labels):
     point_data = polydata.GetPointData()
     for index in range(point_data.GetNumberOfArrays()):
         array = point_data.GetArray(index)
+        if array is None:
+            continue
         if array.GetName() == 'HemisphereLocataion':
             warnings.warn(wma.utils.hemisphere_loc_name_typo_warn_msg,
                           PendingDeprecationWarning)
@@ -63,19 +67,26 @@ def write_mask_location_to_vtk(polydata, labels):
 
     geometry = wma.filter._lines_offsets_connectivity(polydata)
     if geometry is not None:
-        values = numpy.repeat(numpy.asarray(labels, dtype=numpy.float64),
-                              numpy.diff(geometry[0]))
+        offsets, connectivity, _ = geometry
+        values = numpy.zeros(polydata.GetNumberOfPoints(), dtype=numpy.float64)
+        if connectivity.size > 0:
+            per_vertex = numpy.repeat(numpy.asarray(labels, dtype=numpy.float64),
+                                      numpy.diff(offsets))
+            values[connectivity] = per_vertex
         array = numpy_to_vtk(values, deep=True)
         array.SetName('HemisphereLocation')
     else:
         array = vtk.vtkDoubleArray()
         array.SetName('HemisphereLocation')
+        array.SetNumberOfTuples(polydata.GetNumberOfPoints())
+        array.Fill(0.0)
         polydata.GetLines().InitTraversal()
         for line_index in range(polydata.GetNumberOfLines()):
             point_ids = vtk.vtkIdList()
             polydata.GetLines().GetNextCell(point_ids)
-            for _ in range(point_ids.GetNumberOfIds()):
-                array.InsertNextTuple1(labels[line_index])
+            val = float(labels[line_index])
+            for point_index in range(point_ids.GetNumberOfIds()):
+                array.SetTuple1(point_ids.GetId(point_index), val)
     point_data.AddArray(array)
     return polydata
 

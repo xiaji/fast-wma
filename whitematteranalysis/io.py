@@ -77,10 +77,8 @@ def read_polydata(filename, progress_callback=None, geometry_only=False):
     shared_reader = geometry_only and extension == '.vtp'
     if shared_reader:
         reader = getattr(_geometry_readers, 'xml', None)
-        first_read = reader is None
         if reader is None:
             reader = vtk.vtkXMLPolyDataReader()
-            _geometry_readers.xml = reader
     elif extension == '.vtk':
         reader = vtk.vtkPolyDataReader()
     elif (extension == '.vtp'):
@@ -93,12 +91,14 @@ def read_polydata(filename, progress_callback=None, geometry_only=False):
         _prefetch_file(filename)
     reader.SetFileName(filename)
     observer = None
+    vtk_errors = []
+    error_observer = reader.AddObserver(
+        vtk.vtkCommand.ErrorEvent, lambda caller, event: vtk_errors.append(event))
     if progress_callback is not None:
         observer = reader.AddObserver(vtk.vtkCommand.ProgressEvent, lambda caller, event: progress_callback(caller.GetProgress()))
     try:
         if shared_reader:
-            if first_read:
-                reader.UpdateInformation()
+            reader.UpdateInformation()
             reader.GetPointDataArraySelection().DisableAllArrays()
             reader.GetCellDataArraySelection().DisableAllArrays()
             reader.Modified()
@@ -111,6 +111,13 @@ def read_polydata(filename, progress_callback=None, geometry_only=False):
             reader.ReadAllColorScalarsOff()
             reader.ReadAllFieldsOff()
         reader.Update()
+        error_code = reader.GetErrorCode()
+        if (isinstance(error_code, int) and error_code != 0) or vtk_errors:
+            if shared_reader and getattr(_geometry_readers, 'xml', None) is reader:
+                _geometry_readers.xml = None
+            raise OSError(f'Failed to read polydata file: {filename}')
+        if shared_reader and getattr(_geometry_readers, 'xml', None) is None:
+            _geometry_readers.xml = reader
         outpd = reader.GetOutput()
         if geometry_only:
             outpd.GetPointData().Initialize()
@@ -122,6 +129,7 @@ def read_polydata(filename, progress_callback=None, geometry_only=False):
                 outpd.ReleaseData()
                 outpd = result
     finally:
+        reader.RemoveObserver(error_observer)
         if observer is not None:
             reader.RemoveObserver(observer)
     del reader
@@ -186,15 +194,17 @@ def remove_stale_partials(directory):
 
 def list_vtk_files(input_dir):
     # Find input files
-    input_mask = f"{input_dir}/*.vtk"
-    input_mask2 = f"{input_dir}/*.vtp"
+    escaped = glob.escape(str(input_dir))
+    input_mask = f"{escaped}/*.vtk"
+    input_mask2 = f"{escaped}/*.vtp"
     input_pd_fnames = glob.glob(input_mask) + glob.glob(input_mask2)
     input_pd_fnames = sorted(input_pd_fnames)
     return(input_pd_fnames)
 
 def list_transform_files(input_dir):
     # Find input files
-    input_mask = f"{input_dir}/*.tfm"
+    escaped = glob.escape(str(input_dir))
+    input_mask = f"{escaped}/*.tfm"
     input_tf_fnames = glob.glob(input_mask)
     input_tf_fnames = sorted(input_tf_fnames)
     return (input_tf_fnames)

@@ -199,7 +199,7 @@ def prepare_request(policy, input_file, output_dir, atlas_dir, atlas_family='aut
     value ranges, ``case_id``, a non-empty published output, and the atlas
     layout. It touches the disk, so the server calls it in a worker thread.
     """
-    from ..pipelines.org import _validate_case_id  # the SDK's own case_id rule
+    from ..pipelines.org import _validate_case_id, resolve_subject_transform  # the SDK's own case_id rule
 
     input_path = _resolve_tractogram(policy, input_file, 'input_file')
     output_root = _resolve_output_root(policy, output_dir)
@@ -217,6 +217,8 @@ def prepare_request(policy, input_file, output_dir, atlas_dir, atlas_family='aut
 
     cid = case_id if case_id is not None else os.path.splitext(input_path.name)[0]
     cid = _validate_case_id(str(cid), output_root)
+    if transform_path is not None and transform_path.is_dir():
+        policy.resolve(resolve_subject_transform(transform_path, cid), 'transform')
     target = output_root / cid
     if _non_empty(target):
         raise FileExistsError(f'Output directory already exists and is non-empty: {target}')
@@ -291,6 +293,17 @@ def prepare_batch_request(policy, output_dir, atlas_dir, input_dir=None, input_f
         if _non_empty(target):
             existing.append(str(target))
             if skip_existing:
+                qc = target / 'qc_summary.json'
+                if qc.exists() or qc.is_symlink():
+                    policy.resolve(qc, 'output_dir')
+                if transform_path is not None and transform_path.is_dir():
+                    try:
+                        policy.resolve(resolve_subject_transform(transform_path, cid), 'transform')
+                    except FileNotFoundError:
+                        for cand_name in (f'itk_txform_{cid}.tfm', f'{cid}.tfm'):
+                            cand = transform_path / cand_name
+                            if cand.exists() or cand.is_symlink():
+                                policy.resolve(cand, 'transform')
                 continue  # run_batch skips it if complete; otherwise it fails there
         if transform_path is not None and transform_path.is_dir():
             policy.resolve(resolve_subject_transform(transform_path, cid), 'transform')
@@ -374,6 +387,10 @@ def prepare_harden_request(policy, input_dir, output_dir, transform, inverse=Fal
         split_root = _resolve_output_root(policy, split_output_dir, 'split_output_dir')
         if split_root == input_root:
             raise ValueError('split_output_dir must differ from input_dir')
+        for folder in SPLIT_FOLDERS:
+            subfolder = split_root / folder
+            if subfolder.exists() or subfolder.is_symlink():
+                policy.resolve(subfolder, 'split_output_dir')
     jobs = _check_jobs(jobs)
     names = [name for name, _ in found]
     transform_path = policy.resolve(transform, 'transform')
@@ -589,9 +606,11 @@ class PipelineCache(object):
 
 
 def _pid_alive(pid):
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, OverflowError):
         return False
     except OSError:
         return True  # e.g. PermissionError: the process exists under another user
@@ -635,6 +654,7 @@ class Job(object):
         self._t_start = None
         self._t_end = None
         self.log = collections.deque(maxlen=LOG_LINES_KEPT)
+        self._log_lock = threading.Lock()
         self.result = None
         self.error = None
         self.done = threading.Event()
@@ -656,6 +676,24 @@ class Job(object):
         end = self._t_end if self._t_end is not None else time.monotonic()
         return round(end - self._t_start, 2)
 
+    def append_log(self, line):
+        with self._log_lock:
+            self.log.append(line)
+
+    def extend_log(self, lines):
+        with self._log_lock:
+            self.log.extend(lines)
+
+    def log_tail(self, n):
+        if not n:
+            return []
+        with self._log_lock:
+            return list(self.log)[-n:]
+
+    def log_snapshot(self):
+        with self._log_lock:
+            return list(self.log)
+
     def to_record(self):
         """The job as JSON-ready data for the job store."""
         return {
@@ -663,7 +701,7 @@ class Job(object):
             'spec': self.spec, 'created_at': self.created_at, 'started_at': self.started_at,
             'finished_at': self.finished_at, 'elapsed_seconds': self.elapsed_seconds,
             'stage': self.stage, 'stage_history': [dict(e) for e in self.stage_history],
-            'subject': self.subject, 'log': list(self.log)[-STORED_LOG_LINES:],
+            'subject': self.subject, 'log': self.log_tail(STORED_LOG_LINES),
             'result': self.result, 'error': self.error,
         }
 
@@ -682,7 +720,7 @@ class Job(object):
         job.stage = rec.get('stage')
         job.stage_history = [dict(e) for e in rec.get('stage_history') or []]
         job.subject = rec.get('subject')
-        job.log.extend(rec.get('log') or [])
+        job.extend_log(rec.get('log') or [])
         job.result = rec.get('result')
         job.error = rec.get('error')
         elapsed = rec.get('elapsed_seconds')
@@ -690,7 +728,7 @@ class Job(object):
             job.status = 'failed'
             job.error = {'type': 'RuntimeError', 'message': RESTART_FAILURE}
             job.finished_at = _now()
-            job.log.append(f'[wma-mcp] {RESTART_FAILURE}; marked failed at restart')
+            job.append_log(f'[wma-mcp] {RESTART_FAILURE}; marked failed at restart')
         elif elapsed is not None:
             job._t_start, job._t_end = 0.0, float(elapsed)
         job.done.set()
@@ -823,7 +861,7 @@ class JobManager(object):
                                       if job.status == 'running' and job._stage_t is not None
                                       else None)
             out['stage_history'] = [dict(entry) for entry in job.stage_history]
-            out['log_tail'] = list(job.log)[-tail:] if tail else []
+            out['log_tail'] = job.log_tail(tail)
             out['result'] = self._result_view(job.result, include_tracts)
             out['error'] = dict(job.error) if job.error else None
             return out
@@ -856,14 +894,14 @@ class JobManager(object):
             previous = job.status
             requested = False
             if previous == 'queued':
-                job.log.append('[wma-mcp] cancelled while queued')
+                job.append_log('[wma-mcp] cancelled while queued')
                 self._finish(job, status='cancelled')
                 message = 'The queued job was cancelled; its output target is free again.'
             elif previous == 'running':
                 requested = True
                 if not job.cancel_requested:
                     job.cancel_requested = True
-                    job.log.append(f'[wma-mcp] cancel requested in stage {job.stage}')
+                    job.append_log(f'[wma-mcp] cancel requested in stage {job.stage}')
                 if job.kind == 'harden':
                     child = self._child if self._current is job else None
                     message = ('The harden subprocess is being stopped. The files it '
@@ -886,9 +924,15 @@ class JobManager(object):
                 'status': job.status,
                 'message': message,
             }
-        # Outside the lock: the stop can wait up to 10 s for the process group.
+        # Outside the lock: send SIGTERM immediately and escalate to SIGKILL if it ignores SIGTERM.
         if child is not None and child.poll() is None:
             _stop_process_tree(child)
+            threading.Thread(
+                target=_escalate_stop_process_tree,
+                args=(child, 3.0),
+                name='wma-mcp-cancel-kill',
+                daemon=True,
+            ).start()
         return reply
 
     def clear_pipeline_cache(self):
@@ -906,7 +950,7 @@ class JobManager(object):
         """Add captured output to the running job's log (used by LogTee)."""
         job = self._current
         if job is not None:
-            job.log.append(text)
+            job.append_log(text)
 
     def shutdown(self, timeout=None):
         """Stop the worker, fail queued jobs and close cached pipelines (§5.5)."""
@@ -915,23 +959,27 @@ class JobManager(object):
                 return
             self._closed = True
             child = self._child
-            if child is not None and child.poll() is None:
-                _stop_process_tree(child)  # the worker is a daemon: do not orphan the child
             for job in self._jobs.values():
                 if job.status == 'queued':
                     self._finish(job, error={'type': 'RuntimeError',
                                              'message': 'The MCP server shut down before the job ran'})
             self._queue.put(None)
+            worker = self._worker
+        if child is not None and child.poll() is None:
+            _stop_process_tree(child)  # the worker is a daemon: do not orphan the child
         # The running job's staging directory is left alone: deleting it here
         # races the worker's os.replace() into <output_dir>/<case_id> and can
         # strip files from a just-published subject. A failed run removes its
         # own staging; a killed one is removed by cleanup_stale_staging later.
-        if self._worker is not None and timeout:
-            self._worker.join(timeout)
+        if worker is not None and timeout:
+            worker.join(timeout)
+            if child is not None and child.poll() is None:
+                _end_process_group(child, grace_s=0.5)
+                worker.join(min(2.0, float(timeout)))
         self._cache.close_all()
         # A job that is still running keeps saving its end; the process exit
         # releases the store lock then.
-        if self._store is not None and not (self._worker and self._worker.is_alive()):
+        if self._store is not None and not (worker and worker.is_alive()):
             self._store.close()
 
     # ----- internals --------------------------------------------------
@@ -1059,7 +1107,7 @@ class JobManager(object):
             job.stage_history.append({'stage': stage, 'started_at': _now(), 'seconds': None})
             stages = job_stages(job.kind)
             pos = f'{stages.index(stage) + 1}/{len(stages)}' if stage in stages else '?'
-            job.log.append(f'{prefix}stage {pos}: {stage}')
+            job.append_log(f'{prefix}stage {pos}: {stage}')
             self._add_progress(job, stage, subject)
             self._save()
 
@@ -1141,7 +1189,7 @@ class JobManager(object):
                 result = getattr(exc, 'job_result', None)
                 if isinstance(exc, JobCancelled):
                     status = 'cancelled'
-                    job.log.append(f'[wma-mcp] cancelled in stage {job.stage}')
+                    job.append_log(f'[wma-mcp] cancelled in stage {job.stage}')
                 else:
                     error = {'type': type(exc).__name__, 'message': str(exc)}
             finally:
@@ -1158,7 +1206,7 @@ class JobManager(object):
             case_ids = spec['case_ids'] if job.kind == 'batch' else [spec['case_id']]
             for cid in case_ids:
                 for path in cleanup_stale_staging(spec['output_root'], cid):
-                    job.log.append(f'[wma-mcp] removed stale staging directory {path}')
+                    job.append_log(f'[wma-mcp] removed stale staging directory {path}')
         old_env = os.environ.get(NONRIG_ENV)
         override = spec.get('nonrigid_analytic_grad')
         if override is not None:
@@ -1231,7 +1279,7 @@ class JobManager(object):
                 env['PYTHONPATH'] = os.pathsep.join([str(repo_root)] + parts)
         if job.cancel_requested:
             raise JobCancelled('cancelled before the harden subprocess started')
-        job.log.append('[wma-mcp] run: ' + ' '.join(cmd))
+        job.append_log('[wma-mcp] run: ' + ' '.join(cmd))
         # fds 0 and 1 may carry JSON-RPC (stdio): the child gets /dev/null and a pipe.
         # Its own session, so a stop reaches the Slicer workers and xvfb-run too.
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -1244,29 +1292,33 @@ class JobManager(object):
             if stopping:
                 _stop_process_tree(proc)
             for line in proc.stdout:
-                job.log.append(line.rstrip('\n'))
-            returncode = proc.wait()
+                job.append_log(line.rstrip('\n'))
         finally:
             with self._lock:
                 self._child = None
+            # Stop any lingering workers/xvfb in proc's process group BEFORE proc.wait()
+            # reaps proc.pid so killpg never signals a reused PID.
             if proc.poll() is None:
-                _stop_process_tree(proc, getattr(signal, 'SIGKILL', signal.SIGTERM))
-                proc.wait()
+                _end_process_group(proc, grace_s=1.0)
+                if proc.poll() is None:
+                    _stop_process_tree(proc, getattr(signal, 'SIGKILL', signal.SIGTERM))
+            else:
+                _end_process_group(proc)
             proc.stdout.close()
-            # A failed Slicer worker ends the launcher while the other workers still
-            # run: stop them before the job ends and releases its outputs.
-            _end_process_group(proc)
+            returncode = proc.wait()
         output_root = Path(spec['output_root'])
         if returncode != 0 and job.cancel_requested:
             raise JobCancelled(f'{HARDEN_SCRIPT} stopped by wma_cancel_job (exit code {returncode})')
         if returncode != 0:
-            last = next((line for line in reversed(job.log) if line.strip()), '')
+            snapshot = job.log_snapshot()
+            last = next((line for line in reversed(snapshot) if line.strip()), '')
             if spec.get('engine') == 'slicer':
                 _append_slicer_logs(job)
+                snapshot = job.log_snapshot()
             # Slicer refuses a file with tensor data, and both engines one with
             # tensors plus vectors or normals; with Slicer the reason is in a worker
             # log, which _append_slicer_logs just added.
-            refused = next((line.strip() for line in reversed(job.log)
+            refused = next((line.strip() for line in reversed(snapshot)
                             if 'has tensor data' in line), None)
             if refused is None and '--drop-tensors' in last:
                 refused = last  # a tensor array that pure Python cannot rotate
@@ -1319,6 +1371,17 @@ def _stop_process_tree(proc, sig=signal.SIGTERM):
         pass
 
 
+def _escalate_stop_process_tree(proc, grace_s=3.0):
+    """Escalate SIGTERM to SIGKILL if ``proc`` does not exit within ``grace_s``."""
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.05)
+    if proc.poll() is None:
+        _stop_process_tree(proc, getattr(signal, 'SIGKILL', signal.SIGTERM))
+
+
 def _end_process_group(proc, grace_s=5.0):
     """Stop what a child started with ``start_new_session`` left in its process
     group after it exited, and wait until the group is empty (SIGTERM, then SIGKILL)."""
@@ -1344,7 +1407,7 @@ def _append_slicer_logs(job):
     ``wm_harden_transform.py`` prints ``Slicer worker logs: <dir>`` (a
     ``wma-harden-*`` directory in ``output_dir``) and keeps it when a run fails."""
     prefix = 'Slicer worker logs: '
-    log_dir = next((line[len(prefix):].strip() for line in reversed(job.log)
+    log_dir = next((line[len(prefix):].strip() for line in reversed(job.log_snapshot())
                     if line.startswith(prefix)), None)
     if not log_dir:
         return
@@ -1353,8 +1416,8 @@ def _append_slicer_logs(job):
             lines = log.read_text(errors='replace').splitlines()[-SLICER_LOG_TAIL:]
         except OSError:
             continue
-        job.log.append(f'[wma-mcp] tail of {log}:')
-        job.log.extend(lines)
+        job.append_log(f'[wma-mcp] tail of {log}:')
+        job.extend_log(lines)
 
 
 def _targets(spec):

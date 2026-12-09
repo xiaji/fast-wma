@@ -171,5 +171,66 @@ class BlobChecksumTests(Quiet):
             self.assertFalse(os.path.exists(os.path.join(tmp, d[7:])))
 
 
+class ResilienceTests(Quiet):
+    def test_oversized_part_is_discarded_and_redownloaded(self):
+        data = b'clean layer payload'
+        d = digest_of(data)
+        fake = FakeRegistry({}, {d: data})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(oci_fetch, 'curl', fake):
+            part = Path(tmp) / (d[7:] + '.part')
+            part.write_bytes(b'X' * (len(data) + 10))
+            oci_fetch.Registry('xiaji/fast-wma').fetch_blob(tmp, d, len(data), 3, 60)
+            self.assertEqual((Path(tmp) / d[7:]).read_bytes(), data)
+            self.assertFalse(part.exists())
+
+    def test_failed_redirect_probe_retries_without_unredirected_fallback(self):
+        data = b'payload after probe fix'
+        d = digest_of(data)
+        calls = []
+
+        def flaky_curl(*args):
+            url = args[-1]
+            calls.append(args)
+            if '/token?' in url:
+                return done(json.dumps({'token': 't'}).encode())
+            out = args[args.index('-o') + 1]
+            if out == '/dev/null':
+                if len([a for a in calls if '/dev/null' in a]) == 1:
+                    return done(b'', returncode=28, stderr=b'timed out')
+                return done(b'307\nhttps://cdn.example.com/signed-blob\n')
+            self.assertEqual(url, 'https://cdn.example.com/signed-blob')
+            Path(out).write_bytes(data)
+            return done()
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(oci_fetch, 'curl', flaky_curl):
+            oci_fetch.Registry('xiaji/fast-wma').fetch_blob(tmp, d, len(data), 4, 60)
+            self.assertEqual((Path(tmp) / d[7:]).read_bytes(), data)
+        # First probe failed -> no download call happened on attempt 1
+        download_calls = [c for c in calls if '/dev/null' not in c and '/token?' not in c[-1]]
+        self.assertEqual(len(download_calls), 1)
+        self.assertGreaterEqual(self.sleep.call_count, 1)
+
+    def test_platform_null_and_invalid_digest_handled(self):
+        cfg = b'{"config": 1}'
+        man = json.dumps({'schemaVersion': 2, 'mediaType': OCI_MANIFEST,
+                          'config': {'digest': digest_of(cfg), 'size': len(cfg)},
+                          'layers': []}).encode()
+        index = json.dumps({'schemaVersion': 2, 'mediaType': OCI_INDEX, 'manifests': [
+            {'digest': digest_of(b'att'), 'size': 3, 'platform': None},
+            {'digest': digest_of(man), 'size': len(man),
+             'platform': {'os': 'linux', 'architecture': 'amd64'}},
+        ]}).encode()
+        fake = FakeRegistry({'cu124': index, digest_of(man): man}, {digest_of(cfg): cfg})
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(oci_fetch, 'curl', fake), \
+                patch.object(oci_fetch.sys, 'argv', ['oci_fetch.py', 'ghcr.io/xiaji/fast-wma:cu124', tmp]):
+            oci_fetch.main()
+            self.assertTrue((Path(tmp) / 'index.json').is_file())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                oci_fetch.Registry('xiaji/fast-wma').fetch_blob(tmp, 'sha256:../evil', 10, 1, 60)
+
+
 if __name__ == '__main__':
     unittest.main()

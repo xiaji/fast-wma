@@ -467,6 +467,7 @@ def spectral(input_polydata, number_of_clusters=200,
             if any(row_sum_2<=0):
                 print(f"<{os.path.basename(__file__)}> Warning: Consider increasing sigma or using the Mean distance. negative row sum approximations.")
                 print("Number of negative row sums:", numpy.count_nonzero(row_sum_2<=0))
+                row_sum_2[row_sum_2<=0] = 0.1
 
             # save for testing (before normalization)
             column_sum = numpy.concatenate((numpy.sum(A, axis=1), numpy.sum(B.T, axis=1)))
@@ -745,7 +746,7 @@ def spectral_atlas_label(input_polydata, atlas, number_of_jobs=2,
         if any(row_sum_2<=0):
             print(f"<{os.path.basename(__file__)}> Warning: Consider increasing sigma or using the Mean distance. negative row sum approximations.")
             print("Number of negative row sums:", numpy.count_nonzero(row_sum_2<=0))
-            row_sum_2[row_sum_2<0] = 0.1
+            row_sum_2[row_sum_2<=0] = 0.1
 
         # normalized cuts normalization
         row_sum = numpy.concatenate((atlas.row_sum_1, row_sum_2))

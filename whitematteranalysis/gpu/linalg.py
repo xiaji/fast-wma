@@ -235,7 +235,7 @@ def _atlas_embedding_block_gpu(B, prepared, in_place=False, device=None, dtype=N
     target_dtype = dtype if dtype is not None else rm.dtype
     Bg = B.to(device=dev, dtype=target_dtype) if torch.is_tensor(B) else _as_gpu(B, dev, target_dtype)
     row_sum_2 = Bg.sum(0) + rm @ Bg
-    dhat_b = torch.sqrt(torch.reciprocal(torch.where(row_sum_2 < 0, .1, row_sum_2)))
+    dhat_b = torch.sqrt(torch.reciprocal(torch.where(row_sum_2 <= 0, .1, row_sum_2)))
     Bg, b_col_sums = embedding_kernel.normalized_similarities(
         Bg, dhat_a, dhat_b, in_place=in_place, return_col_sums=True)
     V = ((Bg.t() @ Eg) * recip[None, :]) / norm[None, :]
@@ -268,7 +268,7 @@ def _unpack_atlas_results(embed, row_sum_2, b_col_sums, labels, distances):
     if numpy.any(rows <= 0):
         print(f"<{__name__}> Warning: negative row sum approximations:",
               numpy.count_nonzero(rows <= 0))
-        rows[rows < 0] = 0.1
+        rows[rows <= 0] = 0.1
     if not numpy.isfinite(embed_out).all():
         raise ValueError('array must not contain infs or NaNs')
     return embed_out, rows, b_col_out, labels_out, distances_out

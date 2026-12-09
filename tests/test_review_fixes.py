@@ -496,5 +496,109 @@ class OomRetryCacheFlushTests(unittest.TestCase):
                 registration._inner_loop_objective(F, M, 400.0, cpu, chunk_rows=4)
             self.assertEqual(flushes, [None], '_inner_loop_objective')
 
+
+class P0CorrectnessAndSecurityTests(unittest.TestCase):
+    def test_spectral_cache_hit_reloads_nystrom_polydata_for_unsupported_distance(self):
+        import json
+        from pathlib import Path
+        from whitematteranalysis.gpu import atlas_cache
+
+        pd, _ = _make_bundle_polydata(seed=3, fibers_per_cluster=4)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atlas_dir = root / 'atlas'
+            atlas_dir.mkdir()
+            vtp = atlas_dir / 'atlas.vtp'
+            p_file = atlas_dir / 'atlas.p'
+            wma.io.write_polydata(pd, str(vtp))
+            p_file.write_bytes(b'placeholder')
+            cache_dir = root / 'cache'
+            cache_path = None
+            with patch.dict(os.environ, {'WMA_ATLAS_CACHE': str(cache_dir)}):
+                cache_path = atlas_cache._spectral_cache_file(str(p_file), str(vtp))
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                m = 4
+                meta_json = json.dumps({
+                    'number_of_eigenvectors': 1, 'top_count': 2,
+                    'sigma': 30.0, 'threshold': 0.0, 'bilateral': False,
+                    'distance_method': 'Frechet', 'version': 1.0,
+                })
+                np.savez(
+                    cache_path,
+                    nystrom_coords=np.zeros((m, 15, 3), dtype=np.float64),
+                    row_sum_1=np.ones(m, dtype=np.float64),
+                    row_sum_matrix=np.ones(m, dtype=np.float64),
+                    e_vec=np.eye(m, 2, dtype=np.float64),
+                    e_val=np.ones(2, dtype=np.float64),
+                    e_vec_norm=np.ones(2, dtype=np.float64),
+                    centroids=np.zeros((2, 1), dtype=np.float64),
+                    metadata=np.array(meta_json),
+                )
+                loaded = atlas_cache.load_spectral_atlas(str(atlas_dir), 'atlas')
+            self.assertIsNotNone(loaded.nystrom_polydata)
+            self.assertEqual(loaded.nystrom_polydata.GetNumberOfLines(), pd.GetNumberOfLines())
+
+    def test_safe_extract_zip_blocks_traversal_and_symlinks(self):
+        import importlib.util
+        import stat
+        import zipfile
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            'atlas_dl', Path(__file__).resolve().parents[1] / 'bin' / 'wm_download_anatomically_curated_atlas.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'out'
+            out.mkdir()
+
+            slip_zip = root / 'slip.zip'
+            with zipfile.ZipFile(slip_zip, 'w') as zf:
+                zf.writestr('../escape.txt', 'bad')
+            with self.assertRaisesRegex(ValueError, 'unsafe zip member'):
+                mod._safe_extract_zip(str(slip_zip), str(out))
+
+            sym_zip = root / 'sym.zip'
+            with zipfile.ZipFile(sym_zip, 'w') as zf:
+                info = zipfile.ZipInfo('link')
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(info, '/etc/passwd')
+            with self.assertRaisesRegex(ValueError, 'symlink entry'):
+                mod._safe_extract_zip(str(sym_zip), str(out))
+
+            ok_zip = root / 'ok.zip'
+            with zipfile.ZipFile(ok_zip, 'w') as zf:
+                zf.writestr('sub/file.txt', 'good')
+            mod._safe_extract_zip(str(ok_zip), str(out))
+            self.assertEqual((out / 'sub' / 'file.txt').read_text(), 'good')
+
+    def test_zero_row_sum_is_clamped_without_nan(self):
+        from types import SimpleNamespace
+        from whitematteranalysis.gpu import cpu_backend
+
+        pd, _ = _make_bundle_polydata(seed=5, fibers_per_cluster=2)
+        atlas = SimpleNamespace(
+            nystrom_coords=np.zeros((2, 15, 3), dtype=np.float64),
+            row_sum_1=np.ones(2, dtype=np.float64),
+            row_sum_matrix=np.array([-1.0, -1.0], dtype=np.float64),
+            e_vec=np.eye(2, dtype=np.float64),
+            e_val=np.array([1.0, 2.0], dtype=np.float64),
+            e_vec_norm=np.ones(2, dtype=np.float64),
+            centroids=np.zeros((2, 1), dtype=np.float64),
+            number_of_eigenvectors=1,
+            sigma=10.0,
+            threshold=0.0,
+            bilateral=False,
+            distance_method='StrictSimilarity',
+        )
+        # B = 1 and row_sum_matrix = [-1, -1] -> row_sum = 0 -> clamped to 0.1 without inf/nan
+        with patch.object(cpu_backend, '_distance_matrix', return_value=np.ones((pd.GetNumberOfLines(), 2))):
+            embed, labels, dists, row_sum, cols = cpu_backend.atlas_label(pd, atlas, number_of_jobs=1)
+        self.assertTrue(np.isfinite(embed).all())
+        self.assertTrue(np.all(row_sum[2:] == 0.1))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -23,8 +23,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import time
 
 REGISTRY = 'ghcr.io'
@@ -32,8 +34,15 @@ INDEX_TYPES = ('application/vnd.oci.image.index.v1+json',
                'application/vnd.docker.distribution.manifest.list.v2+json')
 MANIFEST_TYPES = ('application/vnd.oci.image.manifest.v1+json',
                   'application/vnd.docker.distribution.manifest.v2+json')
-# curl exit codes worth a retry: partial file, timeout, recv error, HTTP/2 stream error
-TRANSIENT_CURL = (18, 28, 56, 92)
+# curl exit codes worth a retry: host/connect/partial/timeout/TLS/empty/send/recv/HTTP2
+TRANSIENT_CURL = (6, 7, 18, 28, 35, 52, 55, 56, 92)
+_DIGEST_RE = re.compile(r'^sha256:[0-9a-f]{64}$')
+
+
+def validate_digest(digest):
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+        raise ValueError(f'invalid sha256 digest: {digest!r}')
+    return digest
 
 
 def log(*args):
@@ -68,7 +77,10 @@ class Registry:
             r = curl('-f', '-m', '30',
                      f'https://{REGISTRY}/token?scope=repository:{self.repo}:pull')
             if r.returncode == 0:
-                return json.loads(r.stdout)['token']
+                try:
+                    return json.loads(r.stdout)['token']
+                except (json.JSONDecodeError, KeyError, TypeError) as exc:
+                    raise RuntimeError(f'invalid JSON in registry token response: {exc}') from exc
             err = r.stderr.decode(errors='replace').strip()
             log(f'token attempt {attempt}: curl exit {r.returncode}', err[:120])
             if attempt < tries:
@@ -91,27 +103,64 @@ class Registry:
         return f'https://{REGISTRY}/v2/{self.repo}/blobs/{digest}'
 
     def fetch_blob(self, blob_dir, digest, size, max_attempts, attempt_timeout):
+        validate_digest(digest)
         dest = os.path.join(blob_dir, digest.split(':', 1)[1])
         if os.path.exists(dest) and os.path.getsize(dest) == size and sha256(dest) == digest:
             log('have', digest[:19], size)
             return
         part = dest + '.part'
+        stall_count = 0
         for attempt in range(1, max_attempts + 1):
             have = os.path.getsize(part) if os.path.exists(part) else 0
-            if have >= size:
+            if have > size:
+                os.remove(part)
+                have = 0
+            if have == size:
                 break
             auth = ['-H', f'Authorization: Bearer {self.token()}', self.blob_url(digest)]
-            # GET without following the redirect: the 307 gives a fresh signed URL.
-            loc = curl('-m', '60', '-o', '/dev/null', '-w', '%{redirect_url}', *auth)
-            loc = loc.stdout.decode().strip()
+            # HEAD without following redirects: the 307 gives a fresh signed URL.
+            loc_r = curl('-I', '-m', '60', '-o', '/dev/null', '-w', '%{http_code}\n%{redirect_url}', *auth)
+            if loc_r.returncode != 0:
+                log(f'{digest[:19]} probe attempt {attempt}: curl exit {loc_r.returncode}',
+                    loc_r.stderr.decode(errors='replace').strip()[:120])
+                if attempt < max_attempts:
+                    time.sleep(min(30, 2 ** min(stall_count, 5)))
+                    stall_count += 1
+                continue
+            lines = loc_r.stdout.decode('utf-8', errors='replace').splitlines()
+            if len(lines) >= 2:
+                probe_code, loc = lines[0].strip(), lines[1].strip()
+            elif len(lines) == 1:
+                tok = lines[0].strip()
+                if tok.isdigit():
+                    probe_code, loc = tok, ''
+                else:
+                    probe_code, loc = '307', tok
+            else:
+                probe_code, loc = '200', ''
+            if loc:
+                target_args = [loc]
+            elif probe_code.startswith('2'):
+                target_args = auth
+            else:
+                log(f'{digest[:19]} probe attempt {attempt}: unexpected HTTP {probe_code!r}')
+                if attempt < max_attempts:
+                    time.sleep(min(30, 2 ** min(stall_count, 5)))
+                    stall_count += 1
+                continue
             # The signed URL must not get the registry token; without a redirect, use the token.
-            r = curl('-f', '-C', '-', '-m', str(attempt_timeout), '-o', part,
-                     *([loc] if loc else auth))
+            r = curl('-f', '-C', '-', '-m', str(attempt_timeout), '-o', part, *target_args)
             now = os.path.getsize(part) if os.path.exists(part) else 0
             log(f'{digest[:19]} attempt {attempt}: {now}/{size} bytes, curl exit {r.returncode}',
                 r.stderr.decode(errors='replace').strip()[:120])
-            if r.returncode not in (0, *TRANSIENT_CURL) and now == have:
-                time.sleep(10)
+            if now > have:
+                stall_count = 0
+            elif attempt < max_attempts:
+                if r.returncode in TRANSIENT_CURL:
+                    time.sleep(min(30, 2 ** min(stall_count, 5)))
+                elif r.returncode != 0:
+                    time.sleep(10)
+                stall_count += 1
         got = os.path.getsize(part) if os.path.exists(part) else 0
         if got != size:
             sys.exit(f'blob {digest}: {got}/{size} bytes after {max_attempts} attempts; '
@@ -132,10 +181,20 @@ def sha256(path):
 
 
 def write_atomic(path, data):
-    tmp = path + '.tmp'
-    with open(tmp, 'wb') as f:
-        f.write(data)
-    os.replace(tmp, path)
+    parent = os.path.dirname(path) or '.'
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix='.tmp-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def main():
@@ -158,14 +217,15 @@ def main():
     top = json.loads(raw)
     if top.get('mediaType') in INDEX_TYPES or 'manifests' in top:
         entry = next((m for m in top['manifests']
-                      if m.get('platform', {}).get('os') == want_os
-                      and m['platform'].get('architecture') == want_arch), None)
+                      if (m.get('platform') or {}).get('os') == want_os
+                      and (m.get('platform') or {}).get('architecture') == want_arch), None)
         if entry is None:
             sys.exit(f'no {args.platform} manifest in {args.image}')
-        digest = entry['digest']
+        digest = validate_digest(entry['digest'])
         raw = reg.manifest(digest)
     else:  # single-platform image
         digest = 'sha256:' + hashlib.sha256(raw).hexdigest()
+    validate_digest(digest)
     if 'sha256:' + hashlib.sha256(raw).hexdigest() != digest:
         sys.exit('manifest digest mismatch')
     man = json.loads(raw)

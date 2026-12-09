@@ -149,13 +149,32 @@ def _ppd_reorient(tensors, jacobians):
     values, vectors = numpy.linalg.eigh(tensors)  # ascending eigenvalues
     jac = numpy.broadcast_to(jacobians, tensors.shape)
     e1 = numpy.einsum('nij,nj->ni', jac, vectors[:, :, 2])
-    e1 /= numpy.linalg.norm(e1, axis=1, keepdims=True)
-    e3 = numpy.linalg.solve(numpy.swapaxes(jac, 1, 2), vectors[:, :, 0][:, :, None])[:, :, 0]
+    e1_norm = numpy.linalg.norm(e1, axis=1, keepdims=True)
+    if not numpy.isfinite(e1_norm).all() or numpy.any(e1_norm <= 0):
+        raise ValueError('degenerate Jacobian or eigenvector during PPD tensor reorientation')
+    e1 /= e1_norm
+    # Use the cofactor matrix cof(J) where J^T cof(J) = det(J) I, avoiding LU solve.
+    c0, c1, c2 = jac[:, :, 0], jac[:, :, 1], jac[:, :, 2]
+    cof_c0 = numpy.cross(c1, c2)
+    cof_c1 = numpy.cross(c2, c0)
+    cof_c2 = numpy.cross(c0, c1)
+    v3 = vectors[:, :, 0]
+    e3 = cof_c0 * v3[:, 0:1] + cof_c1 * v3[:, 1:2] + cof_c2 * v3[:, 2:3]
+    e3_norm = numpy.linalg.norm(e3, axis=1, keepdims=True)
+    if not numpy.isfinite(e3_norm).all() or numpy.any(e3_norm <= 0):
+        raise ValueError('degenerate Jacobian or eigenvector during PPD tensor reorientation')
+    e3 /= e3_norm
     e3 -= numpy.sum(e3 * e1, axis=1, keepdims=True) * e1
-    e3 /= numpy.linalg.norm(e3, axis=1, keepdims=True)
+    e3_perp_norm = numpy.linalg.norm(e3, axis=1, keepdims=True)
+    if not numpy.isfinite(e3_perp_norm).all() or numpy.any(e3_perp_norm <= 0):
+        raise ValueError('degenerate Jacobian or eigenvector during PPD tensor reorientation')
+    e3 /= e3_perp_norm
     e2 = numpy.cross(e3, e1)
-    return sum(values[:, k, None, None] * vec[:, :, None] * vec[:, None, :]
-               for k, vec in ((2, e1), (1, e2), (0, e3)))
+    out = sum(values[:, k, None, None] * vec[:, :, None] * vec[:, None, :]
+              for k, vec in ((2, e1), (1, e2), (0, e3)))
+    if not numpy.isfinite(out).all():
+        raise ValueError('non-finite result during PPD tensor reorientation')
+    return out
 
 
 def reorient_tensor_data(source, hardened, transform_or_matrix):
@@ -204,6 +223,8 @@ def reorient_tensor_data(source, hardened, transform_or_matrix):
                  for arr, active in arrays]
         outs = [numpy.empty(values.shape, dtype=values.dtype) for _, _, _, values in named]
         count = len(named[0][3])
+        if count > 0 and matrix is None and points is None:
+            raise ValueError('points are required when reorienting tensors with a nonlinear transform')
         for start in range(0, count, _REORIENT_CHUNK):
             stop = min(start + _REORIENT_CHUNK, count)
             if matrix is not None:
@@ -211,7 +232,13 @@ def reorient_tensor_data(source, hardened, transform_or_matrix):
             else:
                 jac = _point_jacobians(points[start:stop], transform_or_matrix)
             det = numpy.linalg.det(jac)
-            broken = ~numpy.isfinite(det) | (det == 0)
+            scale3 = numpy.linalg.norm(jac, axis=(1, 2)) ** 3
+            broken = (
+                ~numpy.isfinite(det)
+                | ~numpy.isfinite(scale3)
+                | (scale3 == 0)
+                | (numpy.abs(det) <= 1e-12 * scale3)
+            )
             if broken.any():
                 raise ValueError('the transform has a singular or non-finite Jacobian at %d '
                                  'point(s), so tensors cannot be reoriented there'
@@ -533,16 +560,22 @@ def read_itk_transform_ras(tfm_path, inverse=False):
     """
     path = Path(tfm_path)
     blocks = None
-    if path.suffix.lower() in ('.h5', '.hdf5'):
+    try:
+        with open(path, 'rb') as fh:
+            is_h5 = fh.read(8) == b'\x89HDF\r\n\x1a\n'
+    except OSError:
+        return None
+    if is_h5 or path.suffix.lower() in ('.h5', '.hdf5'):
         blocks = _parse_itk_h5_blocks(path)
-    if blocks is None:
+    if blocks is None and not is_h5:
         try:
             text = path.read_text(encoding='utf-8')
         except (OSError, UnicodeDecodeError):
-            return _parse_itk_h5_blocks(path) if path.suffix.lower() not in ('.h5', '.hdf5') else None
-        if '\x00' in text:
-            return None
-        blocks = _parse_itk_text_blocks(text)
+            blocks = _parse_itk_h5_blocks(path)
+        else:
+            if '\x00' in text:
+                return None
+            blocks = _parse_itk_text_blocks(text)
     if not blocks:
         return None
 
@@ -608,6 +641,16 @@ def read_itk_transform_ras(tfm_path, inverse=False):
                 gt.Concatenate(inv_bs)
     gt.Concatenate(ras_to_lps)
     return gt
+
+
+def clone_transform(transform_or_matrix):
+    """Return an independent transform instance for thread-safe VTK evaluation."""
+    if transform_or_matrix is None or isinstance(transform_or_matrix, numpy.ndarray):
+        return transform_or_matrix
+    cloned = transform_or_matrix.MakeTransform()
+    cloned.DeepCopy(transform_or_matrix)
+    cloned.Update()
+    return cloned
 
 
 def compose_ras_transforms(transforms):

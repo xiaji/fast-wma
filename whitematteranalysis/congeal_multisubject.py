@@ -664,10 +664,8 @@ def congeal_multisubject_inner_loop(mean, subject, initial_transform, mode, sigm
 
     # Only update the transform if the objective function improved.
     # With affine registration, some subjects may have converged already to the current model.
-    if mode == "Affine" or mode == "Rigid":
-        obj_diff = register.objective_function_values[-1] - register.objective_function_values[0]
-    elif mode == "Nonrigid":
-        obj_diff = numpy.min(register.objective_function_values) - register.objective_function_values[0]
+    # Use the best recorded iterate rather than [-1], as COBYLA probes around the optimum.
+    obj_diff = numpy.min(register.objective_function_values) - register.objective_function_values[0]
     #print "\n END ITERATION", iteration_count, "subject", subject_idx, "OBJECTIVE CHANGE:", obj_diff, register.objective_function_values[-1] - register.objective_function_values[0], register.final_transform
     if obj_diff < 0:
         #print "UPDATING MATRIX"

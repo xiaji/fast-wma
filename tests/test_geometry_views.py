@@ -187,6 +187,34 @@ class GeometryViewTests(unittest.TestCase):
                 np.testing.assert_array_equal(actual_sel, expected_sel)
                 np.testing.assert_array_equal(actual_off, expected_off)
 
+    def test_lines_offsets_connectivity_caches_conn_is_arange(self):
+        data = polydata(7)
+        geom = wma.filter._lines_offsets_connectivity(data)
+        self.assertIsNotNone(geom)
+        offsets, conn, points = geom
+        self.assertTrue(geom.conn_is_arange)
+        keep = np.array([3, 1], dtype=np.int64)
+        sel_cached, off_cached = wma.filter._gather_conn(
+            conn, offsets, keep, conn_is_arange=geom.conn_is_arange)
+        sel_default, off_default = wma.filter._gather_conn(conn, offsets, keep)
+        np.testing.assert_array_equal(sel_cached, sel_default)
+        np.testing.assert_array_equal(off_cached, off_default)
+
+        # Permuted connectivity must report conn_is_arange == False
+        reversed_conn = conn[::-1].copy()
+        lines = vtk.vtkCellArray()
+        lines.SetData(numpy_to_vtk(offsets.copy(), deep=True), numpy_to_vtk(reversed_conn, deep=True))
+        permuted = vtk.vtkPolyData()
+        permuted.SetPoints(data.GetPoints())
+        permuted.SetLines(lines)
+        geom_perm = wma.filter._lines_offsets_connectivity(permuted)
+        self.assertFalse(geom_perm.conn_is_arange)
+        sel_p, off_p = wma.filter._gather_conn(
+            geom_perm[1], geom_perm[0], keep, conn_is_arange=geom_perm.conn_is_arange)
+        sel_p_ref, off_p_ref = wma.filter._gather_conn(geom_perm[1], geom_perm[0], keep)
+        np.testing.assert_array_equal(sel_p, sel_p_ref)
+        np.testing.assert_array_equal(off_p, off_p_ref)
+
 
 if __name__ == '__main__':
     unittest.main()

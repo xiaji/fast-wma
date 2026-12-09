@@ -325,7 +325,7 @@ def atlas_label(input_polydata, atlas, number_of_jobs=None, queries_15=None):
             if numpy.any(row_sum <= 0):
                 print(f"<{__name__}> Warning: negative row sum approximations:",
                       numpy.count_nonzero(row_sum <= 0))
-                row_sum[row_sum < 0] = .1
+                row_sum[row_sum <= 0] = .1
             rows[start:stop] = row_sum
             B *= dhat_a[:, None] * numpy.sqrt(1. / row_sum)[None, :]
             columns[start:stop] = B.sum(0)

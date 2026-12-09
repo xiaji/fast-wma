@@ -2105,5 +2105,138 @@ class ImportCompatibilityTests(unittest.TestCase):
         self.assertEqual(proc.stdout.strip(), '0')
 
 
+class HardenSecurityAndConcurrencyTests(_TmpDirCase):
+    def _setup_subject_and_atlas(self):
+        atlas = self.tmp / 'atlas'
+        _build_synthetic_org_atlas(atlas)
+        inp = self.tmp / 'inp'
+        out = self.tmp / 'out'
+        inp.mkdir()
+        out.mkdir()
+        vtp = _write_vtp(_polydata(), inp / 'sub01.vtp')
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        secret = Path(outside.name) / 'secret.tfm'
+        secret.write_text('#secret\n', encoding='utf-8')
+        return atlas, inp, out, vtp, Path(outside.name), secret
+
+    def test_symlink_escape_checks_in_prepare_helpers(self):
+        atlas, inp, out, vtp, outside_dir, secret = self._setup_subject_and_atlas()
+        policy = core.PathPolicy([str(self.tmp)])
+
+        tx_dir = self.tmp / 'tx_dir'
+        tx_dir.mkdir()
+        (tx_dir / 'sub01.tfm').symlink_to(secret)
+        with self.assertRaises(core.PathPolicyError):
+            jobs.prepare_request(policy, vtp, out, atlas, transform=tx_dir, case_id='sub01')
+
+        # prepare_batch_request with skip_existing=True must still validate transform_dir symlinks
+        existing_sub = out / 'sub01'
+        existing_sub.mkdir()
+        (existing_sub / 'marker.txt').write_text('done', encoding='utf-8')
+        with self.assertRaises(core.PathPolicyError):
+            jobs.prepare_batch_request(
+                policy, out, atlas, input_dir=inp, transform=tx_dir, skip_existing=True)
+
+        # prepare_harden_request must reject a symlinked split output subfolder
+        good_tfm = self.tmp / 'good.tfm'
+        good_tfm.write_text(
+            '#Insight Transform File V1.0\n'
+            'Transform: AffineTransform_double_3_3\n'
+            'Parameters: 1 0 0 0 1 0 0 0 1 0 0 0\n'
+            'FixedParameters: 0 0 0\n',
+            encoding='utf-8',
+        )
+        split_out = self.tmp / 'split_out'
+        split_out.mkdir()
+        (split_out / 'tracts_left_hemisphere').symlink_to(outside_dir)
+        harden_out = self.tmp / 'harden_out'
+        with self.assertRaises(core.PathPolicyError):
+            jobs.prepare_harden_request(
+                policy, inp, harden_out, good_tfm, split_output_dir=split_out)
+
+    def test_job_store_future_version_untouched_and_pid_alive_overflow(self):
+        from whitematteranalysis.mcp.job_store import JobStore
+
+        store_path = self.tmp / 'jobs.json'
+        payload = {'version': 999, 'records': [{'id': 'future'}]}
+        store_path.write_text(json.dumps(payload), encoding='utf-8')
+        store = JobStore(store_path)
+        records = store.open()
+        self.assertIsNone(records)
+        self.assertTrue(store_path.is_file())
+        self.assertEqual(json.loads(store_path.read_text(encoding='utf-8')), payload)
+        self.assertEqual(list(self.tmp.glob('jobs.json.corrupt-*')), [])
+
+        self.assertFalse(jobs._pid_alive(1 << 80))
+        self.assertFalse(jobs._pid_alive(0))
+
+    def test_concurrent_job_log_append_and_snapshot(self):
+        job = jobs.Job({'kind': 'subject', 'target': str(self.tmp / 'o')}, 1)
+        errors = []
+
+        def _writer():
+            try:
+                for i in range(500):
+                    job.append_log(f'line-{i}')
+            except Exception as exc:
+                errors.append(exc)
+
+        def _reader():
+            try:
+                for _ in range(500):
+                    _ = job.log_tail(20)
+                    _ = job.log_snapshot()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_writer), threading.Thread(target=_reader)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+
+    @unittest.skipUnless(os.name == 'posix', 'SIGKILL escalation is POSIX only')
+    def test_harden_cancel_escalates_to_sigkill_on_sigterm_ignored_child(self):
+        inp = self.tmp / 'h_inp'
+        out = self.tmp / 'h_out'
+        inp.mkdir()
+        _write_vtp(_polydata(), inp / 'c.vtp')
+        tfm = self.tmp / 'id.tfm'
+        tfm.write_text(
+            '#Insight Transform File V1.0\n'
+            'Transform: AffineTransform_double_3_3\n'
+            'Parameters: 1 0 0 0 1 0 0 0 1 0 0 0\n'
+            'FixedParameters: 0 0 0\n',
+            encoding='utf-8',
+        )
+        script = self.tmp / 'ignore_sigterm.py'
+        script.write_text(
+            'import signal, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'print("ready_ignore", flush=True)\n'
+            'time.sleep(60)\n',
+            encoding='utf-8',
+        )
+        mgr = jobs.JobManager(max_cached_pipelines=0)
+        self.addCleanup(lambda: mgr.shutdown(timeout=5.0))
+        policy = core.PathPolicy([str(self.tmp)])
+        spec = jobs.prepare_harden_request(policy, inp, out, tfm)
+        with mock.patch('whitematteranalysis.cli.resolve_script', return_value=str(script)):
+            job_id = mgr.submit(spec)['job_id']
+            for _ in range(200):
+                if 'ready_ignore' in mgr.status(job_id)['log_tail']:
+                    break
+                threading.Event().wait(0.05)
+            self.assertIn('ready_ignore', mgr.status(job_id)['log_tail'])
+            t0 = time.monotonic()
+            mgr.cancel(job_id)
+            self.assertTrue(mgr.wait(job_id, timeout=15))
+            self.assertLess(time.monotonic() - t0, 12.0)
+        st = mgr.status(job_id)
+        self.assertEqual(st['status'], 'cancelled')
+
+
 if __name__ == '__main__':
     unittest.main()

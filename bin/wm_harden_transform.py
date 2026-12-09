@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from joblib import Parallel, delayed, effective_n_jobs
 import numpy
@@ -207,12 +208,14 @@ _MIXED_ARRAYS_MESSAGE = (
     '%s has tensor data (%s) and active vectors or normals. Pure-Python hardening rotates '
     'tensors but does not map vectors or normals, and 3D Slicer maps vectors and normals but '
     'keeps tensors as they are. Pass --drop-tensors to harden it with 3D Slicer without tensors.')
+_AUTO_PREFETCH_CACHE_BYTES = 512 * 1024 * 1024  # 512 MiB cap for auto-mode pre-scan cache
 
 
 def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                      split_output_dir=None, allow_fallback=False, keep_tensors_unrotated=False,
                      drop_tensors=False):
     cached_polydatas = {}
+    cached_bytes = 0
     if allow_fallback:
         for pd_path in inputs:
             out_name = outdir / Path(pd_path).name
@@ -228,13 +231,30 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                         wma.transform.tensor_data_arrays(pd))))
                 cached_polydatas.clear()
                 return False
-            cached_polydatas[str(pd_path)] = pd
+            # Cap retained polydatas so auto pre-scan never OOMs on large multi-subject/cluster sets.
+            pd_bytes = int(pd.GetActualMemorySize()) * 1024
+            if cached_bytes + pd_bytes <= _AUTO_PREFETCH_CACHE_BYTES:
+                cached_polydatas[str(pd_path)] = pd
+                cached_bytes += pd_bytes
 
     has_nonlinear = any(not isinstance(tx, numpy.ndarray) for tx in transform_cache.values())
     label = 'pure-Python/VTK nonrigid' if has_nonlinear else 'pure-Python affine'
     print('Harden %d files with %s (%d worker(s)).' % (len(inputs), label, workers), flush=True)
 
     lps_to_ras = numpy.diag([-1.0, -1.0, 1.0, 1.0])
+    thread_state = threading.local()
+
+    def _thread_transform(tf_key):
+        tx = transform_cache[tf_key]
+        if workers <= 1 or isinstance(tx, numpy.ndarray):
+            return tx
+        per_thread = getattr(thread_state, 'transforms', None)
+        if per_thread is None:
+            per_thread = {}
+            thread_state.transforms = per_thread
+        if tf_key not in per_thread:
+            per_thread[tf_key] = wma.transform.clone_transform(tx)
+        return per_thread[tf_key]
 
     def _harden_one(item):
         pd_path, tf_path = item
@@ -272,7 +292,7 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                         wma.io.write_polydata(pd, tmp)
                 hardened = pd
             else:
-                tx = transform_cache[str(tf_path)]
+                tx = _thread_transform(str(tf_path))
                 if is_lps:
                     tx = wma.transform.compose_ras_transforms([lps_to_ras, tx])
                 hardened = wma.transform.apply_transform_to_polydata(pd, tx)

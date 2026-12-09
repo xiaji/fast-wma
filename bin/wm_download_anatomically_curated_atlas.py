@@ -7,7 +7,6 @@ import argparse
 import urllib.request, urllib.error, urllib.parse
 import zipfile
 import sys
-import ssl
 
 
 ZENODO_RECORD_ROOT_URL = "https://zenodo.org/record/"
@@ -45,6 +44,21 @@ def build_suffix(extension):
     return fname_sep + extension.value
 
 
+def _safe_extract_zip(archive_file, output_dir):
+    """Extract ``archive_file`` into ``output_dir``, rejecting Zip Slip and symlinks."""
+    dest_root = os.path.realpath(output_dir)
+    with zipfile.ZipFile(archive_file, 'r') as zip_ref:
+        members = zip_ref.infolist()
+        for member in members:
+            mode = (member.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f'Refusing symlink entry in zip archive: {member.filename}')
+            target = os.path.realpath(os.path.join(dest_root, member.filename))
+            if target != dest_root and not target.startswith(dest_root + os.sep):
+                raise ValueError(f'Refusing unsafe zip member path: {member.filename}')
+        zip_ref.extractall(dest_root, members=members)
+
+
 def _build_arg_parser():
 
     parser = argparse.ArgumentParser(
@@ -73,49 +87,41 @@ def main():
     parser = _build_arg_parser()
     args = _parse_args(parser)
 
-    if (not os.environ.get('PYTHONHTTPSVERIFY', '') and getattr(ssl, '_create_unverified_context', None)):
-        ssl._create_default_https_context = ssl._create_unverified_context
-
     def download_file(url, output_file):
     
         try:
             print(f"* Downloading: {url}")
-            url_file = urllib.request.urlopen(url)
-            meta = url_file.info()
-            file_size = int(meta.get_all("Content-Length")[0])
-            print(f"File size: {file_size/1024.0/1024.0} MB")
-    
-            output = open(output_file, 'wb')
-            file_size_dl = 0
-            block_sz = 8192
-            while True:
-                buffer = url_file.read(block_sz)
-                if not buffer:
-                    break
-                file_size_dl += len(buffer)
-                output.write(buffer)
-                p = float(file_size_dl) / file_size
-                status = fr"{file_size_dl} bytes [{p:.2%}]"
-                status = status + chr(8)*(len(status)+1)
-                sys.stdout.write(status)
-    
-            output.close()  
-            print('')      
-        except:
-            print('[ERRIR] Download fails! Please check your network connection and rerun the script.')
-            print(sys.exc_info())
-            exit()
+            with urllib.request.urlopen(url) as url_file, open(output_file, 'wb') as output:
+                meta = url_file.info()
+                raw_len = meta.get("Content-Length")
+                file_size = int(raw_len) if raw_len is not None else 0
+                if file_size > 0:
+                    print(f"File size: {file_size/1024.0/1024.0} MB")
+                file_size_dl = 0
+                block_sz = 8192
+                while True:
+                    buffer = url_file.read(block_sz)
+                    if not buffer:
+                        break
+                    file_size_dl += len(buffer)
+                    output.write(buffer)
+                    if file_size > 0:
+                        p = float(file_size_dl) / file_size
+                        status = fr"{file_size_dl} bytes [{p:.2%}]"
+                        status = status + chr(8)*(len(status)+1)
+                        sys.stdout.write(status)
+            print('')
+        except Exception as exc:
+            print(f'[ERROR] Download fails ({exc})! Please check your network connection and rerun the script.')
+            sys.exit(1)
     
     def extract_from_zip(archive_file, output_dir, remove_after_extraction=False):
     
         try:
-            zip_ref = zipfile.ZipFile(archive_file, 'r')
-            zip_ref.extractall(output_dir)
-            zip_ref.close()
-        except:
-            print('[ERROR] Extraction fails!')
-            print(sys.exc_info())
-            exit()
+            _safe_extract_zip(archive_file, output_dir)
+        except Exception as exc:
+            print(f'[ERROR] Extraction fails ({exc})!')
+            sys.exit(1)
     
         if remove_after_extraction:
             os.remove(archive_file)

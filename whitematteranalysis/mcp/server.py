@@ -610,7 +610,8 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     finally:
-        manager.shutdown()
+        atexit.unregister(manager.shutdown)
+        manager.shutdown(timeout=5.0)
         sys.stdout, sys.stderr = sys.__stdout__, real_stderr
     return 0
 
