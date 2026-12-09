@@ -1120,10 +1120,25 @@ on a Linux server (Intel Xeon Gold 6330, Python 3.11, VTK 9.7.2, NumPy 2.4.6,
           folded into the affine one, so whether the rigid stage alone
           repeats cannot be told from it.
         - The fixed clock fixes the seeds whatever the thread count, so the
-          rest comes from the threads. A likely cause is that the threads
-          add up the metric in a different order on each run, so the sums
-          differ in the last bits and the optimizer drifts. This was not
-          checked with the debugger or in the ITK source.
+          rest comes from the threads. The debugger confirmed it. Four more
+          runs with both clocks fixed stopped before the BSpline stage and
+          logged every metric call as raw bits: two runs with 16 threads and,
+          as a control, two with one thread. In the first metric call of the
+          rigid stage, the two 16-thread runs had the same seeds, the same
+          182,917 sample points and the same input parameters, all
+          bit-identical. The metric value was also bit-identical. All 6
+          gradient components differed, by up to 1.0e−15 (69 ulp). So the
+          threads give a different gradient for the same input: they add up
+          its parts in a different order on each run. The value is not
+          affected. Which ITK step adds the parts was not looked up in the
+          source.
+        - The small gradient difference sets the two runs on different paths
+          from the first step: 53 against 63 rigid iterations. The first
+          affine call already gets different input parameters (the rigid
+          result), so the affine and BSpline differences come from the rigid
+          stage. The two one-thread runs repeated each other in all 196 metric
+          calls, inputs and outputs bit-identical; this also shows that the
+          logging itself adds no difference.
         - So a bit-identical BRAINSFit result needs both
           `--numberOfThreads 1` and fixed `time()` and `clock()`. With 16
           threads a run is about twice as fast, but it needs about 100 times
