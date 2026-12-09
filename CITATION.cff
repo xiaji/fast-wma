@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "Fast-WMA (WhiteMatterAnalysis GPU)"
 message: "If you use this software or the ORG white matter atlas in your research, please cite this repository and the original WhiteMatterAnalysis / ORG atlas publications."
 type: software
-version: "0.5.0"
-date-released: "2026-12-05"
+version: "0.6.0"
+date-released: "2026-12-09"
 license-url: "https://github.com/xiaji/fast-wma/blob/main/License.txt"
 repository-code: "https://github.com/xiaji/fast-wma"
 keywords:
