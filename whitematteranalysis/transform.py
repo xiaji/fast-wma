@@ -90,7 +90,97 @@ def has_vector_or_normal_arrays(polydata):
 
 
 TENSOR_SYMMETRY_TOLERANCE = 1e-4
-_REORIENT_CHUNK = 1 << 20
+_REORIENT_CHUNK = 65536
+_PPD_SUBCHUNK = 16384
+
+
+def _cross3(a, b):
+    out = numpy.empty_like(a)
+    out[:, 0] = a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1]
+    out[:, 1] = a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2]
+    out[:, 2] = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+    return out
+
+
+def _det3(jac):
+    c0, c1, c2 = jac[:, :, 0], jac[:, :, 1], jac[:, :, 2]
+    return (
+        c0[:, 0] * (c1[:, 1] * c2[:, 2] - c1[:, 2] * c2[:, 1])
+        + c0[:, 1] * (c1[:, 2] * c2[:, 0] - c1[:, 0] * c2[:, 2])
+        + c0[:, 2] * (c1[:, 0] * c2[:, 1] - c1[:, 1] * c2[:, 0])
+    )
+
+
+def _extract_analytic_chain(transform):
+    """Extract [('linear', M_4x4) | ('bspline', spec), ...] in point-application order, or None."""
+    if not isinstance(transform, vtk.vtkAbstractTransform):
+        return None
+    transform.Update()
+    steps = []
+
+    def _collect(tx):
+        tx.Update()
+        if isinstance(tx, vtk.vtkLinearTransform):
+            m = tx.GetMatrix()
+            mat = numpy.array(
+                [[m.GetElement(i, j) for j in range(4)] for i in range(4)],
+                dtype=numpy.float64,
+            )
+            if (mat[3, 0] != 0.0 or mat[3, 1] != 0.0
+                    or mat[3, 2] != 0.0 or mat[3, 3] != 1.0):
+                return False
+            if steps and steps[-1][0] == 'linear':
+                steps[-1] = ('linear', mat @ steps[-1][1])
+            else:
+                steps.append(('linear', mat))
+            return True
+        if isinstance(tx, vtk.vtkBSplineTransform):
+            if tx.GetInverseFlag() or tx.GetBorderMode() != vtk.VTK_BSPLINE_ZERO:
+                return False
+            coeff_img = (tx.GetCoefficientData() if hasattr(tx, 'GetCoefficientData')
+                         else tx.GetCoefficients())
+            if coeff_img is None:
+                return False
+            dims = tuple(int(d) for d in coeff_img.GetDimensions())
+            if len(dims) != 3 or min(dims) < 4:
+                return False
+            scalars = coeff_img.GetPointData().GetScalars()
+            if (scalars is None or scalars.GetNumberOfComponents() != 3
+                    or scalars.GetNumberOfTuples() != dims[0] * dims[1] * dims[2]):
+                return False
+            origin = numpy.asarray(coeff_img.GetOrigin(), dtype=numpy.float64)
+            spacing = numpy.asarray(coeff_img.GetSpacing(), dtype=numpy.float64)
+            if numpy.any(spacing <= 0.0):
+                return False
+            scale = float(tx.GetDisplacementScale())
+            coeffs = vtk_to_numpy(scalars)
+            steps.append(('bspline', (dims, origin, spacing, scale, coeffs)))
+            return True
+        if isinstance(tx, vtk.vtkGeneralTransform):
+            if tx.GetInverseFlag():
+                return False
+            n_cat = tx.GetNumberOfConcatenatedTransforms()
+            if n_cat == 0:
+                steps.append(('linear', numpy.eye(4, dtype=numpy.float64)))
+                return True
+            for idx in range(n_cat):
+                if not _collect(tx.GetConcatenatedTransform(idx)):
+                    return False
+            return True
+        return False
+
+    if not _collect(transform):
+        return None
+    return steps or None
+
+
+def _cuda_harden_module():
+    try:
+        from .gpu import harden as gpu_harden
+    except Exception:
+        return None, None
+    dev = gpu_harden.cuda_harden_device()
+    return (gpu_harden, dev) if dev is not None else (None, None)
 
 
 def _tensor_arrays(data):
@@ -110,13 +200,22 @@ def _tensor_arrays(data):
 
 
 def _point_jacobians(points, transform):
-    """(n, 3, 3) Jacobians of a VTK transform at points (n, 3), computed by VTK in C++.
+    """(n, 3, 3) Jacobians of a VTK transform at points (n, 3).
 
-    ``vtkTransformFilter`` with ``TransformAllInputVectors`` maps each vector array
-    by the transform's derivative at its point, so the three basis vectors give the
-    three columns of J.
+    Evaluates analytical cubic B-spline / composite chains in float64 on CUDA when
+    GPU acceleration is active, else uses ``vtkTransformFilter`` in C++.
     """
     chunk = numpy.ascontiguousarray(points, dtype=numpy.float64)
+    if len(chunk) == 0:
+        return numpy.empty((0, 3, 3), dtype=numpy.float64)
+    gpu_harden, cuda_dev = _cuda_harden_module()
+    if gpu_harden is not None and len(chunk) >= 512:
+        chain = _extract_analytic_chain(transform)
+        if chain is not None:
+            _, jac = gpu_harden.eval_analytic_chain_torch(
+                chunk, chain, need_jacobian=True, device=cuda_dev)
+            return jac
+
     polydata = vtk.vtkPolyData()
     vtk_points = vtk.vtkPoints()
     vtk_points.SetData(numpy_to_vtk(chunk, deep=True))
@@ -139,6 +238,80 @@ def _point_jacobians(points, transform):
                         for name in names], axis=2)
 
 
+def _eigh3_ppd_chunk(T):
+    """Closed-form float64 3x3 symmetric eigensolver returning (vals, v0, v2) with LAPACK fallback."""
+    t00, t11, t22 = T[:, 0, 0], T[:, 1, 1], T[:, 2, 2]
+    t01, t02, t12 = T[:, 0, 1], T[:, 0, 2], T[:, 1, 2]
+    m = (t00 + t11 + t22) * (1.0 / 3.0)
+    b00, b11, b22 = t00 - m, t11 - m, t22 - m
+    p2 = (b00 * b00 + b11 * b11 + b22 * b22 + 2.0 * (t01 * t01 + t02 * t02 + t12 * t12)) * (1.0 / 6.0)
+    p = numpy.sqrt(numpy.maximum(p2, 0.0))
+    safe_p = numpy.where(p > 0.0, p, 1.0)
+    inv_p = 1.0 / safe_p
+
+    c00, c11, c22 = b00 * inv_p, b11 * inv_p, b22 * inv_p
+    c01, c02, c12 = t01 * inv_p, t02 * inv_p, t12 * inv_p
+    half_det = 0.5 * (
+        c00 * (c11 * c22 - c12 * c12)
+        - c01 * (c01 * c22 - c12 * c02)
+        + c02 * (c01 * c12 - c11 * c02)
+    )
+    r = numpy.clip(half_det, -1.0, 1.0)
+    phi = numpy.arctan2(numpy.sqrt(numpy.maximum(0.0, 1.0 - r * r)), r) * (1.0 / 3.0)
+    lam2 = m + 2.0 * p * numpy.cos(phi)
+    lam0 = m + 2.0 * p * numpy.cos(phi + (2.0 * numpy.pi / 3.0))
+    lam1 = 3.0 * m - lam0 - lam2
+
+    def _eigvec(lam):
+        d0, d1, d2 = t00 - lam, t11 - lam, t22 - lam
+        x01_0 = t01 * t12 - t02 * d1
+        x01_1 = t02 * t01 - d0 * t12
+        x01_2 = d0 * d1 - t01 * t01
+        n01 = x01_0 * x01_0 + x01_1 * x01_1 + x01_2 * x01_2
+
+        x02_0 = t01 * d2 - t02 * t12
+        x02_1 = t02 * t02 - d0 * d2
+        x02_2 = d0 * t12 - t01 * t02
+        n02 = x02_0 * x02_0 + x02_1 * x02_1 + x02_2 * x02_2
+
+        x12_0 = d1 * d2 - t12 * t12
+        x12_1 = t12 * t02 - t01 * d2
+        x12_2 = t01 * t12 - d1 * t02
+        n12 = x12_0 * x12_0 + x12_1 * x12_1 + x12_2 * x12_2
+
+        m01 = (n01 >= n02) & (n01 >= n12)
+        m02 = (~m01) & (n02 >= n12)
+        v = numpy.empty((len(T), 3), dtype=numpy.float64)
+        v[:, 0] = numpy.where(m01, x01_0, numpy.where(m02, x02_0, x12_0))
+        v[:, 1] = numpy.where(m01, x01_1, numpy.where(m02, x02_1, x12_1))
+        v[:, 2] = numpy.where(m01, x01_2, numpy.where(m02, x02_2, x12_2))
+        n2 = numpy.maximum(numpy.maximum(n01, n02), n12)
+        return v, n2
+
+    v0, n2_0 = _eigvec(lam0)
+    v2, n2_2 = _eigvec(lam2)
+
+    scale4 = numpy.maximum(p2 * p2, 1e-60)
+    good = (
+        numpy.isfinite(p)
+        & (p > 0.0)
+        & (n2_0 > 1e-8 * scale4)
+        & (n2_2 > 1e-8 * scale4)
+        & ((lam2 - lam1) > 1e-3 * safe_p)
+        & ((lam1 - lam0) > 1e-3 * safe_p)
+    )
+    v0 /= numpy.sqrt(numpy.where(good, n2_0, 1.0))[:, None]
+    v2 /= numpy.sqrt(numpy.where(good, n2_2, 1.0))[:, None]
+    vals = numpy.stack((lam0, lam1, lam2), axis=1)
+    if not numpy.all(good):
+        bad = numpy.flatnonzero(~good)
+        b_vals, b_vecs = numpy.linalg.eigh(T[bad])
+        vals[bad] = b_vals
+        v0[bad] = b_vecs[:, :, 0]
+        v2[bad] = b_vecs[:, :, 2]
+    return vals, v0, v2
+
+
 def _ppd_reorient(tensors, jacobians):
     """Reorient symmetric (n, 3, 3) tensors by preservation of principal directions.
 
@@ -146,34 +319,60 @@ def _ppd_reorient(tensors, jacobians):
     plane of J e1 and J e2, which is J^-T e3 / |J^-T e3|; e2' = e3' x e1'. The
     eigenvalues are kept. ``jacobians`` is (n, 3, 3) or one (3, 3) matrix.
     """
-    values, vectors = numpy.linalg.eigh(tensors)  # ascending eigenvalues
-    jac = numpy.broadcast_to(jacobians, tensors.shape)
-    e1 = numpy.einsum('nij,nj->ni', jac, vectors[:, :, 2])
-    e1_norm = numpy.linalg.norm(e1, axis=1, keepdims=True)
-    if not numpy.isfinite(e1_norm).all() or numpy.any(e1_norm <= 0):
-        raise ValueError('degenerate Jacobian or eigenvector during PPD tensor reorientation')
-    e1 /= e1_norm
-    # Use the cofactor matrix cof(J) where J^T cof(J) = det(J) I, avoiding LU solve.
-    c0, c1, c2 = jac[:, :, 0], jac[:, :, 1], jac[:, :, 2]
-    cof_c0 = numpy.cross(c1, c2)
-    cof_c1 = numpy.cross(c2, c0)
-    cof_c2 = numpy.cross(c0, c1)
-    v3 = vectors[:, :, 0]
-    e3 = cof_c0 * v3[:, 0:1] + cof_c1 * v3[:, 1:2] + cof_c2 * v3[:, 2:3]
-    e3_norm = numpy.linalg.norm(e3, axis=1, keepdims=True)
-    if not numpy.isfinite(e3_norm).all() or numpy.any(e3_norm <= 0):
-        raise ValueError('degenerate Jacobian or eigenvector during PPD tensor reorientation')
-    e3 /= e3_norm
-    e3 -= numpy.sum(e3 * e1, axis=1, keepdims=True) * e1
-    e3_perp_norm = numpy.linalg.norm(e3, axis=1, keepdims=True)
-    if not numpy.isfinite(e3_perp_norm).all() or numpy.any(e3_perp_norm <= 0):
-        raise ValueError('degenerate Jacobian or eigenvector during PPD tensor reorientation')
-    e3 /= e3_perp_norm
-    e2 = numpy.cross(e3, e1)
-    out = sum(values[:, k, None, None] * vec[:, :, None] * vec[:, None, :]
-              for k, vec in ((2, e1), (1, e2), (0, e3)))
-    if not numpy.isfinite(out).all():
-        raise ValueError('non-finite result during PPD tensor reorientation')
+    tens = numpy.asarray(tensors, dtype=numpy.float64)
+    n = int(tens.shape[0])
+    if n == 0:
+        return numpy.empty((0, 3, 3), dtype=numpy.float64)
+
+    jac_arr = numpy.asarray(jacobians, dtype=numpy.float64)
+    if jac_arr.ndim == 2 or jac_arr.shape[0] == 1:
+        M = jac_arr.reshape(3, 3)
+        gram = M.T @ M
+        alpha = float(numpy.trace(gram)) / 3.0
+        if (alpha > 0.0 and numpy.isfinite(alpha)
+                and numpy.allclose(gram, alpha * numpy.eye(3), rtol=0.0, atol=1e-12 * alpha)):
+            R = M / numpy.sqrt(alpha)
+            out = (R @ tens) @ R.T
+            if not numpy.isfinite(out).all():
+                raise ValueError('non-finite result during PPD tensor reorientation')
+            return out
+
+    gpu_harden, cuda_dev = _cuda_harden_module()
+    if gpu_harden is not None and n >= 1024:
+        return gpu_harden.ppd_reorient_torch(tens, jac_arr, device=cuda_dev)
+
+    jac_all = numpy.broadcast_to(jac_arr, (n, 3, 3))
+    out = numpy.empty((n, 3, 3), dtype=numpy.float64)
+    for s in range(0, n, _PPD_SUBCHUNK):
+        e = min(s + _PPD_SUBCHUNK, n)
+        t_sub = tens[s:e]
+        jac = jac_all[s:e]
+        values, v3, v1 = _eigh3_ppd_chunk(t_sub)
+        e1 = numpy.einsum('nij,nj->ni', jac, v1)
+        e1_norm = numpy.sqrt(numpy.einsum('ni,ni->n', e1, e1))[:, None]
+        if not numpy.isfinite(e1_norm).all() or numpy.any(e1_norm <= 0):
+            raise ValueError('degenerate Jacobian or eigenvector during PPD tensor reorientation')
+        e1 /= e1_norm
+        c0, c1, c2 = jac[:, :, 0], jac[:, :, 1], jac[:, :, 2]
+        cof_c0 = _cross3(c1, c2)
+        cof_c1 = _cross3(c2, c0)
+        cof_c2 = _cross3(c0, c1)
+        e3 = cof_c0 * v3[:, 0:1] + cof_c1 * v3[:, 1:2] + cof_c2 * v3[:, 2:3]
+        e3_norm = numpy.sqrt(numpy.einsum('ni,ni->n', e3, e3))[:, None]
+        if not numpy.isfinite(e3_norm).all() or numpy.any(e3_norm <= 0):
+            raise ValueError('degenerate Jacobian or eigenvector during PPD tensor reorientation')
+        e3 /= e3_norm
+        e3 -= numpy.einsum('ni,ni->n', e3, e1)[:, None] * e1
+        e3_perp_norm = numpy.sqrt(numpy.einsum('ni,ni->n', e3, e3))[:, None]
+        if not numpy.isfinite(e3_perp_norm).all() or numpy.any(e3_perp_norm <= 0):
+            raise ValueError('degenerate Jacobian or eigenvector during PPD tensor reorientation')
+        e3 /= e3_perp_norm
+        e2 = _cross3(e3, e1)
+        V = numpy.stack((e3, e2, e1), axis=2)
+        chunk_out = numpy.einsum('nik,nk,njk->nij', V, values, V)
+        if not numpy.isfinite(chunk_out).all():
+            raise ValueError('non-finite result during PPD tensor reorientation')
+        out[s:e] = chunk_out
     return out
 
 
@@ -231,8 +430,8 @@ def reorient_tensor_data(source, hardened, transform_or_matrix):
                 jac = matrix[None, :3, :3]
             else:
                 jac = _point_jacobians(points[start:stop], transform_or_matrix)
-            det = numpy.linalg.det(jac)
-            scale3 = numpy.linalg.norm(jac, axis=(1, 2)) ** 3
+            det = _det3(jac)
+            scale3 = (jac * jac).sum(axis=(1, 2)) ** 1.5
             broken = (
                 ~numpy.isfinite(det)
                 | ~numpy.isfinite(scale3)
@@ -670,20 +869,26 @@ def compose_ras_transforms(transforms):
     return gt
 
 
-def apply_transform_to_polydata(polydata, transform_or_matrix, chunk_points=262144):
+def apply_transform_to_polydata(polydata, transform_or_matrix, chunk_points=262144, points_only=False):
     """Apply a linear or VTK non-linear transform to polydata without Slicer.
 
     Linear transforms delegate to :func:`apply_affine_to_polydata`. Non-linear
     transforms on tensor-free polydatas shallow-copy cell/point attributes and
-    call ``TransformPoints`` directly; tensor-bearing polydatas fall back to
-    ``vtkTransformPolyDataFilter``.
+    call ``TransformPoints`` (or CUDA analytical evaluation) directly; tensor-bearing
+    polydatas fall back to ``vtkTransformPolyDataFilter`` unless ``points_only=True``
+    (when tensor reorientation is handled separately by :func:`reorient_tensor_data`).
     """
     if polydata is None:
         raise ValueError("polydata must not be None")
     matrix = _extract_linear_matrix(transform_or_matrix)
     if matrix is not None:
-        return apply_affine_to_polydata(polydata, matrix, chunk_points=chunk_points)
-    if has_tensor_arrays(polydata) or not isinstance(transform_or_matrix, vtk.vtkAbstractTransform):
+        return apply_affine_to_polydata(
+            polydata, matrix, chunk_points=chunk_points, points_only=points_only)
+    needs_vtk_filter = (
+        has_vector_or_normal_arrays(polydata)
+        if points_only else has_tensor_arrays(polydata)
+    )
+    if needs_vtk_filter or not isinstance(transform_or_matrix, vtk.vtkAbstractTransform):
         transformer = vtk.vtkTransformPolyDataFilter()
         if vtk.vtkVersion().GetVTKMajorVersion() >= 6.0:
             transformer.SetInputData(polydata)
@@ -705,6 +910,24 @@ def apply_transform_to_polydata(polydata, transform_or_matrix, chunk_points=2621
             out_pts.SetNumberOfPoints(0)
             out.SetPoints(out_pts)
         return out
+
+    gpu_harden, cuda_dev = _cuda_harden_module()
+    if gpu_harden is not None and n_pts >= 512:
+        chain = _extract_analytic_chain(transform_or_matrix)
+        if chain is not None:
+            in_data = in_pts.GetData()
+            mapped_pts = gpu_harden.eval_analytic_chain_torch(
+                vtk_to_numpy(in_data), chain, need_jacobian=False, device=cuda_dev)
+            out_dtype = vtk_to_numpy(in_data).dtype
+            out_data = numpy_to_vtk(
+                mapped_pts.astype(out_dtype, copy=False),
+                deep=True, array_type=in_data.GetDataType(),
+            )
+            if in_data.GetName():
+                out_data.SetName(in_data.GetName())
+            out_pts.SetData(out_data)
+            out.SetPoints(out_pts)
+            return out
 
     transform_or_matrix.TransformPoints(in_pts, out_pts)
     in_name = in_pts.GetData().GetName()
@@ -750,17 +973,22 @@ def _to_vtk_transform(transform_or_matrix):
     return tx
 
 
-def apply_affine_to_polydata(polydata, transform_or_matrix, chunk_points=262144):
+def apply_affine_to_polydata(polydata, transform_or_matrix, chunk_points=262144, points_only=False):
     """Apply an affine transform to polydata points in bounded float64 chunks.
 
     Delegates to ``vtkTransformPolyDataFilter`` whenever ``has_tensor_arrays(polydata)``
-    is ``True`` or the transform is non-linear.
+    is ``True`` (unless ``points_only=True``, which checks only active vectors/normals)
+    or the transform is non-linear.
     """
     if polydata is None:
         raise ValueError("polydata must not be None")
 
     matrix = _extract_linear_matrix(transform_or_matrix)
-    if matrix is None or has_tensor_arrays(polydata):
+    needs_vtk_filter = (
+        has_vector_or_normal_arrays(polydata)
+        if points_only else has_tensor_arrays(polydata)
+    )
+    if matrix is None or needs_vtk_filter:
         transformer = vtk.vtkTransformPolyDataFilter()
         if vtk.vtkVersion().GetVTKMajorVersion() >= 6.0:
             transformer.SetInputData(polydata)

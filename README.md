@@ -13,9 +13,9 @@
 
 ## Key Capabilities
 
-- **Slicer-Free Headless Parcellation**: Runs rigid, affine, and 3D cubic B-spline nonrigid parcellation end to end in a single Python process using pure-Python/VTK ITK transform hardening (`.tfm` and `.h5`). No GUI, Xvfb, or 3D Slicer installation is required for standard geometry/scalar `.vtk` and `.vtp` tractograms in RAS coordinates. 3D Slicer (`-s`) is only required when point/cell data contains active vectors, normals, tensors, or 9-component arrays, or for unsupported `-t` pre-transforms. Slicer transforms vectors and normals but keeps tensor values unrotated. `wma org` hardens its clusters back to subject space, so tensors in its final outputs are right; its atlas-space intermediates (kept with `--keep-intermediates`) carry the unrotated subject-space tensors. `wma harden` (`wm_harden_transform.py`) rotates tensor data (active tensors or 9-component arrays) with pure Python, by preservation of principal directions with the transform's Jacobian at each point (the eigenvalues, so FA and MD, are kept); it refuses tensor data with Slicer, and pure-Python cell-data tensors under a nonlinear transform. Pass `--drop-tensors` to remove those arrays before hardening, so the outputs have no tensors. With Slicer, `wma harden` refuses a composite `.tfm` whose `CompositeTransform` block has a `FixedParameters:` line, as 3D Slicer 5.10.0 cannot load it (Slicer writes composites without that line).
-- **CUDA/Triton & Multi-Threaded CPU Backends**: Accelerates pairwise streamline distances, Nyström spectral embedding, nearest centroids, analytic nonrigid B-spline gradients, and batched k-means with custom Triton kernels and multi-GPU dispatch, falling back cleanly to a vectorized multi-threaded CPU backend when CUDA is unavailable.
-- **Zero-Intermediate Execution & Caching**: In-memory tract assembly (`--keep-intermediates 0`) avoids writing 800 intermediate cluster `.vtp` files, combined with `.npz` atlas caches and resident multi-subject GPU state reuse.
+- **Slicer-Free Headless Parcellation (Including UKF Multi-Tensor & LPS Inputs)**: Runs rigid, affine, and 3D cubic B-spline nonrigid parcellation end to end in a single Python process. Output `AnatomicalTracts` are sliced directly from native-space input streamlines (`0.0 mm` coordinate drift, bypassing whole-brain/per-cluster inverse transforms and `vtkBSplineTransform.Inverse()` Newton iterations), so UKF multi-tensor (`tensor1`/`tensor2`), DTI tensors, active vectors/normals, and `SPACE=LPS` tractograms (losslessly conjugated to `SPACE=RAS`) run completely Slicer-free without GUI or Xvfb. 3D Slicer (`-s`) is only needed for exotic `-t` pre-transforms unreadable by pure Python (or when `-s` / `WMA_ORG_ROUNDTRIP_HARDEN=1` is explicitly specified). Standalone `wma harden` (`wm_harden_transform.py`) rotates 9-component diffusion tensors via closed-form `3x3` preservation of principal directions (PPD, using exact $R T R^T$ on orthogonal/similarity transforms and CUDA `float64` or VTK analytical Jacobians on nonlinear B-splines while preserving FA/MD eigenvalues); pass `--drop-tensors` to strip tensor arrays before hardening, and note that Slicer 5.10.0 refuses composite `.tfm` blocks containing a `FixedParameters:` line (pure-Python hardening reads both forms).
+- **CUDA/Triton & Multi-Threaded CPU Backends**: Accelerates pairwise streamline distances, Nyström spectral embedding, nearest centroids, analytic nonrigid B-spline gradients with precomputed sparse $W^T$ backward operators (`--nonrigid-analytic-grad`, supported on both PyTorch GPU/CPU and no-torch SciPy CPU), CUDA/closed-form `3x3` PPD tensor reorientation, and batched k-means with custom Triton kernels and multi-GPU dispatch.
+- **Zero-Intermediate Execution, 3-Stage Async Batching & Caching**: In-memory tract assembly (`--keep-intermediates 0`) avoids writing 800 intermediate cluster `.vtp` files, while multi-subject `run_batch` / `--input-dir` overlaps background next-subject prefetching, calling-thread GPU/CPU compute, and background LZ4 tract compression & atomic publish alongside `.npz` atlas caches and resident GPU state reuse.
 - **Verified `float64` Numerical Fidelity**: Defaults to `float64` (`0.000e+00` max coordinate difference on 5,000-fiber parity checks and exact fiber-count parity on 340,795-streamline whole-brain tractograms), with opt-in `-gpu_float32` for maximum throughput.
 
 ## Whole-Brain ORG Parcellation Benchmarks
@@ -54,8 +54,8 @@ wma doctor
 # Single-subject rigid+affine parcellation (auto-detects ORG, East-West, or NABA atlas)
 wma org -i subject.vtp -o output_dir -a /path/to/ORG-Atlases -r rig -j 4 -gpu on
 
-# Nonrigid B-spline parcellation with fused analytic GPU gradients
-WMA_NONRIGID_ANALYTIC_GRAD=1 wma org -i subject.vtp -o output_dir -a /path/to/ORG-Atlases -r nonrig -j 4 -gpu on
+# Nonrigid B-spline parcellation with analytic gradients and sparse W^T backward (20x-100x faster nonrig)
+wma org -i subject.vtp -o output_dir -a /path/to/ORG-Atlases -r nonrig --nonrigid-analytic-grad -j 4 -gpu on
 
 # Persistent multi-subject batch parcellation
 wma org --input-dir subjects/ -o batch_out -a /path/to/ORG-Atlases -r rig -j 4 -gpu on --continue-on-error
@@ -81,10 +81,13 @@ af_left = res.load_tract("T_AF_left")
 with ORGParcellationPipeline("/path/to/ORG-Atlases", reg_mode="rig", jobs=4, gpu=True) as pipe:
     batch = pipe.run_batch("subjects_dir/", "batch_out/", continue_on_error=True)
     # Per-run overrides reuse the resident atlas; pipe.config is not changed.
-    extra = pipe.run("sub-02.vtp", "output_dir", reg_mode="nonrig", keep_intermediates=1)
+    extra = pipe.run(
+        "sub-02.vtp", "output_dir",
+        reg_mode="nonrig", nonrigid_analytic_grad=True, keep_intermediates=1,
+    )
 ```
 
-`run()` and `run_batch()` accept `jobs`, `verbose`, `keep_intermediates`, `reg_mode`, `fiber_length`, `fiber_length_max`, `outlier_std` and `outlier_sigma` for one call. GPU settings are fixed per pipeline.
+`run()` and `run_batch()` accept `jobs`, `verbose`, `keep_intermediates`, `reg_mode`, `fiber_length`, `fiber_length_max`, `outlier_std`, `outlier_sigma`, and `nonrigid_analytic_grad` for one call. GPU settings are fixed per pipeline.
 
 ### Containers (Docker & Apptainer for Slurm HPC)
 

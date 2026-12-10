@@ -131,19 +131,12 @@ class RegisterTractographyNonrigid(wma.register_two_subjects.RegisterTractograph
         self._cpu_executor = None
 
     def _use_analytic_grad(self):
-        enabled = (
+        return (
             bool(self.analytic_grad)
             if self.analytic_grad is not None
             else os.environ.get('WMA_NONRIGID_ANALYTIC_GRAD', '0').strip().lower() in (
                 '1', 'true', 'yes', 'on')
         )
-        if not enabled:
-            return False
-        try:
-            import torch  # noqa: F401
-        except ImportError:
-            return False
-        return True
 
     def _record_objective(self, scaled_current_x, obj, current_x):
         if obj < self.minimum_objective:

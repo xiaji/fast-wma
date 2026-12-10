@@ -668,6 +668,7 @@ class Job(object):
         # only increases. Not stored in the job store.
         self.progress_events = []
         self.cancel_requested = False  # wma_cancel_job on a running job
+        self._cached_record = None
 
     @property
     def elapsed_seconds(self):
@@ -695,8 +696,10 @@ class Job(object):
             return list(self.log)
 
     def to_record(self):
-        """The job as JSON-ready data for the job store."""
-        return {
+        """The job as JSON-ready data for the job store (cached once finished)."""
+        if self._cached_record is not None:
+            return self._cached_record
+        rec = {
             'job_id': self.job_id, 'seq': self.seq, 'kind': self.kind, 'status': self.status,
             'spec': self.spec, 'created_at': self.created_at, 'started_at': self.started_at,
             'finished_at': self.finished_at, 'elapsed_seconds': self.elapsed_seconds,
@@ -704,6 +707,9 @@ class Job(object):
             'subject': self.subject, 'log': self.log_tail(STORED_LOG_LINES),
             'result': self.result, 'error': self.error,
         }
+        if self.done.is_set():
+            self._cached_record = rec
+        return rec
 
     @classmethod
     def from_record(cls, rec):
@@ -740,7 +746,7 @@ class JobManager(object):
 
     def __init__(self, pipeline_factory=None, max_cached_pipelines=1, max_jobs=100,
                  staging_cleanup=True, slicer=None, no_xvfb=False, gpu_strict=None,
-                 job_store=None):
+                 job_store=None, stage_save_interval_s=0.25):
         """``job_store`` is the path of the job-table file, or None to keep jobs
         in memory only (see ``JobStore``). ``slicer`` and ``no_xvfb`` go to the
         pipelines and to harden jobs with the Slicer engine."""
@@ -763,6 +769,11 @@ class JobManager(object):
         self._worker = None
         self._child = None  # the running harden subprocess, stopped on shutdown
         self._store = None
+        self._store_lock = threading.Lock()
+        self._save_gen = 0
+        self._flushed_gen = 0
+        self._last_stage_save_t = 0.0
+        self._stage_save_interval_s = max(0.0, float(stage_save_interval_s))
         self.store_info = {'path': None, 'persistent': False, 'reason': 'disabled',
                            'restored_jobs': 0, 'marked_failed': 0}
         if job_store is not None:
@@ -773,7 +784,8 @@ class JobManager(object):
                 self._store = store
                 with self._lock:
                     self._restore(records)
-                    self._save()
+                    init_snap = self._prepare_save_locked(force=True, fsync=True)
+                self._commit_save(init_snap)
         self._ensure_worker()
 
     # ----- public API -------------------------------------------------
@@ -806,7 +818,7 @@ class JobManager(object):
                 self._targets[target] = job.job_id
             self._evict_finished()
             self._queue.put(job)
-            self._save()
+            save_snap = self._prepare_save_locked(force=True, fsync=True)
             out = {'job_id': job.job_id, 'kind': job.kind, 'status': job.status}
             if job.kind == 'subject':
                 out.update(case_id=spec['case_id'], input_file=spec['input_file'])
@@ -824,7 +836,8 @@ class JobManager(object):
                     out['warnings'] = list(spec['warnings'])
             out.update(output_dir=spec['target'], reg_mode=spec['reg_mode'],
                        submitted_at=job.created_at)
-            return out
+        self._commit_save(save_snap)
+        return out
 
     def is_done(self, job_id):
         return self._get(job_id).done.is_set()
@@ -888,6 +901,7 @@ class JobManager(object):
         subprocess is stopped at once; a running subject or batch job stops at
         its next stage boundary (the pipeline has no stop point inside a stage)."""
         child = None
+        save_snap = None
         with self._lock:
             self._ensure_worker()
             job = self._get(job_id)
@@ -895,7 +909,8 @@ class JobManager(object):
             requested = False
             if previous == 'queued':
                 job.append_log('[wma-mcp] cancelled while queued')
-                self._finish(job, status='cancelled')
+                self._finish(job, status='cancelled', defer_save=True)
+                save_snap = self._prepare_save_locked(force=True, fsync=True)
                 message = 'The queued job was cancelled; its output target is free again.'
             elif previous == 'running':
                 requested = True
@@ -924,6 +939,7 @@ class JobManager(object):
                 'status': job.status,
                 'message': message,
             }
+        self._commit_save(save_snap)
         # Outside the lock: send SIGTERM immediately and escalate to SIGKILL if it ignores SIGTERM.
         if child is not None and child.poll() is None:
             _stop_process_tree(child)
@@ -961,10 +977,16 @@ class JobManager(object):
             child = self._child
             for job in self._jobs.values():
                 if job.status == 'queued':
-                    self._finish(job, error={'type': 'RuntimeError',
-                                             'message': 'The MCP server shut down before the job ran'})
+                    self._finish(
+                        job,
+                        error={'type': 'RuntimeError',
+                               'message': 'The MCP server shut down before the job ran'},
+                        defer_save=True,
+                    )
+            shutdown_snap = self._prepare_save_locked(force=True, fsync=True)
             self._queue.put(None)
             worker = self._worker
+        self._commit_save(shutdown_snap)
         if child is not None and child.poll() is None:
             _stop_process_tree(child)  # the worker is a daemon: do not orphan the child
         # The running job's staging directory is left alone: deleting it here
@@ -1012,16 +1034,38 @@ class JobManager(object):
         self.store_info['marked_failed'] = sum(
             1 for job, old in restored if job.job_id in self._jobs and old in ('queued', 'running'))
 
-    def _save(self):
-        """Write the job table to the store, if there is one (never raises)."""
+    def _prepare_save_locked(self, force=True, fsync=True):
+        """Capture an in-memory record snapshot under ``self._lock`` for lock-free disk flush."""
         if self._store is None:
-            return
+            return None
+        now = time.monotonic()
+        if not force and (now - self._last_stage_save_t) < self._stage_save_interval_s:
+            return None
+        self._save_gen += 1
+        self._last_stage_save_t = now
         try:
             records = [job.to_record() for job in self._jobs.values()]
         except Exception as exc:
             print(f'wma mcp: warning: could not save the job table: {exc!r}', file=sys.stderr)
+            return None
+        return (self._save_gen, records, bool(fsync))
+
+    def _commit_save(self, snapshot):
+        """Persist ``snapshot`` outside ``self._lock``, skipping superseded generations."""
+        if snapshot is None or self._store is None:
             return
-        self._store.save(records)
+        gen, records, do_fsync = snapshot
+        with self._store_lock:
+            if gen <= self._flushed_gen:
+                return
+            if self._store.save(records, fsync=do_fsync):
+                self._flushed_gen = gen
+
+    def _save(self):
+        """Write the job table to the store, if there is one (never raises)."""
+        with self._lock:
+            snap = self._prepare_save_locked(force=True, fsync=True)
+        self._commit_save(snap)
 
     def _queue_position(self, job):
         if job.status != 'queued':
@@ -1109,7 +1153,9 @@ class JobManager(object):
             pos = f'{stages.index(stage) + 1}/{len(stages)}' if stage in stages else '?'
             job.append_log(f'{prefix}stage {pos}: {stage}')
             self._add_progress(job, stage, subject)
-            self._save()
+            first_stage = len(job.progress_events) <= 2
+            save_snap = self._prepare_save_locked(force=first_stage, fsync=False)
+        self._commit_save(save_snap)
 
     @staticmethod
     def _add_progress(job, stage, subject):
@@ -1143,28 +1189,39 @@ class JobManager(object):
         if job.stage_history and job.stage_history[-1]['seconds'] is None:
             job.stage_history[-1]['seconds'] = round(now - job._stage_t, 3)
 
-    def _finish(self, job, result=None, error=None, status=None):
-        self._close_stage(job, time.monotonic())
-        job.result = result
-        job.error = error
-        job.status = status or ('failed' if error else 'succeeded')
-        job.finished_at = _now()
-        if job._t_start is not None:
-            job._t_end = time.monotonic()
-        for target in _targets(job.spec):
-            if self._targets.get(target) == job.job_id:
-                del self._targets[target]
-        job.done.set()
-        self._save()
+    def _finish(self, job, result=None, error=None, status=None, defer_save=False):
+        with self._lock:
+            self._close_stage(job, time.monotonic())
+            job.result = result
+            job.error = error
+            job.status = status or ('failed' if error else 'succeeded')
+            job.finished_at = _now()
+            if job._t_start is not None:
+                job._t_end = time.monotonic()
+            for target in _targets(job.spec):
+                if self._targets.get(target) == job.job_id:
+                    del self._targets[target]
+            job._cached_record = None
+            job.done.set()
+            job._cached_record = job.to_record()
+            snap = None if defer_save else self._prepare_save_locked(force=True, fsync=True)
+        self._commit_save(snap)
+        return None
 
     def _ensure_worker(self):
         """Restart the worker if it died; its running job is marked failed (§5.1)."""
         if self._closed or (self._worker is not None and self._worker.is_alive()):
             return
+        recovered = False
         for job in list(self._jobs.values()):
             if job.status == 'running' and not job.done.is_set():
                 self._finish(job, error={'type': 'RuntimeError',
-                                         'message': 'The job worker thread died'})
+                                         'message': 'The job worker thread died'},
+                             defer_save=True)
+                recovered = True
+        if recovered:
+            snap = self._prepare_save_locked(force=True, fsync=True)
+            self._commit_save(snap)
         self._current = None
         self._worker = threading.Thread(target=self._loop, name='wma-mcp-worker', daemon=True)
         self._worker.start()
@@ -1181,7 +1238,8 @@ class JobManager(object):
                 job.started_at = _now()
                 job._t_start = time.monotonic()
                 self._current = job
-                self._save()
+                start_snap = self._prepare_save_locked(force=True, fsync=True)
+            self._commit_save(start_snap)
             result = error = status = None
             try:
                 result = self._execute(job)
@@ -1193,9 +1251,15 @@ class JobManager(object):
                 else:
                     error = {'type': type(exc).__name__, 'message': str(exc)}
             finally:
-                with self._lock:
-                    self._finish(job, result=result, error=error, status=status)
-                    self._current = None
+                end_snap = None
+                try:
+                    with self._lock:
+                        self._finish(
+                            job, result=result, error=error, status=status, defer_save=True)
+                        self._current = None
+                        end_snap = self._prepare_save_locked(force=True, fsync=True)
+                finally:
+                    self._commit_save(end_snap)
 
     def _execute(self, job):
         spec = job.spec

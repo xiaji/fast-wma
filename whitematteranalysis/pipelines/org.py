@@ -34,7 +34,7 @@ from typing import (
 
 import numpy
 import vtk
-from vtk.util.numpy_support import numpy_to_vtk
+from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
 import whitematteranalysis as wma
 from ..atlases import ATLAS_SPECS
@@ -208,6 +208,16 @@ def _build_arg_parser():
                         help='Outlier standard deviation threshold (default: 2.0).')
     parser.add_argument('--outlier-sigma', type=float, default=20.0,
                         help='Local sigma in mm for cluster outlier removal (default: 20.0).')
+    parser.add_argument('--nonrigid-analytic-grad', dest='nonrigid_analytic_grad',
+                        action='store_true', default=None,
+                        help='Use analytic gradient with precomputed sparse B-spline backward in '
+                             'nonrig registration (20x-100x faster and reaches lower registration '
+                             'objective, though borderline fiber cluster assignments may differ '
+                             'from legacy finite differences; default: off or WMA_NONRIGID_ANALYTIC_GRAD).')
+    parser.add_argument('--no-nonrigid-analytic-grad', dest='nonrigid_analytic_grad',
+                        action='store_false',
+                        help='Force legacy finite-difference gradient in nonrig registration even '
+                             'when WMA_NONRIGID_ANALYTIC_GRAD=1 is set.')
     parser.add_argument('--verbose', action='store_true', default=False,
                         help='Print detailed per-cluster diagnostics.')
     wma.gpu.add_gpu_arguments(parser)
@@ -234,8 +244,111 @@ def _add_ras_space_field(polydata):
     polydata.GetFieldData().AddArray(space)
 
 
+def _roundtrip_harden_enabled():
+    return os.environ.get('WMA_ORG_ROUNDTRIP_HARDEN', '0').strip().lower() in (
+        '1', 'true', 'yes', 'on')
+
+
+def _async_batch_enabled():
+    return os.environ.get('WMA_ORG_ASYNC_BATCH', '1').strip().lower() not in (
+        '0', 'false', 'no', 'off')
+
+
+def _is_lps_polydata(polydata):
+    if polydata is None or polydata.GetFieldData() is None:
+        return False
+    arr = polydata.GetFieldData().GetAbstractArray('SPACE')
+    if arr is None or arr.GetNumberOfValues() < 1:
+        return False
+    return str(arr.GetValue(0)).strip().upper() == 'LPS'
+
+
+def _convert_lps_polydata_to_ras(polydata):
+    """Convert an LPS-tagged polydata (points, vectors/normals, 9-comp tensors) to RAS."""
+    out = vtk.vtkPolyData()
+    in_pts = polydata.GetPoints()
+    if in_pts is not None and in_pts.GetNumberOfPoints() > 0:
+        pts_arr = vtk_to_numpy(in_pts.GetData()).copy()
+        pts_arr[:, 0] *= -1
+        pts_arr[:, 1] *= -1
+        new_pts = vtk.vtkPoints()
+        new_pts.SetData(numpy_to_vtk(pts_arr, deep=True, array_type=in_pts.GetDataType()))
+        out.SetPoints(new_pts)
+    elif in_pts is not None:
+        new_pts = vtk.vtkPoints()
+        new_pts.SetDataType(in_pts.GetDataType())
+        out.SetPoints(new_pts)
+    out.SetLines(polydata.GetLines())
+
+    for src_data, dst_data in (
+        (polydata.GetPointData(), out.GetPointData()),
+        (polydata.GetCellData(), out.GetCellData()),
+    ):
+        if src_data is None:
+            continue
+        vec_arr = src_data.GetVectors()
+        norm_arr = src_data.GetNormals()
+        ten_arr = src_data.GetTensors()
+        scal_arr = src_data.GetScalars()
+        for idx in range(src_data.GetNumberOfArrays()):
+            abs_arr = src_data.GetAbstractArray(idx)
+            if abs_arr is None:
+                continue
+            if isinstance(abs_arr, vtk.vtkDataArray):
+                n_comp = abs_arr.GetNumberOfComponents()
+                if abs_arr is ten_arr or n_comp == 9:
+                    vals = vtk_to_numpy(abs_arr).reshape(-1, 9).copy()
+                    # Exact conjugation C @ T @ C with C = diag(-1, -1, 1)
+                    vals[:, [2, 5, 6, 7]] *= -1
+                    mapped = numpy_to_vtk(vals, deep=True, array_type=abs_arr.GetDataType())
+                    mapped.SetName(abs_arr.GetName())
+                    dst_data.AddArray(mapped)
+                    if abs_arr is ten_arr:
+                        dst_data.SetTensors(mapped)
+                    continue
+                if (abs_arr is vec_arr or abs_arr is norm_arr) and n_comp == 3:
+                    vals = vtk_to_numpy(abs_arr).reshape(-1, 3).copy()
+                    vals[:, :2] *= -1
+                    mapped = numpy_to_vtk(vals, deep=True, array_type=abs_arr.GetDataType())
+                    mapped.SetName(abs_arr.GetName())
+                    dst_data.AddArray(mapped)
+                    if abs_arr is vec_arr:
+                        dst_data.SetVectors(mapped)
+                    if abs_arr is norm_arr:
+                        dst_data.SetNormals(mapped)
+                    continue
+            dst_data.AddArray(abs_arr)
+        if scal_arr is not None and scal_arr.GetName() and dst_data.GetArray(scal_arr.GetName()) is not None:
+            dst_data.SetScalars(dst_data.GetArray(scal_arr.GetName()))
+
+    src_fd = polydata.GetFieldData()
+    dst_fd = out.GetFieldData()
+    if src_fd is not None:
+        for idx in range(src_fd.GetNumberOfArrays()):
+            farr = src_fd.GetAbstractArray(idx)
+            if farr is not None and farr.GetName() != 'SPACE':
+                dst_fd.AddArray(farr)
+    _add_ras_space_field(out)
+    return out
+
+
+def _strip_to_registration_geometry(polydata):
+    """Return a lightweight polydata sharing Points/Lines without heavy tensor/attribute payloads."""
+    geom = vtk.vtkPolyData()
+    geom.SetPoints(polydata.GetPoints())
+    geom.SetLines(polydata.GetLines())
+    src_pd = polydata.GetPointData()
+    if src_pd is not None:
+        for idx in range(src_pd.GetNumberOfArrays()):
+            arr = src_pd.GetArray(idx)
+            if arr is not None and arr.GetName() in ('HemisphereLocation', 'HemisphereLocataion'):
+                geom.GetPointData().AddArray(arr)
+    return geom
+
+
 def _run_registration_stage(subject_pd, atlas_pd, subject_id, atlas_id, preset_name,
-                            fiber_length, fiber_length_max, reg_outdir, save_iter_tfms):
+                            fiber_length, fiber_length_max, reg_outdir, save_iter_tfms,
+                            nonrigid_analytic_grad=None):
     preset = _PRESETS[preset_name]
     register = wma.congeal_to_atlas.SubjectToAtlasRegistration()
     register.output_directory = str(reg_outdir)
@@ -245,6 +358,7 @@ def _run_registration_stage(subject_pd, atlas_pd, subject_id, atlas_id, preset_n
     register.save_iteration_transforms = save_iter_tfms
     if preset_name == 'nonrigid':
         register.mode = "Nonrigid"
+        register.nonrigid_analytic_grad = nonrigid_analytic_grad
     register.set_subject(subject_pd, subject_id)
     register.set_atlas(atlas_pd, atlas_id)
     register.points_per_fiber = preset['points_per_fiber']
@@ -332,8 +446,14 @@ def _collect_tract_tasks(fc_atlas_dir, atlas_cluster_names, location_data,
 
 def _assemble_single_tract(member_pds, output_path, indexed_source=None):
     if indexed_source is not None:
-        (hardened_geometry, all_lines, point_specs, cell_specs,
-         tensor_names, extra_per_line_point_arrays) = indexed_source
+        if len(indexed_source) == 8:
+            (hardened_geometry, all_lines, point_specs, cell_specs,
+             tensor_names, extra_per_line_point_arrays,
+             indexed_cell_specs, active_attrs) = indexed_source
+        else:
+            (hardened_geometry, all_lines, point_specs, cell_specs,
+             tensor_names, extra_per_line_point_arrays) = indexed_source
+            indexed_cell_specs, active_attrs = (), None
         pd_appended = wma.filter._build_polydata_from_indexed_lines(
             hardened_geometry,
             all_lines,
@@ -341,12 +461,15 @@ def _assemble_single_tract(member_pds, output_path, indexed_source=None):
             cell_specs=cell_specs,
             tensor_names=tensor_names,
             extra_per_line_point_arrays=extra_per_line_point_arrays,
+            indexed_cell_specs=indexed_cell_specs,
+            active_attrs=active_attrs,
         )
         _add_ras_space_field(pd_appended)
         wma.io.write_polydata(pd_appended, str(output_path))
         return int(pd_appended.GetNumberOfLines()), int(pd_appended.GetNumberOfPoints())
 
     appender = vtk.vtkAppendPolyData()
+    active_attrs = wma.filter._extract_active_attribute_names(member_pds[0]) if member_pds else None
     for c_idx, pd_cluster in enumerate(member_pds):
         pd_copy = vtk.vtkPolyData()
         pd_copy.ShallowCopy(pd_cluster)
@@ -360,6 +483,24 @@ def _assemble_single_tract(member_pds, output_path, indexed_source=None):
             appender.AddInput(pd_copy)
     appender.Update()
     pd_appended = appender.GetOutput()
+    if active_attrs is not None:
+        out_pd = pd_appended.GetPointData()
+        out_cd = pd_appended.GetCellData()
+        for key, setter in (('point_scalars', out_pd.SetScalars),
+                            ('point_vectors', out_pd.SetVectors),
+                            ('point_normals', out_pd.SetNormals),
+                            ('point_tensors', out_pd.SetTensors)):
+            aname = active_attrs.get(key)
+            if aname and out_pd.GetArray(aname) is not None:
+                setter(out_pd.GetArray(aname))
+        for key, setter in (('cell_vectors', out_cd.SetVectors),
+                            ('cell_normals', out_cd.SetNormals),
+                            ('cell_tensors', out_cd.SetTensors)):
+            aname = active_attrs.get(key)
+            if aname and out_cd.GetArray(aname) is not None:
+                setter(out_cd.GetArray(aname))
+    if pd_appended.GetFieldData().GetAbstractArray('SPACE') is None:
+        _add_ras_space_field(pd_appended)
     wma.io.write_polydata(pd_appended, str(output_path))
     return int(pd_appended.GetNumberOfLines()), int(pd_appended.GetNumberOfPoints())
 
@@ -1094,7 +1235,18 @@ def _validate_case_id(case_id, output_root=None):
     return cid
 
 
-def _run_subject(case_id, input_path, args, session, workers, slicer_path, progress=None):
+def _prefetch_input_polydata(subj_path):
+    """Background Stage-1 reader for async batch execution (never touches global RNG)."""
+    t0 = time.perf_counter()
+    try:
+        pd = wma.io.read_polydata(str(subj_path))
+        return pd, time.perf_counter() - t0, None
+    except Exception as exc:
+        return None, time.perf_counter() - t0, exc
+
+
+def _run_subject(case_id, input_path, args, session, workers, slicer_path, progress=None,
+                 preloaded=None, defer_finalize=False):
     t_start = time.perf_counter()
     timings = {}
     output_root = Path(args.output).resolve()
@@ -1115,11 +1267,17 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path, progr
         raise FileExistsError(f"Output directory already exists and is non-empty: {final_dir}")
 
     _report_stage(progress, 'load_input')
-    t0 = time.perf_counter()
-    input_pd = wma.io.read_polydata(str(input_path))
+    if preloaded is not None:
+        input_pd, load_elapsed, load_err = preloaded
+        if load_err is not None:
+            raise load_err
+        timings['load_input'] = load_elapsed
+    else:
+        t0 = time.perf_counter()
+        input_pd = wma.io.read_polydata(str(input_path))
+        timings['load_input'] = time.perf_counter() - t0
     if input_pd is None or input_pd.GetNumberOfLines() == 0:
         raise RuntimeError(f"Input polydata contains no fibers: {input_path}")
-    timings['load_input'] = time.perf_counter() - t0
 
     input_fibers = int(input_pd.GetNumberOfLines())
     has_tensors = wma.transform.has_tensor_arrays(input_pd)
@@ -1131,15 +1289,35 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path, progr
         pre_fwd_tx = wma.transform.read_itk_transform_ras(str(pre_tfm_path), inverse=False)
         pre_inv_tx = wma.transform.read_itk_transform_ras(str(pre_tfm_path), inverse=True)
 
-    tier1_eligible = (
-        not has_tensors
-        and (pre_tfm_path is None or (pre_fwd_tx is not None and pre_inv_tx is not None))
+    roundtrip_harden = _roundtrip_harden_enabled()
+    pre_tfm_readable = (pre_tfm_path is None) or (pre_fwd_tx is not None and pre_inv_tx is not None)
+    explicit_slicer = (slicer_path is not None and slicer_path.is_file())
+    use_slicer_pipeline = (
+        (has_tensors and explicit_slicer)
+        or (not pre_tfm_readable and explicit_slicer)
+        or (roundtrip_harden and has_tensors and explicit_slicer)
     )
-    if not tier1_eligible:
-        if slicer_path is None or not slicer_path.is_file():
+    if not use_slicer_pipeline:
+        if not pre_tfm_readable:
             raise RuntimeError(
                 "3D Slicer (-s/--slicer) is required for tensor-bearing tractography "
                 "or unsupported pre-transforms.")
+        if roundtrip_harden and has_tensors:
+            raise RuntimeError(
+                "3D Slicer (-s/--slicer) is required for tensor-bearing tractography "
+                "when WMA_ORG_ROUNDTRIP_HARDEN=1.")
+        tier1_eligible = True
+        use_native_slice = not roundtrip_harden
+    else:
+        tier1_eligible = False
+        use_native_slice = False
+
+    native_pd = None
+    if use_native_slice:
+        if _is_lps_polydata(input_pd):
+            input_pd = _convert_lps_polydata_to_ras(input_pd)
+        native_pd = input_pd
+        input_pd = _strip_to_registration_geometry(native_pd)
 
     if not args.no_atomic_publish:
         if final_dir.exists() and any(final_dir.iterdir()):
@@ -1167,256 +1345,353 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path, progr
         work_dir = final_dir
         _clean_stale_outputs(work_dir)
 
+    scratch_dir = Path(tempfile.mkdtemp(prefix='wma_org_work_'))
+    handed_off = False
     try:
-        with tempfile.TemporaryDirectory(prefix='wma_org_work_') as tmp_scratch:
-            scratch_dir = Path(tmp_scratch)
-            keep = int(args.keep_intermediates)
+        keep = int(args.keep_intermediates)
 
-            # Optional initial pre-transform
-            if pre_tfm_path is not None:
-                if pre_fwd_tx is not None and not has_tensors:
-                    input_pd = wma.transform.apply_transform_to_polydata(input_pd, pre_fwd_tx)
-                else:
-                    pre_in = scratch_dir / 'pre_in'
-                    pre_out = scratch_dir / 'pre_out'
-                    pre_in.mkdir()
-                    with _default_lz4_compression():
-                        wma.io.write_polydata(input_pd, str(pre_in / input_path.name))
-                    del input_pd
-                    _invoke_slicer_hardening(
-                        pre_in, pre_out, pre_tfm_path, slicer_path, workers,
-                        inverse=False, no_xvfb=args.no_xvfb)
-                    input_pd = wma.io.read_polydata(str(pre_out / input_path.name))
+        # Optional initial pre-transform
+        if pre_tfm_path is not None:
+            if pre_fwd_tx is not None and not use_slicer_pipeline:
+                input_pd = wma.transform.apply_transform_to_polydata(input_pd, pre_fwd_tx)
+            else:
+                pre_in = scratch_dir / 'pre_in'
+                pre_out = scratch_dir / 'pre_out'
+                pre_in.mkdir()
+                with _default_lz4_compression():
+                    wma.io.write_polydata(input_pd, str(pre_in / input_path.name))
+                del input_pd
+                _invoke_slicer_hardening(
+                    pre_in, pre_out, pre_tfm_path, slicer_path, workers,
+                    inverse=False, no_xvfb=args.no_xvfb)
+                input_pd = wma.io.read_polydata(str(pre_out / input_path.name))
 
-            # Registration stage
-            _report_stage(progress, 'registration')
+        # Registration stage
+        _report_stage(progress, 'registration')
+        t0 = time.perf_counter()
+        atlas_reg_pd = session.get_reg_atlas()
+        atlas_id = os.path.splitext(reg_atlas_path.name)[0]
+        reg_root = (work_dir / 'TractRegistration') if keep >= 1 else (scratch_dir / 'TractRegistration')
+
+        if args.reg_mode == 'rig':
+            reg_case_dir = reg_root / case_id
+            reg_out_dir = reg_case_dir / 'output_tractography'
+            reg_out_dir.mkdir(parents=True, exist_ok=True)
+            fwd_transform = _run_registration_stage(
+                input_pd, atlas_reg_pd, case_id, atlas_id, 'rigid_affine_fast',
+                args.fiber_length, args.fiber_length_max,
+                reg_case_dir if keep >= 2 else (scratch_dir / 'reg_iters'),
+                save_iter_tfms=(keep >= 2),
+            )
+            del atlas_reg_pd
+            session.release_reg_atlas()
+            timings['registration'] = time.perf_counter() - t0
+
             t0 = time.perf_counter()
-            atlas_reg_pd = session.get_reg_atlas()
-            atlas_id = os.path.splitext(reg_atlas_path.name)[0]
-            reg_root = (work_dir / 'TractRegistration') if keep >= 1 else (scratch_dir / 'TractRegistration')
-
-            if args.reg_mode == 'rig':
-                reg_case_dir = reg_root / case_id
-                reg_out_dir = reg_case_dir / 'output_tractography'
-                reg_out_dir.mkdir(parents=True, exist_ok=True)
-                fwd_transform = _run_registration_stage(
-                    input_pd, atlas_reg_pd, case_id, atlas_id, 'rigid_affine_fast',
-                    args.fiber_length, args.fiber_length_max,
-                    reg_case_dir if keep >= 2 else (scratch_dir / 'reg_iters'),
-                    save_iter_tfms=(keep >= 2),
-                )
-                del atlas_reg_pd
-                session.release_reg_atlas()
-                timings['registration'] = time.perf_counter() - t0
-
-                t0 = time.perf_counter()
-                fwd_matrix = _matrix_from_vtk_transform(fwd_transform)
+            fwd_matrix = _matrix_from_vtk_transform(fwd_transform)
+            if use_native_slice:
+                is_linear_inv = (pre_inv_tx is None or isinstance(pre_inv_tx, numpy.ndarray))
+                total_inv_tx = None
+            else:
                 inv_matrix = numpy.linalg.inv(fwd_matrix)
                 total_inv_tx = wma.transform.compose_ras_transforms([inv_matrix, pre_inv_tx])
-                reg_pd = wma.transform.apply_affine_to_polydata(input_pd, fwd_matrix)
-                del input_pd
-                gc.collect()
-                if keep >= 1 or not tier1_eligible:
-                    wma.io.write_transforms_to_itk_format([fwd_transform], str(reg_out_dir), [case_id])
-                if keep >= 2:
-                    wma.io.write_polydata(reg_pd, str(reg_out_dir / f'{case_id}_reg.vtk'))
-                rig_tfm_path = reg_out_dir / f'itk_txform_{case_id}.tfm'
-                nonrig_tfm_path = None
-                timings['forward_transform'] = time.perf_counter() - t0
+                is_linear_inv = isinstance(total_inv_tx, numpy.ndarray)
+            reg_pd = wma.transform.apply_affine_to_polydata(input_pd, fwd_matrix)
+            del input_pd
+            gc.collect()
+            if keep >= 1 or not tier1_eligible:
+                wma.io.write_transforms_to_itk_format([fwd_transform], str(reg_out_dir), [case_id])
+            if keep >= 2:
+                wma.io.write_polydata(reg_pd, str(reg_out_dir / f'{case_id}_reg.vtk'))
+            rig_tfm_path = reg_out_dir / f'itk_txform_{case_id}.tfm'
+            nonrig_tfm_path = None
+            timings['forward_transform'] = time.perf_counter() - t0
+        else:
+            aff_case_dir = reg_root / case_id
+            aff_out_dir = aff_case_dir / 'output_tractography'
+            aff_out_dir.mkdir(parents=True, exist_ok=True)
+            aff_tx = _run_registration_stage(
+                input_pd, atlas_reg_pd, case_id, atlas_id, 'affine',
+                args.fiber_length, args.fiber_length_max,
+                aff_case_dir if keep >= 2 else (scratch_dir / 'reg_aff_iters'),
+                save_iter_tfms=(keep >= 2),
+            )
+            affine_pd = wma.transform.apply_affine_to_polydata(input_pd, aff_tx)
+            del input_pd
+            if keep >= 1 or not tier1_eligible:
+                wma.io.write_transforms_to_itk_format([aff_tx], str(aff_out_dir), [case_id])
+            rig_tfm_path = aff_out_dir / f'itk_txform_{case_id}.tfm'
+
+            nonrig_id = f'{case_id}_reg'
+            nonrig_case_dir = reg_root / nonrig_id
+            nonrig_out_dir = nonrig_case_dir / 'output_tractography'
+            nonrig_out_dir.mkdir(parents=True, exist_ok=True)
+            nonrig_tx = _run_registration_stage(
+                affine_pd, atlas_reg_pd, nonrig_id, atlas_id, 'nonrigid',
+                args.fiber_length, args.fiber_length_max,
+                nonrig_case_dir if keep >= 2 else (scratch_dir / 'reg_nonrig_iters'),
+                save_iter_tfms=(keep >= 2),
+                nonrigid_analytic_grad=getattr(args, 'nonrigid_analytic_grad', None),
+            )
+            del atlas_reg_pd
+            session.release_reg_atlas()
+            timings['registration'] = time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            if use_native_slice:
+                total_inv_tx = None
+                is_linear_inv = False
             else:
-                aff_case_dir = reg_root / case_id
-                aff_out_dir = aff_case_dir / 'output_tractography'
-                aff_out_dir.mkdir(parents=True, exist_ok=True)
-                aff_tx = _run_registration_stage(
-                    input_pd, atlas_reg_pd, case_id, atlas_id, 'affine',
-                    args.fiber_length, args.fiber_length_max,
-                    aff_case_dir if keep >= 2 else (scratch_dir / 'reg_aff_iters'),
-                    save_iter_tfms=(keep >= 2),
-                )
-                affine_pd = wma.transform.apply_affine_to_polydata(input_pd, aff_tx)
-                del input_pd
-                if keep >= 1 or not tier1_eligible:
-                    wma.io.write_transforms_to_itk_format([aff_tx], str(aff_out_dir), [case_id])
-                rig_tfm_path = aff_out_dir / f'itk_txform_{case_id}.tfm'
-
-                nonrig_id = f'{case_id}_reg'
-                nonrig_case_dir = reg_root / nonrig_id
-                nonrig_out_dir = nonrig_case_dir / 'output_tractography'
-                nonrig_out_dir.mkdir(parents=True, exist_ok=True)
-                nonrig_tx = _run_registration_stage(
-                    affine_pd, atlas_reg_pd, nonrig_id, atlas_id, 'nonrigid',
-                    args.fiber_length, args.fiber_length_max,
-                    nonrig_case_dir if keep >= 2 else (scratch_dir / 'reg_nonrig_iters'),
-                    save_iter_tfms=(keep >= 2),
-                )
-                del atlas_reg_pd
-                session.release_reg_atlas()
-                timings['registration'] = time.perf_counter() - t0
-
-                t0 = time.perf_counter()
                 aff_inv_matrix = numpy.linalg.inv(_matrix_from_vtk_transform(aff_tx))
                 nonrig_inv = vtk.vtkBSplineTransform()
                 nonrig_inv.DeepCopy(nonrig_tx)
                 nonrig_inv.Inverse()
                 total_inv_tx = wma.transform.compose_ras_transforms([nonrig_inv, aff_inv_matrix, pre_inv_tx])
-                reg_pd = wma.transform.apply_transform_to_polydata(affine_pd, nonrig_tx)
-                del affine_pd
-                gc.collect()
-                if keep >= 1 or not tier1_eligible:
-                    wma.io.write_transforms_to_itk_format([nonrig_tx], str(nonrig_out_dir), [nonrig_id])
-                if keep >= 2:
-                    wma.io.write_polydata(reg_pd, str(nonrig_out_dir / f'{nonrig_id}_reg.vtk'))
-                nonrig_tfm_path = nonrig_out_dir / f'itk_txform_{nonrig_id}.tfm'
-                timings['forward_transform'] = time.perf_counter() - t0
+                is_linear_inv = isinstance(total_inv_tx, numpy.ndarray)
+            reg_pd = wma.transform.apply_transform_to_polydata(affine_pd, nonrig_tx)
+            del affine_pd
+            gc.collect()
+            if keep >= 1 or not tier1_eligible:
+                wma.io.write_transforms_to_itk_format([nonrig_tx], str(nonrig_out_dir), [nonrig_id])
+            if keep >= 2:
+                wma.io.write_polydata(reg_pd, str(nonrig_out_dir / f'{nonrig_id}_reg.vtk'))
+            nonrig_tfm_path = nonrig_out_dir / f'itk_txform_{nonrig_id}.tfm'
+            timings['forward_transform'] = time.perf_counter() - t0
 
-            # Classification-stage minimum-length preprocessing (default 40 mm, matching wm_cluster_from_atlas.py)
-            _report_stage(progress, 'clustering')
-            t0 = time.perf_counter()
-            registered_fibers = int(reg_pd.GetNumberOfLines())
+        # Classification-stage minimum-length preprocessing (default 40 mm, matching wm_cluster_from_atlas.py)
+        _report_stage(progress, 'clustering')
+        t0 = time.perf_counter()
+        registered_fibers = int(reg_pd.GetNumberOfLines())
+        kept_orig_indices = None
+        if use_native_slice:
+            if registered_fibers > 0:
+                filtered_reg_pd, raw_kept = wma.filter.preprocess(
+                    reg_pd, args.fiber_length, return_indices=True,
+                    preserve_point_data=True, preserve_cell_data=True, verbose=False)
+                kept_orig_indices = (
+                    numpy.empty(0, dtype=numpy.int64) if isinstance(raw_kept, int)
+                    else numpy.asarray(raw_kept, dtype=numpy.int64)
+                )
+            else:
+                filtered_reg_pd = reg_pd
+                kept_orig_indices = numpy.empty(0, dtype=numpy.int64)
+        else:
             filtered_reg_pd = wma.filter.preprocess(
                 reg_pd, args.fiber_length, return_indices=False,
                 preserve_point_data=True, preserve_cell_data=True, verbose=False)
-            del reg_pd
-            gc.collect()
-            filtered_fibers = int(filtered_reg_pd.GetNumberOfLines())
-            excluded_short_fibers = registered_fibers - filtered_fibers
-            timings['length_filter'] = time.perf_counter() - t0
+        del reg_pd
+        gc.collect()
+        filtered_fibers = int(filtered_reg_pd.GetNumberOfLines())
+        excluded_short_fibers = registered_fibers - filtered_fibers
+        timings['length_filter'] = time.perf_counter() - t0
 
-            # Spectral atlas labeling + in-memory per-cluster split or indexed partition
-            t0 = time.perf_counter()
-            atlas = session.get_spectral_atlas()
-            number_of_clusters = int(atlas.centroids.shape[0])
-            atlas_bilateral = bool(atlas.bilateral)
-            prepared_gpu = session.get_prepared_gpu()
+        # Spectral atlas labeling + in-memory per-cluster split or indexed partition
+        t0 = time.perf_counter()
+        atlas = session.get_spectral_atlas()
+        number_of_clusters = int(atlas.centroids.shape[0])
+        atlas_bilateral = bool(atlas.bilateral)
+        prepared_gpu = session.get_prepared_gpu()
 
-            backend = 'gpu' if wma.gpu.use_gpu() else ('cpu' if wma.gpu.config.cpu_fast_enabled() else None)
-            use_indexed = (
-                tier1_eligible
-                and keep == 0
-                and backend is not None
-                and filtered_fibers > 0
-                and wma.filter._lines_offsets_connectivity(filtered_reg_pd) is not None
-            )
-            queries_15 = None
-            cluster_line_indices = None
-            labeled_pd = None
-            if filtered_fibers > 0:
-                if backend is not None:
-                    queries_15 = wma.gpu.fiber_tensors.polydata_to_numpy(filtered_reg_pd, 15)
-                labeled_pd, cluster_numbers, color, embed = wma.cluster.spectral_atlas_label(
-                    filtered_reg_pd, atlas, number_of_jobs=workers,
-                    queries_15=queries_15, prepared_gpu=prepared_gpu)
-                if use_indexed:
-                    labels_arr = numpy.asarray(cluster_numbers, dtype=numpy.int64)
-                    valid_order = numpy.flatnonzero(labels_arr >= 0)
-                    valid_order = valid_order[numpy.argsort(labels_arr[valid_order], kind='stable')]
-                    boundaries = numpy.searchsorted(
-                        labels_arr[valid_order], numpy.arange(number_of_clusters + 1))
-                    cluster_line_indices = [
-                        valid_order[boundaries[c]:boundaries[c + 1]]
-                        for c in range(number_of_clusters)
-                    ]
-                    del labels_arr, valid_order, boundaries
-                else:
-                    cluster_pds = wma.cluster.mask_all_clusters(
-                        labeled_pd, cluster_numbers, number_of_clusters,
-                        preserve_point_data=True, preserve_cell_data=True, verbose=args.verbose,
-                        number_of_jobs=workers)
-                    if keep >= 2:
-                        init_dir = work_dir / 'FiberClustering' / 'InitialClusters' / case_id
-                        init_dir.mkdir(parents=True, exist_ok=True)
-                        init_fnames = [str(init_dir / name) for name in atlas_cluster_names]
-                        with _default_lz4_compression():
-                            wma.io.write_polydatas_parallel(
-                                cluster_pds, init_fnames, jobs=workers, use_threads=True)
-                    del labeled_pd
-                    labeled_pd = None
-                del cluster_numbers, color, embed
-            else:
-                use_indexed = False
-                empty_pd = _empty_like_schema(filtered_reg_pd)
-                cluster_pds = [_empty_like_schema(empty_pd) for _ in range(number_of_clusters)]
-            del filtered_reg_pd, atlas, prepared_gpu
-            session.release_spectral_atlas()
-            gc.collect()
-            timings['clustering'] = time.perf_counter() - t0
-
-            # Threaded / multi-GPU outlier removal & hemisphere assessment
-            _report_stage(progress, 'outlier_removal')
-            t0 = time.perf_counter()
-            indexed_assembly = None
+        backend = 'gpu' if wma.gpu.use_gpu() else ('cpu' if wma.gpu.config.cpu_fast_enabled() else None)
+        use_indexed = (
+            tier1_eligible
+            and keep == 0
+            and backend is not None
+            and filtered_fibers > 0
+            and wma.filter._lines_offsets_connectivity(filtered_reg_pd) is not None
+            and (not use_native_slice or wma.filter._lines_offsets_connectivity(native_pd) is not None)
+        )
+        queries_15 = None
+        cluster_line_indices = None
+        labeled_pd = None
+        if filtered_fibers > 0:
+            if use_native_slice and not use_indexed:
+                orig_id_vtk = numpy_to_vtk(kept_orig_indices.astype(numpy.int32), deep=True)
+                orig_id_vtk.SetName('__wma_orig_line__')
+                filtered_reg_pd.GetCellData().AddArray(orig_id_vtk)
+            if backend is not None:
+                queries_15 = wma.gpu.fiber_tensors.polydata_to_numpy(filtered_reg_pd, 15)
+            labeled_pd, cluster_numbers, color, embed = wma.cluster.spectral_atlas_label(
+                filtered_reg_pd, atlas, number_of_jobs=workers,
+                queries_15=queries_15, prepared_gpu=prepared_gpu)
             if use_indexed:
-                labeled_geometry = wma.filter._lines_offsets_connectivity(labeled_pd)
-                has_existing_hemi, existing_hemi_labels = read_mask_location_from_vtk(labeled_pd)
-                (kept_by_hemi, assessed_hemi, outlier_removed,
-                 retained_fibers, nonempty_clusters) = _outlier_and_assess_indexed(
-                    cluster_line_indices, queries_15, labeled_geometry,
-                    has_existing_hemi, existing_hemi_labels,
-                    atlas_cluster_paths, atlas_cluster_names, atlas_bilateral,
-                    location_data, args.outlier_sigma, args.outlier_std,
-                    backend, workers, verbose=args.verbose,
-                    ref_cache=session.ref_cache, ref_lock=session.ref_lock)
-                del cluster_line_indices, queries_15, labeled_geometry, existing_hemi_labels
-                gc.collect()
-                timings['outlier_and_hemisphere'] = time.perf_counter() - t0
+                labels_arr = numpy.asarray(cluster_numbers, dtype=numpy.int64)
+                valid_order = numpy.flatnonzero(labels_arr >= 0)
+                valid_order = valid_order[numpy.argsort(labels_arr[valid_order], kind='stable')]
+                boundaries = numpy.searchsorted(
+                    labels_arr[valid_order], numpy.arange(number_of_clusters + 1))
+                cluster_line_indices = [
+                    valid_order[boundaries[c]:boundaries[c + 1]]
+                    for c in range(number_of_clusters)
+                ]
+                del labels_arr, valid_order, boundaries
+            else:
+                cluster_pds = wma.cluster.mask_all_clusters(
+                    labeled_pd, cluster_numbers, number_of_clusters,
+                    preserve_point_data=True, preserve_cell_data=True, verbose=args.verbose,
+                    number_of_jobs=workers)
+                if keep >= 2:
+                    init_dir = work_dir / 'FiberClustering' / 'InitialClusters' / case_id
+                    init_dir.mkdir(parents=True, exist_ok=True)
+                    init_fnames = [str(init_dir / name) for name in atlas_cluster_names]
+                    with _default_lz4_compression():
+                        wma.io.write_polydatas_parallel(
+                            cluster_pds, init_fnames, jobs=workers, use_threads=True)
+                del labeled_pd
+                labeled_pd = None
+            del cluster_numbers, color, embed
+        else:
+            use_indexed = False
+            schema_src = native_pd if use_native_slice else filtered_reg_pd
+            empty_pd = _empty_like_schema(schema_src)
+            cluster_pds = [_empty_like_schema(empty_pd) for _ in range(number_of_clusters)]
+        del filtered_reg_pd, atlas, prepared_gpu
+        session.release_spectral_atlas()
+        gc.collect()
+        timings['clustering'] = time.perf_counter() - t0
 
-                # Single-pass vectorized affine or VTK nonrigid hardening + direct tract assembly
-                t0 = time.perf_counter()
-                hardening_backend = (
-                    'pure_python_affine' if isinstance(total_inv_tx, numpy.ndarray)
-                    else 'pure_python_vtk_nonrigid'
+        # Threaded / multi-GPU outlier removal & hemisphere assessment
+        _report_stage(progress, 'outlier_removal')
+        t0 = time.perf_counter()
+        indexed_assembly = None
+        indexed_holder = None
+        if use_indexed:
+            labeled_geometry = wma.filter._lines_offsets_connectivity(labeled_pd)
+            has_existing_hemi, existing_hemi_labels = read_mask_location_from_vtk(labeled_pd)
+            (kept_by_hemi, assessed_hemi, outlier_removed,
+             retained_fibers, nonempty_clusters) = _outlier_and_assess_indexed(
+                cluster_line_indices, queries_15, labeled_geometry,
+                has_existing_hemi, existing_hemi_labels,
+                atlas_cluster_paths, atlas_cluster_names, atlas_bilateral,
+                location_data, args.outlier_sigma, args.outlier_std,
+                backend, workers, verbose=args.verbose,
+                ref_cache=session.ref_cache, ref_lock=session.ref_lock)
+            del cluster_line_indices, queries_15, labeled_geometry, existing_hemi_labels
+            gc.collect()
+            timings['outlier_and_hemisphere'] = time.perf_counter() - t0
+
+            # Native-space zero-copy slice setup or legacy round-trip hardening
+            t0 = time.perf_counter()
+            hardening_backend = 'pure_python_affine' if is_linear_inv else 'pure_python_vtk_nonrigid'
+            if use_native_slice:
+                _, cluster_cell_specs, _ = wma.filter._extract_polydata_schema_and_arrays(
+                    labeled_pd, preserve_point_data=False, preserve_cell_data=True)
+                # Keep labeled_pd alive via indexed_holder so cluster_cell_specs NumPy views stay valid
+                native_geometry = wma.filter._lines_offsets_connectivity(native_pd)
+                point_specs, cell_specs, tensor_names = wma.filter._extract_polydata_schema_and_arrays(
+                    native_pd, preserve_point_data=True, preserve_cell_data=True)
+                active_attrs = wma.filter._extract_active_attribute_names(native_pd)
+                indexed_holder = (native_pd, labeled_pd)
+                del labeled_pd
+                indexed_assembly = (
+                    kept_by_hemi, assessed_hemi, native_geometry,
+                    point_specs, cell_specs, tensor_names,
+                    kept_orig_indices, cluster_cell_specs, active_attrs,
                 )
+            else:
                 hardened_pd = wma.transform.apply_transform_to_polydata(labeled_pd, total_inv_tx)
                 del labeled_pd
                 gc.collect()
                 hardened_geometry = wma.filter._lines_offsets_connectivity(hardened_pd)
                 point_specs, cell_specs, tensor_names = wma.filter._extract_polydata_schema_and_arrays(
                     hardened_pd, preserve_point_data=True, preserve_cell_data=True)
+                indexed_holder = hardened_pd
                 indexed_assembly = (
                     kept_by_hemi, assessed_hemi, hardened_geometry,
                     point_specs, cell_specs, tensor_names,
+                    None, (), None,
                 )
-                timings['hardening_and_separation'] = time.perf_counter() - t0
-            else:
-                del queries_15
-                cleaned_pds, log_rows, outlier_removed, retained_fibers, nonempty_clusters = _outlier_and_assess_clusters(
-                    cluster_pds, atlas_cluster_paths, atlas_bilateral,
-                    location_data, args.outlier_sigma, args.outlier_std,
-                    backend, workers, verbose=args.verbose,
-                    ref_cache=session.ref_cache, ref_lock=session.ref_lock)
-                del cluster_pds
-                gc.collect()
+            timings['hardening_and_separation'] = time.perf_counter() - t0
+        else:
+            del queries_15
+            cleaned_pds, log_rows, outlier_removed, retained_fibers, nonempty_clusters = _outlier_and_assess_clusters(
+                cluster_pds, atlas_cluster_paths, atlas_bilateral,
+                location_data, args.outlier_sigma, args.outlier_std,
+                backend, workers, verbose=args.verbose,
+                ref_cache=session.ref_cache, ref_lock=session.ref_lock)
+            del cluster_pds
+            gc.collect()
 
-                if keep >= 2:
-                    outrem_dir = work_dir / 'FiberClustering' / 'OutlierRemovedClusters' / f'{case_id}_outlier_removed'
-                    outrem_dir.mkdir(parents=True, exist_ok=True)
-                    with _default_lz4_compression():
-                        wma.io.write_polydatas_parallel(
-                            cleaned_pds, [str(outrem_dir / name) for name in atlas_cluster_names],
-                            jobs=workers, use_threads=True)
-                    with (outrem_dir / 'cluster_log.txt').open('w') as lf:
-                        lf.write('cluster\t input_fibers\t output_fibers\t number_removed\t percentage_removed\t '
-                                 'mean_distance_before\t mean_distance_after\t mean_probability_before\t mean_probability_after\n')
-                        for row in log_rows:
-                            lf.write(row + '\n')
-                    (outrem_dir / 'cluster_location_by_hemisphere.log').write_text(
-                        '<wm_assess_cluster_location_by_hemisphere.py> Done!!!')
-                timings['outlier_and_hemisphere'] = time.perf_counter() - t0
+            orig_ids_per_cluster = None
+            if use_native_slice:
+                orig_ids_per_cluster = []
+                for p in cleaned_pds:
+                    id_arr = p.GetCellData().GetArray('__wma_orig_line__')
+                    if id_arr is not None:
+                        orig_ids_per_cluster.append(vtk_to_numpy(id_arr).astype(numpy.int64).copy())
+                        p.GetCellData().RemoveArray('__wma_orig_line__')
+                    else:
+                        orig_ids_per_cluster.append(numpy.empty(0, dtype=numpy.int64))
 
-                # Tiered hardening + hemisphere separation
-                t0 = time.perf_counter()
-                separated_map = {
-                    'tracts_left_hemisphere': {},
-                    'tracts_right_hemisphere': {},
-                    'tracts_commissural': {},
-                }
+            if keep >= 2:
+                outrem_dir = work_dir / 'FiberClustering' / 'OutlierRemovedClusters' / f'{case_id}_outlier_removed'
+                outrem_dir.mkdir(parents=True, exist_ok=True)
+                with _default_lz4_compression():
+                    wma.io.write_polydatas_parallel(
+                        cleaned_pds, [str(outrem_dir / name) for name in atlas_cluster_names],
+                        jobs=workers, use_threads=True)
+                with (outrem_dir / 'cluster_log.txt').open('w') as lf:
+                    lf.write('cluster\t input_fibers\t output_fibers\t number_removed\t percentage_removed\t '
+                             'mean_distance_before\t mean_distance_after\t mean_probability_before\t mean_probability_after\n')
+                    for row in log_rows:
+                        lf.write(row + '\n')
+                (outrem_dir / 'cluster_location_by_hemisphere.log').write_text(
+                    '<wm_assess_cluster_location_by_hemisphere.py> Done!!!')
+            timings['outlier_and_hemisphere'] = time.perf_counter() - t0
 
-                if tier1_eligible:
-                    hardening_backend = (
-                        'pure_python_affine' if isinstance(total_inv_tx, numpy.ndarray)
-                        else 'pure_python_vtk_nonrigid'
-                    )
-                    hardened_for_save = [None] * number_of_clusters if keep >= 2 else None
+            # Tiered hardening / native-space slicing + hemisphere separation
+            t0 = time.perf_counter()
+            separated_map = {
+                'tracts_left_hemisphere': {},
+                'tracts_right_hemisphere': {},
+                'tracts_commissural': {},
+            }
+
+            if tier1_eligible:
+                hardening_backend = 'pure_python_affine' if is_linear_inv else 'pure_python_vtk_nonrigid'
+                hardened_for_save = [None] * number_of_clusters if keep >= 2 else None
+
+                if use_native_slice and wma.filter._lines_offsets_connectivity(native_pd) is not None:
+                    native_geom = wma.filter._lines_offsets_connectivity(native_pd)
+                    nat_pt_specs, nat_cell_specs, nat_tensors = wma.filter._extract_polydata_schema_and_arrays(
+                        native_pd, preserve_point_data=True, preserve_cell_data=True)
+                    nat_active = wma.filter._extract_active_attribute_names(native_pd)
+                    nat_has_hemi = any(
+                        nm in ('HemisphereLocation', 'HemisphereLocataion') for nm, _ in nat_pt_specs)
+
+                    def _slice_native_subset(orig_sub, clean_cells, sub_idx, hemi_sub):
+                        extra_pts = [] if nat_has_hemi else [('HemisphereLocation', hemi_sub, numpy.float32)]
+                        idx_cells = [(cn, cf, sub_idx, cd) for cn, cf, cd in clean_cells]
+                        sub_pd = wma.filter._build_polydata_from_indexed_lines(
+                            native_geom, orig_sub,
+                            point_specs=nat_pt_specs, cell_specs=nat_cell_specs,
+                            tensor_names=nat_tensors, extra_per_line_point_arrays=extra_pts,
+                            indexed_cell_specs=idx_cells, active_attrs=nat_active)
+                        _add_ras_space_field(sub_pd)
+                        return sub_pd
+
+                    def _harden_and_split_one(c_idx):
+                        name = atlas_cluster_names[c_idx]
+                        pd_clean = cleaned_pds[c_idx]
+                        cleaned_pds[c_idx] = None
+                        orig_ids = orig_ids_per_cluster[c_idx]
+                        with SmallPages():
+                            found, labels = read_mask_location_from_vtk(pd_clean)
+                            if not found or (labels == 0).sum() > 1:
+                                raise RuntimeError(f"Hemisphere labels missing or incomplete for {name}")
+                            _, clean_cells, _ = wma.filter._extract_polydata_schema_and_arrays(
+                                pd_clean, preserve_point_data=False, preserve_cell_data=True)
+                            if hardened_for_save is not None:
+                                all_sub = numpy.arange(len(orig_ids), dtype=numpy.int64)
+                                hardened_for_save[c_idx] = _slice_native_subset(
+                                    orig_ids, clean_cells, all_sub, labels)
+                            for loc, folder in ((1, 'tracts_left_hemisphere'),
+                                                (2, 'tracts_right_hemisphere'),
+                                                (3, 'tracts_commissural')):
+                                loc_sub = numpy.flatnonzero(labels == loc)
+                                separated_map[folder][name] = _slice_native_subset(
+                                    orig_ids[loc_sub], clean_cells, loc_sub, labels[loc_sub])
+                else:
                     _tx_local = threading.local()
 
                     def _thread_inv_tx():
@@ -1445,196 +1720,233 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path, progr
                         if hardened_for_save is not None:
                             hardened_for_save[c_idx] = pd_h
 
-                    if workers > 1:
-                        with ThreadPoolExecutor(max_workers=workers) as pool:
-                            list(pool.map(_harden_and_split_one, range(number_of_clusters)))
-                    else:
-                        for idx in range(number_of_clusters):
-                            _harden_and_split_one(idx)
-
-                    del cleaned_pds
-                    gc.collect()
-
-                    if keep >= 2 and hardened_for_save is not None:
-                        tfm_dir = work_dir / 'FiberClustering' / 'TransformedClusters' / case_id
-                        tfm_dir.mkdir(parents=True, exist_ok=True)
-                        with _default_lz4_compression():
-                            wma.io.write_polydatas_parallel(
-                                hardened_for_save, [str(tfm_dir / name) for name in atlas_cluster_names],
-                                jobs=workers, use_threads=True)
-                        (tfm_dir / 'transform_complete.log').write_text(
-                            f'Transforms completed for {number_of_clusters} files.\n')
-                        del hardened_for_save
-
-                    if keep >= 1:
-                        sep_dir = work_dir / 'FiberClustering' / 'SeparatedClusters'
-                        with _default_lz4_compression():
-                            for folder in ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural'):
-                                (sep_dir / folder).mkdir(parents=True, exist_ok=True)
-                                wma.io.write_polydatas_parallel(
-                                    [separated_map[folder][name] for name in atlas_cluster_names],
-                                    [str(sep_dir / folder / name) for name in atlas_cluster_names],
-                                    jobs=workers, use_threads=True)
-                        (sep_dir / 'hemisphere_separation_complete.log').write_text(
-                            f'Hemisphere separation completed for {number_of_clusters} clusters.\n')
+                if workers > 1:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        list(pool.map(_harden_and_split_one, range(number_of_clusters)))
                 else:
-                    outrem_work = (work_dir / 'FiberClustering' / 'OutlierRemovedClusters' / f'{case_id}_outlier_removed') \
-                        if keep >= 2 else (scratch_dir / 'OutlierRemovedWork')
-                    if keep < 2:
-                        outrem_work.mkdir(parents=True, exist_ok=True)
-                        with _default_lz4_compression():
-                            wma.io.write_polydatas_parallel(
-                                cleaned_pds, [str(outrem_work / name) for name in atlas_cluster_names],
-                                jobs=workers, use_threads=True)
-                    del cleaned_pds
-                    gc.collect()
+                    for idx in range(number_of_clusters):
+                        _harden_and_split_one(idx)
 
-                    tfm_dir = (work_dir / 'FiberClustering' / 'TransformedClusters' / case_id) \
-                        if keep >= 2 else (scratch_dir / 'TransformedClusters')
-                    sep_final_dir = (work_dir / 'FiberClustering' / 'SeparatedClusters') \
-                        if keep >= 1 else (scratch_dir / 'SeparatedClusters')
-                    rig_target_dir = (scratch_dir / 'TransformedClustersPre') if args.transform else tfm_dir
-                    rig_split_dir = None if args.transform else sep_final_dir
+                del cleaned_pds
+                gc.collect()
+
+                if keep >= 2 and hardened_for_save is not None:
+                    tfm_dir = work_dir / 'FiberClustering' / 'TransformedClusters' / case_id
                     tfm_dir.mkdir(parents=True, exist_ok=True)
-                    rig_target_dir.mkdir(parents=True, exist_ok=True)
-                    sep_final_dir.mkdir(parents=True, exist_ok=True)
+                    with _default_lz4_compression():
+                        wma.io.write_polydatas_parallel(
+                            hardened_for_save, [str(tfm_dir / name) for name in atlas_cluster_names],
+                            jobs=workers, use_threads=True)
+                    (tfm_dir / 'transform_complete.log').write_text(
+                        f'Transforms completed for {number_of_clusters} files.\n')
+                    del hardened_for_save
 
-                    if args.reg_mode == 'nonrig':
-                        tmp_nonrig = scratch_dir / 'tmp_nonrig'
-                        tmp_nonrig.mkdir(parents=True, exist_ok=True)
-                        _invoke_slicer_hardening(
-                            outrem_work, tmp_nonrig, nonrig_tfm_path, slicer_path, workers,
-                            inverse=True, no_xvfb=args.no_xvfb)
-                        hardening_backend = _invoke_slicer_hardening(
-                            tmp_nonrig, rig_target_dir, rig_tfm_path, slicer_path, workers,
-                            inverse=True, split_output_dir=rig_split_dir, no_xvfb=args.no_xvfb)
-                    else:
-                        hardening_backend = _invoke_slicer_hardening(
-                            outrem_work, rig_target_dir, rig_tfm_path, slicer_path, workers,
-                            inverse=True, split_output_dir=rig_split_dir, no_xvfb=args.no_xvfb)
-
-                    if args.transform:
-                        hardening_backend = _invoke_slicer_hardening(
-                            rig_target_dir, tfm_dir, pre_tfm_path, slicer_path, workers,
-                            inverse=True, split_output_dir=sep_final_dir, no_xvfb=args.no_xvfb)
-
-                    if keep >= 1:
-                        (sep_final_dir / 'hemisphere_separation_complete.log').write_text(
-                            f'Hemisphere separation completed for {number_of_clusters} clusters.\n')
-
-                    for folder in ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural'):
-                        for name in atlas_cluster_names:
-                            separated_map[folder][name] = wma.io.read_polydata(str(sep_final_dir / folder / name))
-
-                timings['hardening_and_separation'] = time.perf_counter() - t0
-
-            # Parallel anatomical tract assembly
-            _report_stage(progress, 'output')
-            t0 = time.perf_counter()
-            tracts_dir = work_dir / 'AnatomicalTracts'
-            tracts_dir.mkdir(parents=True, exist_ok=True)
-
-            if indexed_assembly is not None:
-                (kept_by_hemi, assessed_hemi, hardened_geometry,
-                 point_specs, cell_specs, tensor_names) = indexed_assembly
-
-                def _run_tract(task):
-                    out_name, folder, members = task
-                    member_lines = [kept_by_hemi[folder][m] for m in members]
-                    nonempty_lines = [arr for arr in member_lines if len(arr) > 0]
-                    all_lines = numpy.concatenate(nonempty_lines) if nonempty_lines else numpy.empty(0, dtype=numpy.int64)
-                    cluster_idx_per_line = (
-                        numpy.concatenate([
-                            numpy.full(len(arr), m_idx, dtype=numpy.int32)
-                            for m_idx, arr in enumerate(member_lines) if len(arr) > 0
-                        ])
-                        if all_lines.size else numpy.empty(0, dtype=numpy.int32)
-                    )
-                    extra_arrays = []
-                    if assessed_hemi is not None:
-                        hemi_vals = (assessed_hemi[all_lines]
-                                     if all_lines.size else numpy.empty(0, dtype=numpy.float32))
-                        extra_arrays.append(('HemisphereLocation', hemi_vals, numpy.float32))
-                    extra_arrays.append(('cluster_idx', cluster_idx_per_line, numpy.int32))
-                    n_lines, n_pts = _assemble_single_tract(
-                        None, tracts_dir / out_name,
-                        indexed_source=(
-                            hardened_geometry, all_lines, point_specs,
-                            cell_specs, tensor_names, extra_arrays,
-                        ),
-                    )
-                    return out_name, n_lines, n_pts
+                if keep >= 1:
+                    sep_dir = work_dir / 'FiberClustering' / 'SeparatedClusters'
+                    with _default_lz4_compression():
+                        for folder in ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural'):
+                            (sep_dir / folder).mkdir(parents=True, exist_ok=True)
+                            wma.io.write_polydatas_parallel(
+                                [separated_map[folder][name] for name in atlas_cluster_names],
+                                [str(sep_dir / folder / name) for name in atlas_cluster_names],
+                                jobs=workers, use_threads=True)
+                    (sep_dir / 'hemisphere_separation_complete.log').write_text(
+                        f'Hemisphere separation completed for {number_of_clusters} clusters.\n')
             else:
-                def _run_tract(task):
-                    out_name, folder, members = task
-                    member_pds = [separated_map[folder][m] for m in members]
-                    n_lines, n_pts = _assemble_single_tract(member_pds, tracts_dir / out_name)
-                    return out_name, n_lines, n_pts
+                outrem_work = (work_dir / 'FiberClustering' / 'OutlierRemovedClusters' / f'{case_id}_outlier_removed') \
+                    if keep >= 2 else (scratch_dir / 'OutlierRemovedWork')
+                if keep < 2:
+                    outrem_work.mkdir(parents=True, exist_ok=True)
+                    with _default_lz4_compression():
+                        wma.io.write_polydatas_parallel(
+                            cleaned_pds, [str(outrem_work / name) for name in atlas_cluster_names],
+                            jobs=workers, use_threads=True)
+                del cleaned_pds
+                gc.collect()
 
-            if workers > 1:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    tract_results = list(pool.map(_run_tract, tract_tasks))
-            else:
-                tract_results = [_run_tract(t) for t in tract_tasks]
+                tfm_dir = (work_dir / 'FiberClustering' / 'TransformedClusters' / case_id) \
+                    if keep >= 2 else (scratch_dir / 'TransformedClusters')
+                sep_final_dir = (work_dir / 'FiberClustering' / 'SeparatedClusters') \
+                    if keep >= 1 else (scratch_dir / 'SeparatedClusters')
+                rig_target_dir = (scratch_dir / 'TransformedClustersPre') if args.transform else tfm_dir
+                rig_split_dir = None if args.transform else sep_final_dir
+                tfm_dir.mkdir(parents=True, exist_ok=True)
+                rig_target_dir.mkdir(parents=True, exist_ok=True)
+                sep_final_dir.mkdir(parents=True, exist_ok=True)
 
-            if indexed_assembly is not None:
-                del indexed_assembly, hardened_pd, hardened_geometry, kept_by_hemi, assessed_hemi
-            else:
-                del separated_map
-            gc.collect()
+                if args.reg_mode == 'nonrig':
+                    tmp_nonrig = scratch_dir / 'tmp_nonrig'
+                    tmp_nonrig.mkdir(parents=True, exist_ok=True)
+                    _invoke_slicer_hardening(
+                        outrem_work, tmp_nonrig, nonrig_tfm_path, slicer_path, workers,
+                        inverse=True, no_xvfb=args.no_xvfb)
+                    hardening_backend = _invoke_slicer_hardening(
+                        tmp_nonrig, rig_target_dir, rig_tfm_path, slicer_path, workers,
+                        inverse=True, split_output_dir=rig_split_dir, no_xvfb=args.no_xvfb)
+                else:
+                    hardening_backend = _invoke_slicer_hardening(
+                        outrem_work, rig_target_dir, rig_tfm_path, slicer_path, workers,
+                        inverse=True, split_output_dir=rig_split_dir, no_xvfb=args.no_xvfb)
 
-            if any(not (tracts_dir / out_name).is_file() for out_name, _, _ in tract_results):
-                raise RuntimeError('Anatomical tract outputs are incomplete.')
-            (tracts_dir / 'anatomical_tracts_complete.log').write_text(
-                f'Anatomical tract appending completed for {len(tract_results)} files.\n')
-            timings['tract_assembly'] = time.perf_counter() - t0
-            timings['total'] = time.perf_counter() - t_start
+                if args.transform:
+                    hardening_backend = _invoke_slicer_hardening(
+                        rig_target_dir, tfm_dir, pre_tfm_path, slicer_path, workers,
+                        inverse=True, split_output_dir=sep_final_dir, no_xvfb=args.no_xvfb)
 
-            qc_summary = {
-                'case_id': case_id,
-                'input_file': str(input_path),
-                'atlas_dir': str(atlas_base),
-                'atlas_family': resolved_atlas.family,
-                'reg_mode': args.reg_mode,
-                'fiber_length_mm': float(args.fiber_length),
-                'fiber_length_max_mm': float(args.fiber_length_max),
-                'hardening_backend': hardening_backend,
-                'has_tensor_arrays': bool(has_tensors),
-                'gpu_used': bool(wma.gpu.use_gpu()),
-                'gpu_float32': bool(wma.gpu.float32_enabled()),
-                'input_fibers': input_fibers,
-                'registered_fibers': registered_fibers,
-                'filtered_fibers': filtered_fibers,
-                'excluded_short_fibers': excluded_short_fibers,
-                'total_clusters': number_of_clusters,
-                'nonempty_clusters': nonempty_clusters,
-                'outlier_removed_fibers': outlier_removed,
-                'retained_clustered_fibers': retained_fibers,
-                'anatomical_tracts_expected': len(tract_tasks),
-                'anatomical_tracts_written': len(tract_results),
-                'tracts': {
-                    name: {'fibers': n_lines, 'points': n_pts}
-                    for name, n_lines, n_pts in tract_results
-                },
-                'stage_timings_s': {k: round(v, 6) for k, v in timings.items()},
-            }
-            (work_dir / 'qc_summary.json').write_text(
-                json.dumps(qc_summary, indent=2) + '\n', encoding='utf-8')
+                if keep >= 1:
+                    (sep_final_dir / 'hemisphere_separation_complete.log').write_text(
+                        f'Hemisphere separation completed for {number_of_clusters} clusters.\n')
 
-        if not args.no_atomic_publish:
-            if final_dir.exists() and not any(final_dir.iterdir()):
-                final_dir.rmdir()
-            os.replace(str(work_dir), str(final_dir))
+                for folder in ('tracts_left_hemisphere', 'tracts_right_hemisphere', 'tracts_commissural'):
+                    for name in atlas_cluster_names:
+                        separated_map[folder][name] = wma.io.read_polydata(str(sep_final_dir / folder / name))
+
+            timings['hardening_and_separation'] = time.perf_counter() - t0
+            native_pd = None
+
+        # Report output stage on the calling thread before optional background handoff
+        _report_stage(progress, 'output')
+        gpu_used_flag = bool(wma.gpu.use_gpu())
+        gpu_f32_flag = bool(wma.gpu.float32_enabled())
+        compute_elapsed_before_output = time.perf_counter() - t_start
+
+        def _finalize_output(abort_only=False):
+            nonlocal indexed_assembly, indexed_holder, native_pd
+            try:
+                if abort_only:
+                    if not args.no_atomic_publish and work_dir.exists():
+                        shutil.rmtree(work_dir, ignore_errors=True)
+                    return None
+                t_out = time.perf_counter()
+                tracts_dir = work_dir / 'AnatomicalTracts'
+                tracts_dir.mkdir(parents=True, exist_ok=True)
+
+                if indexed_assembly is not None:
+                    (kept_by_hemi, assessed_hemi, src_geometry,
+                     point_specs, cell_specs, tensor_names,
+                     orig_map, cluster_cells, active_attrs) = indexed_assembly
+
+                    def _run_tract(task):
+                        out_name, folder, members = task
+                        member_lines = [kept_by_hemi[folder][m] for m in members]
+                        nonempty_lines = [arr for arr in member_lines if len(arr) > 0]
+                        all_lines = numpy.concatenate(nonempty_lines) if nonempty_lines else numpy.empty(0, dtype=numpy.int64)
+                        cluster_idx_per_line = (
+                            numpy.concatenate([
+                                numpy.full(len(arr), m_idx, dtype=numpy.int32)
+                                for m_idx, arr in enumerate(member_lines) if len(arr) > 0
+                            ])
+                            if all_lines.size else numpy.empty(0, dtype=numpy.int32)
+                        )
+                        extra_arrays = []
+                        if assessed_hemi is not None:
+                            hemi_vals = (assessed_hemi[all_lines]
+                                         if all_lines.size else numpy.empty(0, dtype=numpy.float32))
+                            extra_arrays.append(('HemisphereLocation', hemi_vals, numpy.float32))
+                        extra_arrays.append(('cluster_idx', cluster_idx_per_line, numpy.int32))
+                        slice_lines = orig_map[all_lines] if orig_map is not None else all_lines
+                        idx_cells = [(cn, cf, all_lines, cd) for cn, cf, cd in cluster_cells]
+                        n_lines, n_pts = _assemble_single_tract(
+                            None, tracts_dir / out_name,
+                            indexed_source=(
+                                src_geometry, slice_lines, point_specs,
+                                cell_specs, tensor_names, extra_arrays,
+                                idx_cells, active_attrs,
+                            ),
+                        )
+                        return out_name, n_lines, n_pts
+                else:
+                    def _run_tract(task):
+                        out_name, folder, members = task
+                        member_pds = [separated_map[folder][m] for m in members]
+                        n_lines, n_pts = _assemble_single_tract(member_pds, tracts_dir / out_name)
+                        return out_name, n_lines, n_pts
+
+                if workers > 1:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        tract_results = list(pool.map(_run_tract, tract_tasks))
+                else:
+                    tract_results = [_run_tract(t) for t in tract_tasks]
+
+                indexed_assembly = None
+                indexed_holder = None
+                native_pd = None
+                gc.collect()
+
+                if any(not (tracts_dir / out_name).is_file() for out_name, _, _ in tract_results):
+                    raise RuntimeError('Anatomical tract outputs are incomplete.')
+                (tracts_dir / 'anatomical_tracts_complete.log').write_text(
+                    f'Anatomical tract appending completed for {len(tract_results)} files.\n')
+                out_elapsed = time.perf_counter() - t_out
+                timings['tract_assembly'] = out_elapsed
+                timings['total'] = (
+                    compute_elapsed_before_output + out_elapsed
+                    if preloaded is None
+                    else timings.get('load_input', 0.0) + compute_elapsed_before_output + out_elapsed
+                )
+
+                qc_summary = {
+                    'case_id': case_id,
+                    'input_file': str(input_path),
+                    'atlas_dir': str(atlas_base),
+                    'atlas_family': resolved_atlas.family,
+                    'reg_mode': args.reg_mode,
+                    'fiber_length_mm': float(args.fiber_length),
+                    'fiber_length_max_mm': float(args.fiber_length_max),
+                    'hardening_backend': hardening_backend,
+                    'has_tensor_arrays': bool(has_tensors),
+                    'gpu_used': gpu_used_flag,
+                    'gpu_float32': gpu_f32_flag,
+                    'input_fibers': input_fibers,
+                    'registered_fibers': registered_fibers,
+                    'filtered_fibers': filtered_fibers,
+                    'excluded_short_fibers': excluded_short_fibers,
+                    'total_clusters': number_of_clusters,
+                    'nonempty_clusters': nonempty_clusters,
+                    'outlier_removed_fibers': outlier_removed,
+                    'retained_clustered_fibers': retained_fibers,
+                    'anatomical_tracts_expected': len(tract_tasks),
+                    'anatomical_tracts_written': len(tract_results),
+                    'tracts': {
+                        name: {'fibers': n_lines, 'points': n_pts}
+                        for name, n_lines, n_pts in tract_results
+                    },
+                    'stage_timings_s': {k: round(v, 6) for k, v in timings.items()},
+                }
+                (work_dir / 'qc_summary.json').write_text(
+                    json.dumps(qc_summary, indent=2) + '\n', encoding='utf-8')
+
+                if not args.no_atomic_publish:
+                    if final_dir.exists() and not any(final_dir.iterdir()):
+                        final_dir.rmdir()
+                    os.replace(str(work_dir), str(final_dir))
+                return final_dir, qc_summary
+            except BaseException:
+                if not args.no_atomic_publish and work_dir.exists():
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                raise
+            finally:
+                shutil.rmtree(scratch_dir, ignore_errors=True)
+                if staging_key is not None:
+                    with _ACTIVE_STAGING_LOCK:
+                        _ACTIVE_STAGING.discard(staging_key)
+
+        handed_off = True
+        if defer_finalize:
+            return _finalize_output
+        return _finalize_output()
     except BaseException:
-        if not args.no_atomic_publish and work_dir.exists():
-            shutil.rmtree(work_dir, ignore_errors=True)
+        if not handed_off:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+            if not args.no_atomic_publish and work_dir.exists():
+                shutil.rmtree(work_dir, ignore_errors=True)
+            if staging_key is not None:
+                with _ACTIVE_STAGING_LOCK:
+                    _ACTIVE_STAGING.discard(staging_key)
         raise
-    finally:
-        if staging_key is not None:
-            with _ACTIVE_STAGING_LOCK:
-                _ACTIVE_STAGING.discard(staging_key)
 
-    return final_dir, qc_summary
+
+_ORIG_RUN_SUBJECT = _run_subject
 
 
 def _batch_summary(atlas_dir, atlas_family, reg_mode, total, succeeded, failed, skipped,
@@ -1654,16 +1966,14 @@ def _batch_summary(atlas_dir, atlas_family, reg_mode, total, succeeded, failed, 
 
 
 def _run_batch_loop(input_paths, output_root, run_one, *, atlas_dir, atlas_family, reg_mode,
-                    continue_on_error, skip_existing):
+                    continue_on_error, skip_existing, async_run_one=None):
     """Run ``run_one(case_id, path) -> (output_dir, qc_summary, result)`` per subject.
 
-    Shared by ``ORGParcellationPipeline.run_batch`` and the ``wma org`` batch CLI.
-    Writes ``batch_qc_summary.json`` (also before re-raising when
-    ``continue_on_error`` is false) and returns
-    ``(summary, summary_path, results, errors, failed)``. A ``BaseException`` that
-    is not an ``Exception`` (a stop request, ``KeyboardInterrupt``) is never
-    absorbed: the subject is recorded as ``interrupted``, the summary is written
-    with the subjects so far, and the exception goes on.
+    When ``async_run_one(case_id, path, preloaded) -> finalize_fn`` is given and
+    more than one subject is queued, runs a 3-stage pipeline overlapping next-subject
+    input prefetching (Stage 1), calling-thread registration/clustering/outlier compute
+    (Stage 2), and previous-subject tract compression & atomic publish (Stage 3), while
+    keeping all ``progress`` callbacks on the calling thread and ``records`` in input order.
     """
     output_root.mkdir(parents=True, exist_ok=True)
     batch_start = time.perf_counter()
@@ -1674,63 +1984,217 @@ def _run_batch_loop(input_paths, output_root, run_one, *, atlas_dir, atlas_famil
     failed = 0
     skipped = 0
 
-    for idx, (case_id, subj_path) in enumerate(input_paths, start=1):
-        subj_start = time.perf_counter()
-        try:
-            if skip_existing:
-                qc = _completed_subject_qc(output_root, case_id, atlas_family, reg_mode)
-                if qc is not None:
-                    skipped += 1
-                    records.append(_skipped_record(idx, case_id, subj_path, output_root, qc))
-                    continue
-            out_dir, qc, res = run_one(case_id, subj_path)
-            succeeded += 1
-            results.append(res)
-            records.append({
-                'index': idx,
-                'case_id': case_id,
-                'input_file': str(subj_path),
-                'output_dir': str(out_dir),
-                'status': 'ok',
-                'total_seconds': round(time.perf_counter() - subj_start, 6),
-                'retained_clustered_fibers': qc['retained_clustered_fibers'],
-                'stage_timings_s': qc['stage_timings_s'],
-            })
-        except Exception as exc:
-            failed += 1
-            err_msg = f'{type(exc).__name__}: {exc}'
-            errors[case_id] = err_msg
-            records.append({
-                'index': idx,
-                'case_id': case_id,
-                'input_file': str(subj_path),
-                'status': 'failed',
-                'total_seconds': round(time.perf_counter() - subj_start, 6),
-                'error': err_msg,
-            })
-            if not continue_on_error:
-                _write_batch_summary(output_root, _batch_summary(
-                    atlas_dir, atlas_family, reg_mode,
-                    len(input_paths), succeeded, failed, skipped, batch_start, records))
-                raise
-        except BaseException as exc:
-            records.append({
-                'index': idx,
-                'case_id': case_id,
-                'input_file': str(subj_path),
-                'status': 'interrupted',
-                'total_seconds': round(time.perf_counter() - subj_start, 6),
-                'error': f'{type(exc).__name__}: {exc}',
-            })
+    use_async = (
+        async_run_one is not None
+        and _async_batch_enabled()
+        and len(input_paths) > 1
+    )
+
+    if not use_async:
+        for idx, (case_id, subj_path) in enumerate(input_paths, start=1):
+            subj_start = time.perf_counter()
             try:
-                _write_batch_summary(output_root, _batch_summary(
-                    atlas_dir, atlas_family, reg_mode,
-                    len(input_paths), succeeded, failed, skipped, batch_start, records))
-            except Exception as write_exc:  # the stop request must go on, not this error
-                print(f'[wma] could not write batch_qc_summary.json: {write_exc}',
-                      file=sys.stderr)
-            raise
+                if skip_existing:
+                    qc = _completed_subject_qc(output_root, case_id, atlas_family, reg_mode)
+                    if qc is not None:
+                        skipped += 1
+                        records.append(_skipped_record(idx, case_id, subj_path, output_root, qc))
+                        continue
+                out_dir, qc, res = run_one(case_id, subj_path)
+                succeeded += 1
+                results.append(res)
+                records.append({
+                    'index': idx,
+                    'case_id': case_id,
+                    'input_file': str(subj_path),
+                    'output_dir': str(out_dir),
+                    'status': 'ok',
+                    'total_seconds': round(time.perf_counter() - subj_start, 6),
+                    'retained_clustered_fibers': qc['retained_clustered_fibers'],
+                    'stage_timings_s': qc['stage_timings_s'],
+                })
+            except Exception as exc:
+                failed += 1
+                err_msg = f'{type(exc).__name__}: {exc}'
+                errors[case_id] = err_msg
+                records.append({
+                    'index': idx,
+                    'case_id': case_id,
+                    'input_file': str(subj_path),
+                    'status': 'failed',
+                    'total_seconds': round(time.perf_counter() - subj_start, 6),
+                    'error': err_msg,
+                })
+                if not continue_on_error:
+                    _write_batch_summary(output_root, _batch_summary(
+                        atlas_dir, atlas_family, reg_mode,
+                        len(input_paths), succeeded, failed, skipped, batch_start, records))
+                    raise
+            except BaseException as exc:
+                records.append({
+                    'index': idx,
+                    'case_id': case_id,
+                    'input_file': str(subj_path),
+                    'status': 'interrupted',
+                    'total_seconds': round(time.perf_counter() - subj_start, 6),
+                    'error': f'{type(exc).__name__}: {exc}',
+                })
+                try:
+                    _write_batch_summary(output_root, _batch_summary(
+                        atlas_dir, atlas_family, reg_mode,
+                        len(input_paths), succeeded, failed, skipped, batch_start, records))
+                except Exception as write_exc:  # the stop request must go on, not this error
+                    print(f'[wma] could not write batch_qc_summary.json: {write_exc}',
+                          file=sys.stderr)
+                raise
+            finally:
+                gc.collect()
+    else:
+        reader_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='wma-org-prefetch')
+        writer_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='wma-org-publish')
+        prefetched_pos = None
+        prefetch_future = None
+        pending_write = None
+
+        def _needs_read(pos):
+            if not skip_existing:
+                return True
+            cid_cand, _ = input_paths[pos]
+            try:
+                return _completed_subject_qc(output_root, cid_cand, atlas_family, reg_mode) is None
+            except Exception:
+                return False
+
+        def _schedule_next_prefetch(start_pos):
+            nonlocal prefetched_pos, prefetch_future
+            if prefetch_future is not None:
+                return
+            for cand_pos in range(start_pos, len(input_paths)):
+                if _needs_read(cand_pos):
+                    prefetched_pos = cand_pos
+                    prefetch_future = reader_pool.submit(
+                        _prefetch_input_polydata, input_paths[cand_pos][1])
+                    return
+
+        def _drain_pending_write():
+            nonlocal pending_write, succeeded, failed
+            if pending_write is None:
+                return
+            p_idx, p_cid, p_path, p_start, w_fut = pending_write
+            pending_write = None
+            try:
+                out_dir, qc, res = w_fut.result()
+                succeeded += 1
+                results.append(res)
+                records.append({
+                    'index': p_idx,
+                    'case_id': p_cid,
+                    'input_file': str(p_path),
+                    'output_dir': str(out_dir),
+                    'status': 'ok',
+                    'total_seconds': round(time.perf_counter() - p_start, 6),
+                    'retained_clustered_fibers': qc['retained_clustered_fibers'],
+                    'stage_timings_s': qc['stage_timings_s'],
+                })
+            except Exception as w_exc:
+                failed += 1
+                err_msg = f'{type(w_exc).__name__}: {w_exc}'
+                errors[p_cid] = err_msg
+                records.append({
+                    'index': p_idx,
+                    'case_id': p_cid,
+                    'input_file': str(p_path),
+                    'status': 'failed',
+                    'total_seconds': round(time.perf_counter() - p_start, 6),
+                    'error': err_msg,
+                })
+                if not continue_on_error:
+                    _write_batch_summary(output_root, _batch_summary(
+                        atlas_dir, atlas_family, reg_mode,
+                        len(input_paths), succeeded, failed, skipped, batch_start, records))
+                    raise
+
+        try:
+            _schedule_next_prefetch(0)
+            for pos, (case_id, subj_path) in enumerate(input_paths):
+                idx = pos + 1
+                subj_start = time.perf_counter()
+                try:
+                    if skip_existing:
+                        qc = _completed_subject_qc(output_root, case_id, atlas_family, reg_mode)
+                        if qc is not None:
+                            _drain_pending_write()
+                            skipped += 1
+                            records.append(_skipped_record(idx, case_id, subj_path, output_root, qc))
+                            continue
+
+                    preloaded = None
+                    if prefetched_pos == pos and prefetch_future is not None:
+                        preloaded = prefetch_future.result()
+                        prefetched_pos = None
+                        prefetch_future = None
+                    _schedule_next_prefetch(pos + 1)
+
+                    finalize_fn = async_run_one(case_id, subj_path, preloaded)
+                    preloaded = None
+                except Exception as exc:
+                    _drain_pending_write()
+                    failed += 1
+                    err_msg = f'{type(exc).__name__}: {exc}'
+                    errors[case_id] = err_msg
+                    records.append({
+                        'index': idx,
+                        'case_id': case_id,
+                        'input_file': str(subj_path),
+                        'status': 'failed',
+                        'total_seconds': round(time.perf_counter() - subj_start, 6),
+                        'error': err_msg,
+                    })
+                    if not continue_on_error:
+                        _write_batch_summary(output_root, _batch_summary(
+                            atlas_dir, atlas_family, reg_mode,
+                            len(input_paths), succeeded, failed, skipped, batch_start, records))
+                        raise
+                    continue
+                except BaseException as exc:
+                    try:
+                        _drain_pending_write()
+                    except Exception:
+                        pass
+                    records.append({
+                        'index': idx,
+                        'case_id': case_id,
+                        'input_file': str(subj_path),
+                        'status': 'interrupted',
+                        'total_seconds': round(time.perf_counter() - subj_start, 6),
+                        'error': f'{type(exc).__name__}: {exc}',
+                    })
+                    try:
+                        _write_batch_summary(output_root, _batch_summary(
+                            atlas_dir, atlas_family, reg_mode,
+                            len(input_paths), succeeded, failed, skipped, batch_start, records))
+                    except Exception as write_exc:
+                        print(f'[wma] could not write batch_qc_summary.json: {write_exc}',
+                              file=sys.stderr)
+                    raise
+
+                # Drain previous subject's Stage-3 write before submitting this subject's Stage-3 write
+                try:
+                    _drain_pending_write()
+                except BaseException:
+                    finalize_fn(abort_only=True)
+                    raise
+                pending_write = (idx, case_id, subj_path, subj_start, writer_pool.submit(finalize_fn))
+
+            _drain_pending_write()
         finally:
+            if pending_write is not None:
+                try:
+                    pending_write[4].result()
+                except BaseException:
+                    pass
+            reader_pool.shutdown(wait=True)
+            writer_pool.shutdown(wait=True)
             gc.collect()
 
     batch_summary = _batch_summary(atlas_dir, atlas_family, reg_mode,
@@ -1806,6 +2270,7 @@ class ORGConfig:
     gpu_float32: Optional[bool] = None
     gpu_devices: Optional[Union[str, Sequence[int]]] = None
     gpu_strict: Optional[bool] = None
+    nonrigid_analytic_grad: Optional[bool] = None
     verbose: bool = False
 
     def __post_init__(self):
@@ -1823,6 +2288,8 @@ class ORGConfig:
         self.fiber_length_max = float(self.fiber_length_max)
         self.outlier_std = float(self.outlier_std)
         self.outlier_sigma = float(self.outlier_sigma)
+        if self.nonrigid_analytic_grad is not None:
+            self.nonrigid_analytic_grad = bool(self.nonrigid_analytic_grad)
 
     def _to_namespace(self, output_dir=None, transform=None, continue_on_error=False):
         return types.SimpleNamespace(
@@ -1838,6 +2305,7 @@ class ORGConfig:
             no_xvfb=bool(self.no_xvfb),
             outlier_std=self.outlier_std,
             outlier_sigma=self.outlier_sigma,
+            nonrigid_analytic_grad=self.nonrigid_analytic_grad,
             verbose=bool(self.verbose),
             output=str(output_dir) if output_dir is not None else None,
             transform=str(transform) if transform is not None else None,
@@ -1966,6 +2434,7 @@ class ORGParcellationPipeline:
         gpu_float32: Optional[bool] = None,
         gpu_devices: Optional[Union[str, Sequence[int]]] = None,
         gpu_strict: Optional[bool] = None,
+        nonrigid_analytic_grad: Optional[bool] = None,
         verbose: bool = False,
     ) -> None:
         if config is not None:
@@ -1990,6 +2459,7 @@ class ORGParcellationPipeline:
                 gpu_float32=gpu_float32,
                 gpu_devices=gpu_devices,
                 gpu_strict=gpu_strict,
+                nonrigid_analytic_grad=nonrigid_analytic_grad,
                 verbose=verbose,
             )
         self._workers = _effective_workers(self.config.jobs)
@@ -2039,6 +2509,7 @@ class ORGParcellationPipeline:
         fiber_length_max: Optional[float] = None,
         outlier_std: Optional[float] = None,
         outlier_sigma: Optional[float] = None,
+        nonrigid_analytic_grad: Optional[bool] = None,
     ) -> SubjectResult:
         """Run parcellation on a single subject tractogram (``.vtp`` or ``.vtk``).
 
@@ -2059,7 +2530,8 @@ class ORGParcellationPipeline:
         cfg, workers = self._run_config(dict(
             jobs=jobs, verbose=verbose, keep_intermediates=keep_intermediates,
             reg_mode=reg_mode, fiber_length=fiber_length, fiber_length_max=fiber_length_max,
-            outlier_std=outlier_std, outlier_sigma=outlier_sigma))
+            outlier_std=outlier_std, outlier_sigma=outlier_sigma,
+            nonrigid_analytic_grad=nonrigid_analytic_grad))
         input_path = Path(input_file).resolve()
         if not input_path.is_file():
             raise FileNotFoundError(f'Input tractography file does not exist: {input_path}')
@@ -2101,6 +2573,7 @@ class ORGParcellationPipeline:
         fiber_length_max: Optional[float] = None,
         outlier_std: Optional[float] = None,
         outlier_sigma: Optional[float] = None,
+        nonrigid_analytic_grad: Optional[bool] = None,
     ) -> BatchResult:
         """Run parcellation across multiple subjects while reusing resident atlas state.
 
@@ -2117,8 +2590,9 @@ class ORGParcellationPipeline:
         overrides = dict(
             jobs=jobs, verbose=verbose, keep_intermediates=keep_intermediates,
             reg_mode=reg_mode, fiber_length=fiber_length, fiber_length_max=fiber_length_max,
-            outlier_std=outlier_std, outlier_sigma=outlier_sigma)
-        cfg, _ = self._run_config(overrides)  # checks the overrides before any subject runs
+            outlier_std=outlier_std, outlier_sigma=outlier_sigma,
+            nonrigid_analytic_grad=nonrigid_analytic_grad)
+        cfg, workers = self._run_config(overrides)  # checks the overrides before any subject runs
         input_paths = _normalize_batch_inputs(inputs)
         output_root = Path(output_dir).resolve()
 
@@ -2131,11 +2605,47 @@ class ORGParcellationPipeline:
                            progress=subject_progress, **overrides)
             return res.output_dir, res.qc_summary, res
 
+        def async_run_one(case_id, subj_path, preloaded):
+            self._ensure_open()
+            in_path = Path(subj_path).resolve()
+            if not in_path.is_file():
+                raise FileNotFoundError(f'Input tractography file does not exist: {in_path}')
+            resolved_cid = _validate_case_id(str(case_id), output_root)
+            subject_progress = None
+            if progress is not None:
+                def subject_progress(stage):
+                    progress(resolved_cid, stage)
+            ns = cfg._to_namespace(output_dir=output_root, transform=transform)
+            with _scoped_sdk_gpu_config(cfg):
+                finalize_subject = _run_subject(
+                    resolved_cid, in_path, ns, self._session, workers, self._slicer_path,
+                    progress=subject_progress, preloaded=preloaded, defer_finalize=True,
+                )
+
+            def _complete(abort_only=False):
+                if abort_only:
+                    return finalize_subject(abort_only=True)
+                final_dir, qc = finalize_subject()
+                tracts_dir = final_dir / 'AnatomicalTracts'
+                tract_paths = {name: tracts_dir / name for name in qc.get('tracts', {})}
+                res = SubjectResult(
+                    case_id=resolved_cid,
+                    input_path=in_path,
+                    output_dir=final_dir,
+                    qc_summary=qc,
+                    tracts_dir=tracts_dir,
+                    tract_paths=tract_paths,
+                )
+                return final_dir, qc, res
+
+            return _complete
+
         batch_summary, summary_path, results, errors, _ = _run_batch_loop(
             input_paths, output_root, run_one,
             atlas_dir=self._session.atlas_base, atlas_family=self._session.resolved_atlas.family,
             reg_mode=cfg.reg_mode, continue_on_error=continue_on_error,
-            skip_existing=skip_existing)
+            skip_existing=skip_existing,
+            async_run_one=(async_run_one if _run_subject is _ORIG_RUN_SUBJECT else None))
         return BatchResult(
             output_root=output_root,
             summary=batch_summary,
@@ -2207,11 +2717,26 @@ def _run_pipeline_with_status(args):
             final_dir, qc = _run_subject(case_id, subj_path, args, session, workers, slicer_path)
             return final_dir, qc, None
 
+        def async_run_one(case_id, subj_path, preloaded):
+            finalize_subject = _run_subject(
+                case_id, subj_path, args, session, workers, slicer_path,
+                preloaded=preloaded, defer_finalize=True,
+            )
+
+            def _complete(abort_only=False):
+                if abort_only:
+                    return finalize_subject(abort_only=True)
+                final_dir, qc = finalize_subject()
+                return final_dir, qc, None
+
+            return _complete
+
         _, _, _, _, failed = _run_batch_loop(
             input_paths, output_root, run_one,
             atlas_dir=session.atlas_base, atlas_family=session.resolved_atlas.family,
             reg_mode=args.reg_mode, continue_on_error=args.continue_on_error,
-            skip_existing=getattr(args, 'skip_existing', False))
+            skip_existing=getattr(args, 'skip_existing', False),
+            async_run_one=(async_run_one if _run_subject is _ORIG_RUN_SUBJECT else None))
         return output_root, failed
 
 

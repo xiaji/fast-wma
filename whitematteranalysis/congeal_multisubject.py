@@ -608,7 +608,7 @@ def _congeal_multisubject_gpu_process_worker(task):
             *args_tuple, use_gpu=True, device=worker_dev)
 
 
-def congeal_multisubject_inner_loop(mean, subject, initial_transform, mode, sigma, subject_idx, iteration_count, output_directory, step_size, maxfun, render, grid_resolution, use_gpu=None, device=None):
+def congeal_multisubject_inner_loop(mean, subject, initial_transform, mode, sigma, subject_idx, iteration_count, output_directory, step_size, maxfun, render, grid_resolution, use_gpu=None, device=None, nonrigid_analytic_grad=None):
 
     """This is the code executed by each subprocess that launches the
 
@@ -635,6 +635,8 @@ def congeal_multisubject_inner_loop(mean, subject, initial_transform, mode, sigm
         register.initialize_nonrigid_grid()
         register.process_id_string = _subject_process_id(
             mode, subject_idx, iteration_count, sigma, grid_resolution)
+        if nonrigid_analytic_grad is not None:
+            register.analytic_grad = bool(nonrigid_analytic_grad)
 
     else:
         print("ERROR: Unknown registration mode")

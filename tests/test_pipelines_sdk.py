@@ -570,6 +570,78 @@ class PipelinesSDKTests(unittest.TestCase):
             finally:
                 gpu_cfg.float32 = orig_f32
 
+    def test_nonrigid_analytic_grad_cli_and_sdk_precedence(self):
+        from whitematteranalysis.pipelines import org as org_mod
+
+        parser = org_mod._build_arg_parser()
+        base_argv = ['-i', 'in.vtp', '-o', 'out', '-a', 'atlas', '-r', 'nonrig']
+        self.assertIsNone(parser.parse_args(base_argv).nonrigid_analytic_grad)
+        self.assertIs(
+            parser.parse_args(base_argv + ['--nonrigid-analytic-grad']).nonrigid_analytic_grad,
+            True,
+        )
+        self.assertIs(
+            parser.parse_args(base_argv + ['--no-nonrigid-analytic-grad']).nonrigid_analytic_grad,
+            False,
+        )
+
+        with tempfile.TemporaryDirectory(prefix='wma_sdk_nonrig_an_') as tmp:
+            root = Path(tmp)
+            atlas_dir = root / 'atlas'
+            _build_synthetic_org_atlas(atlas_dir)
+            subj_path = root / 'sub-nr.vtp'
+            _write_synthetic_subject(subj_path, seed_offset=5)
+
+            seen_flags = []
+            orig_compute = wma.register_two_subjects_nonrigid_bsplines.RegisterTractographyNonrigid.compute
+
+            def _spy_compute(reg_self):
+                seen_flags.append(reg_self._use_analytic_grad())
+                reg_self.maxfun = min(reg_self.maxfun, 6)
+                return orig_compute(reg_self)
+
+            fast_nonrig = {
+                'grid_resolution': [3],
+                'initial_step': [2],
+                'final_step': [1],
+                'sigma': [5],
+                'iterations': [1],
+                'mean_brain_size': [50],
+                'subject_brain_size': [30],
+                'maxfun': [15],
+                'points_per_fiber': 3,
+            }
+            fast_rig = {
+                'rigid_scale': [True],
+                'sigma': [20],
+                'iterations': [1],
+                'maxfun': [18],
+                'mean_brain_size': [50],
+                'subject_brain_size': [30],
+                'initial_step': [5],
+                'final_step': [2],
+                'points_per_fiber': 5,
+            }
+            with patch.dict(org_mod._PRESETS, {'affine': fast_rig, 'nonrigid': fast_nonrig}), \
+                    patch.object(
+                        wma.register_two_subjects_nonrigid_bsplines.RegisterTractographyNonrigid,
+                        'compute',
+                        autospec=True,
+                        side_effect=_spy_compute,
+                    ):
+                with ORGParcellationPipeline(atlas_dir, reg_mode='nonrig', gpu=False, jobs=1) as pipe:
+                    self.assertIsNone(pipe.config.nonrigid_analytic_grad)
+                    with patch.dict(os.environ, {'WMA_NONRIGID_ANALYTIC_GRAD': '0'}, clear=False):
+                        pipe.run(subj_path, root / 'out_default')
+                    with patch.dict(os.environ, {'WMA_NONRIGID_ANALYTIC_GRAD': '0'}, clear=False):
+                        pipe.run(subj_path, root / 'out_true', nonrigid_analytic_grad=True)
+                    with patch.dict(os.environ, {'WMA_NONRIGID_ANALYTIC_GRAD': '1'}, clear=False):
+                        pipe.run(subj_path, root / 'out_env')
+                    with patch.dict(os.environ, {'WMA_NONRIGID_ANALYTIC_GRAD': '1'}, clear=False):
+                        pipe.run(subj_path, root / 'out_override_false', nonrigid_analytic_grad=False)
+
+            self.assertEqual(seen_flags, [False, True, True, False])
+
 
 if __name__ == '__main__':
     unittest.main()
