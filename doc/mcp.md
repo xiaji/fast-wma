@@ -263,9 +263,11 @@ are checked against the allowed roots and fixed at submit time.
     with tensors and active vectors or normals fails with both engines: pure Python
     does not map the vectors, and Slicer does not rotate the tensors.
     `wma_inspect_tractogram` reports tensors with `has_tensor_data`.
-    `wma_parcellate_subject` still runs files with tensor data (with the server's
-    Slicer): it hardens its outputs back to subject space, where the input tensors
-    are right.
+    `wma_parcellate_subject` and `wma_parcellate_batch` run files with tensor,
+    active vector/normal, or `SPACE=LPS` data without needing 3D Slicer: native-space
+    zero-copy slicing preserves subject-space coordinates and tensors directly (the
+    server's `--slicer` is only used when explicitly configured or for a pre-transform
+    that pure Python cannot read).
   - The submit reply and the result give the chosen `engine`.
 - `drop_tensors=True` (`--drop-tensors`) removes the tensor data (active tensors
   and 9-component arrays) from each file before hardening, so the outputs, and
@@ -374,8 +376,8 @@ are checked against the allowed roots and fixed at submit time.
   `--max-cached-pipelines`, default 1), so the atlas and GPU tensors load once.
   Subject and batch jobs share it. The other settings (`reg_mode`, `jobs`,
   `fiber_length`, `fiber_length_max`, `outlier_std`, `outlier_sigma`,
-  `keep_intermediates`, `verbose`) apply to one run only, so a change of them
-  reuses the cached pipeline. A run with another `outlier_sigma` than the last
+  `keep_intermediates`, `nonrigid_analytic_grad`, `verbose`) apply to one run only,
+  so a change of them reuses the cached pipeline. A run with another `outlier_sigma` than the last
   reloads the outlier reference data of the atlas clusters. A pipeline whose run ran out of memory is closed,
   not kept. This also applies to a batch subject that `continue_on_error` skipped
   past.
@@ -383,7 +385,9 @@ are checked against the allowed roots and fixed at submit time.
 - The job table (`--max-jobs`, default 100 records) is kept across restarts in a
   JSON file: `--job-store`, by default `$XDG_STATE_HOME/wma/mcp-jobs.json` or
   `~/.local/state/wma/mcp-jobs.json`. The server writes it (mode 600, atomic
-  replace) when a job is submitted, starts, changes stage and ends. It keeps the
+  replace outside the job-table lock, with identical-payload deduplication and
+  0.25 s throttling across intermediate batch stages) when a job is submitted,
+  starts, changes stage and ends. It keeps the
   last 200 log lines of each job.
   - After a restart, finished jobs come back as they ended, with the same
     `job_id`. A job that was queued or running when the server stopped comes back
