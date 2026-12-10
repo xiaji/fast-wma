@@ -14,6 +14,7 @@ except ImportError:
     torch = None
 
 _PREFILTER_MATRIX_CACHE = {}
+_DENSE_WT_MAX_ELEMENTS = 8_388_608
 
 
 def transform_fiber_array_numpy(fibers, displacement):
@@ -195,6 +196,55 @@ def _apply_separable_3d(matrix_1d, grid_4d):
     return torch.einsum('ia,ajkp->ijkp', matrix_1d, y_filtered)
 
 
+def _apply_separable_3d_numpy(matrix_1d, grid_4d):
+    """NumPy equivalent of _apply_separable_3d for CPU environments without torch."""
+    x_filtered = numpy.einsum('kc,zycp->zykp', matrix_1d, grid_4d)
+    y_filtered = numpy.einsum('jb,zbkp->zjkp', matrix_1d, x_filtered)
+    return numpy.einsum('ia,ajkp->ijkp', matrix_1d, y_filtered)
+
+
+def _build_sparse_wt_csr_numpy(indices, weights, invalid, resolution, dtype=numpy.float64):
+    """Precompute the static (R^3, N_pts) CSR transpose B-spline interpolation matrix W^T."""
+    from scipy import sparse as sp_sparse
+
+    R = int(resolution)
+    n_nodes = R ** 3
+    n_pts = int(indices.shape[0])
+    if n_pts == 0:
+        return sp_sparse.csr_matrix((n_nodes, 0), dtype=dtype)
+    valid_pts = numpy.flatnonzero(~numpy.asarray(invalid, dtype=bool))
+    if valid_pts.size == 0:
+        return sp_sparse.csr_matrix((n_nodes, n_pts), dtype=dtype)
+
+    ix = numpy.asarray(indices[valid_pts, 0, :], dtype=numpy.int64)
+    iy = numpy.asarray(indices[valid_pts, 1, :], dtype=numpy.int64)
+    iz = numpy.asarray(indices[valid_pts, 2, :], dtype=numpy.int64)
+    wx = numpy.asarray(weights[valid_pts, 0, :], dtype=numpy.float64)
+    wy = numpy.asarray(weights[valid_pts, 1, :], dtype=numpy.float64)
+    wz = numpy.asarray(weights[valid_pts, 2, :], dtype=numpy.float64)
+
+    rows = ((iz[:, :, None, None] * R + iy[:, None, :, None]) * R
+            + ix[:, None, None, :]).reshape(-1)
+    vals = (wz[:, :, None, None] * wy[:, None, :, None]
+            * wx[:, None, None, :]).reshape(-1)
+    nz = vals != 0.0
+    if not numpy.any(nz):
+        return sp_sparse.csr_matrix((n_nodes, n_pts), dtype=dtype)
+    cols = numpy.repeat(valid_pts, 64)[nz]
+    return sp_sparse.coo_matrix(
+        (vals[nz].astype(dtype, copy=False), (rows[nz], cols)),
+        shape=(n_nodes, n_pts),
+        dtype=dtype,
+    ).tocsr()
+
+
+def _squared_point_distances_numpy(F, q):
+    dx = F[None, :, :, 0] - q[:, None, :, 0]
+    dy = F[None, :, :, 1] - q[:, None, :, 1]
+    dz = F[None, :, :, 2] - q[:, None, :, 2]
+    return dx * dx + dy * dy + dz * dz
+
+
 class _CoefficientGrid:
     """Reuse VTK's grid and coefficient filter for one optimization."""
     def __init__(self, resolution):
@@ -225,8 +275,41 @@ class _CoefficientGrid:
 
 
 class NonrigidObjective:
-    """Fixed geometry and GPU inputs owned by one nonrigid optimization."""
-    def __init__(self, fixed, moving, resolution, device=None, gpu_float32=None):
+    """Fixed geometry and GPU/CPU inputs owned by one nonrigid optimization."""
+    def __init__(self, fixed, moving, resolution, device=None, gpu_float32=None,
+                 dense_wt_max_elements=None):
+        self.resolution = int(resolution)
+        self.shape = moving.shape
+        self.moving = moving
+        self._dense_wt_limit = (
+            _DENSE_WT_MAX_ELEMENTS if dense_wt_max_elements is None
+            else int(dense_wt_max_elements)
+        )
+        coordinates, indices, weights, invalid = _sampling_geometry(moving, self.resolution)
+
+        if torch is None:
+            self._use_torch = False
+            self.device = None
+            self._dtype = numpy.float64
+            self._use_triton = False
+            self.fixed = numpy.ascontiguousarray(
+                numpy.transpose(fixed, (1, 2, 0)), dtype=numpy.float64)
+            self.points = coordinates
+            self.indices = indices
+            self.weights = weights
+            self.invalid = invalid
+            self._prefilter_matrix = _bspline_1d_prefilter_matrix(self.resolution).copy()
+            self.coefficients = None
+            self._host_coefficients = None
+            self._coefficients_gpu = None
+            self._F_flat = None
+            self._F_rev_flat = None
+            self.workspace = None
+            self._W_t_csr = None
+            self._W_csr = None
+            return
+
+        self._use_torch = True
         _memory.disable_tf32()
         self.device = (device if hasattr(device, 'type')
                        else (torch.device(device) if device is not None else get_device()))
@@ -234,13 +317,9 @@ class NonrigidObjective:
             self.device.type == 'mps' or float32_enabled(gpu_float32)
         ) else torch.float64
         self.fixed = registration._prepare_fixed(fixed, self.device, self._dtype)
-        self.resolution = int(resolution)
-        self.shape = moving.shape
-        self.moving = moving
         self._use_triton = (registration_kernel.triton is not None
                             and self.device.type == 'cuda')
 
-        coordinates, indices, weights, invalid = _sampling_geometry(moving, self.resolution)
         self.points = torch.as_tensor(coordinates, dtype=self._dtype, device=self.device)
         self.indices = torch.as_tensor(indices, dtype=torch.int32, device=self.device)
         self.weights = torch.as_tensor(weights, dtype=self._dtype, device=self.device)
@@ -263,8 +342,114 @@ class NonrigidObjective:
 
         self._F_flat = None
         self._F_rev_flat = None
+        self._wt_ready = False
+        self._W_t_dense = None
+        self._W_t_sparse = None
+        self._mps_sparse_chunks = None
         self.workspace = (registration._ObjectiveWorkspace(self.fixed, moving.shape[1])
                           if self.fixed.device.type in ('cuda', 'mps') else None)
+
+    def _ensure_numpy_sparse(self):
+        if self._W_t_csr is None:
+            self._W_t_csr = _build_sparse_wt_csr_numpy(
+                self.indices, self.weights, self.invalid, self.resolution, dtype=numpy.float64)
+            self._W_csr = self._W_t_csr.T.tocsr()
+
+    def _ensure_wt_operator(self):
+        if self._wt_ready:
+            return
+        n_pts = int(self.points.shape[0])
+        R = self.resolution
+        n_nodes = R ** 3
+        if n_pts == 0:
+            self._wt_ready = True
+            return
+
+        valid_pts = torch.nonzero(~self.invalid, as_tuple=False).squeeze(1)
+        if n_nodes * n_pts <= self._dense_wt_limit:
+            wt_dense = torch.zeros((n_nodes, n_pts), dtype=self._dtype, device=self.device)
+            for start in range(0, int(valid_pts.numel()), 8192):
+                pts_c = valid_pts[start:start + 8192]
+                ix_c = self.indices[pts_c, 0, :].to(torch.int64)
+                iy_c = self.indices[pts_c, 1, :].to(torch.int64)
+                iz_c = self.indices[pts_c, 2, :].to(torch.int64)
+                wx_c = self.weights[pts_c, 0, :]
+                wy_c = self.weights[pts_c, 1, :]
+                wz_c = self.weights[pts_c, 2, :]
+                flat_node = ((iz_c[:, :, None, None] * R + iy_c[:, None, :, None]) * R
+                             + ix_c[:, None, None, :]).reshape(-1)
+                w_val = (wz_c[:, :, None, None] * wy_c[:, None, :, None]
+                         * wx_c[:, None, None, :]).reshape(-1)
+                pt_col = pts_c[:, None].expand(-1, 64).reshape(-1)
+                wt_dense.view(-1).index_add_(0, flat_node * n_pts + pt_col, w_val)
+            self._W_t_dense = wt_dense
+        elif self.device.type in ('cpu', 'cuda'):
+            row_chunks = []
+            col_chunks = []
+            val_chunks = []
+            for start in range(0, int(valid_pts.numel()), 8192):
+                pts_c = valid_pts[start:start + 8192]
+                ix_c = self.indices[pts_c, 0, :].to(torch.int64)
+                iy_c = self.indices[pts_c, 1, :].to(torch.int64)
+                iz_c = self.indices[pts_c, 2, :].to(torch.int64)
+                wx_c = self.weights[pts_c, 0, :]
+                wy_c = self.weights[pts_c, 1, :]
+                wz_c = self.weights[pts_c, 2, :]
+                flat_node = ((iz_c[:, :, None, None] * R + iy_c[:, None, :, None]) * R
+                             + ix_c[:, None, None, :]).reshape(-1)
+                w_val = (wz_c[:, :, None, None] * wy_c[:, None, :, None]
+                         * wx_c[:, None, None, :]).reshape(-1)
+                pt_col = pts_c[:, None].expand(-1, 64).reshape(-1)
+                nz = w_val != 0
+                if bool(nz.any()):
+                    row_chunks.append(flat_node[nz])
+                    col_chunks.append(pt_col[nz])
+                    val_chunks.append(w_val[nz])
+            if row_chunks:
+                idx_2d = torch.stack([torch.cat(row_chunks), torch.cat(col_chunks)], dim=0)
+                vals_1d = torch.cat(val_chunks)
+            else:
+                idx_2d = torch.zeros((2, 0), dtype=torch.int64, device=self.device)
+                vals_1d = torch.zeros((0,), dtype=self._dtype, device=self.device)
+            self._W_t_sparse = torch.sparse_coo_tensor(
+                idx_2d, vals_1d, size=(n_nodes, n_pts),
+                dtype=self._dtype, device=self.device,
+            ).coalesce()
+        else:
+            chunks = []
+            for start in range(0, int(valid_pts.numel()), 8192):
+                pts_c = valid_pts[start:start + 8192]
+                ix_c = self.indices[pts_c, 0, :].to(torch.int64)
+                iy_c = self.indices[pts_c, 1, :].to(torch.int64)
+                iz_c = self.indices[pts_c, 2, :].to(torch.int64)
+                wx_c = self.weights[pts_c, 0, :]
+                wy_c = self.weights[pts_c, 1, :]
+                wz_c = self.weights[pts_c, 2, :]
+                flat_node = ((iz_c[:, :, None, None] * R + iy_c[:, None, :, None]) * R
+                             + ix_c[:, None, None, :]).reshape(-1)
+                w_val = (wz_c[:, :, None, None] * wy_c[:, None, :, None]
+                         * wx_c[:, None, None, :]).reshape(-1)
+                pt_col = pts_c[:, None].expand(-1, 64).reshape(-1)
+                nz = w_val != 0
+                if bool(nz.any()):
+                    chunks.append((flat_node[nz], pt_col[nz], w_val[nz]))
+            self._mps_sparse_chunks = chunks
+        self._wt_ready = True
+
+    def _apply_wt_backward(self, g_pts):
+        self._ensure_wt_operator()
+        n_nodes = self.resolution ** 3
+        if self.points.shape[0] == 0:
+            return torch.zeros((n_nodes, 3), dtype=self._dtype, device=self.device)
+        g_clean = torch.where(self.invalid[:, None], torch.zeros_like(g_pts), g_pts)
+        if self._W_t_dense is not None:
+            return torch.matmul(self._W_t_dense, g_clean)
+        if self._W_t_sparse is not None:
+            return torch.sparse.mm(self._W_t_sparse, g_clean)
+        dC = torch.zeros((n_nodes, 3), dtype=self._dtype, device=self.device)
+        for flat_node, pt_col, w_val in (self._mps_sparse_chunks or ()):
+            dC.index_add_(0, flat_node, w_val[:, None] * g_clean[pt_col])
+        return dC
 
     def _compute_coefficients_tensor(self, displacement, allow_vtk_strict=True):
         if allow_vtk_strict and strict_enabled() and self._dtype == torch.float64 and self._use_triton:
@@ -284,6 +469,11 @@ class NonrigidObjective:
         if n_pts == 0:
             return self.output.reshape(self.shape[1], self.shape[2], 3)
         R = self.resolution
+        if (R ** 3) * n_pts <= self._dense_wt_limit:
+            self._ensure_wt_operator()
+            delta = torch.matmul(self._W_t_dense.t(), coeffs_flat)
+            torch.add(self.points, delta, out=self.output)
+            return self.output.reshape(self.shape[1], self.shape[2], 3)
         ix = self.indices[:, 0, :].to(torch.int64)
         iy = self.indices[:, 1, :].to(torch.int64)
         iz = self.indices[:, 2, :].to(torch.int64)
@@ -301,7 +491,26 @@ class NonrigidObjective:
         torch.add(self.points, delta, out=self.output)
         return self.output.reshape(self.shape[1], self.shape[2], 3)
 
+    def _transform_numpy_separable(self, displacement):
+        self._ensure_numpy_sparse()
+        R = self.resolution
+        n_moving = self.shape[1]
+        n_points_per_fiber = self.shape[2]
+        if self.points.shape[0] == 0:
+            return numpy.empty((n_moving, n_points_per_fiber, 3), dtype=numpy.float64)
+        disp_grid = numpy.ascontiguousarray(
+            displacement, dtype=numpy.float64,
+        ).reshape(R, R, R, 3)
+        coeffs = _apply_separable_3d_numpy(self._prefilter_matrix, disp_grid).reshape(R ** 3, 3)
+        moved_pts = self.points + self._W_csr.dot(coeffs)
+        return moved_pts.reshape(n_moving, n_points_per_fiber, 3)
+
     def transform(self, displacement):
+        if not self._use_torch:
+            if strict_enabled():
+                moved = transform_fiber_array_numpy(self.moving, displacement)
+                return numpy.ascontiguousarray(numpy.transpose(moved, (1, 2, 0)), dtype=numpy.float64)
+            return self._transform_numpy_separable(displacement)
         if strict_enabled() and not self._use_triton and self.device.type != 'mps':
             moved = transform_fiber_array_numpy(self.moving, displacement)
             return registration._prepare_fixed(moved, self.device, self._dtype)
@@ -318,8 +527,59 @@ class NonrigidObjective:
             return self.output.reshape(self.shape[1], self.shape[2], 3)
         return self._transform_torch(coeffs)
 
+    def _value_and_gradient_numpy(self, displacement, sigma):
+        R = self.resolution
+        n_moving = self.shape[1]
+        n_points_per_fiber = self.shape[2]
+        n_fixed = self.fixed.shape[0]
+        if n_moving == 0 or n_fixed == 0:
+            return 0.0, numpy.zeros(R ** 3 * 3, dtype=numpy.float64)
+
+        moved = self._transform_numpy_separable(displacement)
+        sigmasq = float(sigma) * float(sigma)
+        points_f = float(n_points_per_fiber)
+        grad_scale = 2.0 / (points_f * sigmasq)
+        if self._F_flat is None:
+            self._F_flat = numpy.ascontiguousarray(
+                self.fixed.reshape(n_fixed, n_points_per_fiber * 3))
+            self._F_rev_flat = numpy.ascontiguousarray(
+                self.fixed[:, ::-1, :].reshape(n_fixed, n_points_per_fiber * 3))
+
+        grad_q = numpy.empty_like(moved)
+        chunk_rows = max(1, min(n_moving, 256))
+        total_loss = 0.0
+        for s in range(0, n_moving, chunk_rows):
+            e = min(s + chunk_rows, n_moving)
+            q_c = moved[s:e]
+            d_fwd = _squared_point_distances_numpy(self.fixed, q_c).sum(axis=-1) / points_f
+            d_rev = _squared_point_distances_numpy(self.fixed, q_c[:, ::-1, :]).sum(axis=-1) / points_f
+            mask_fwd = d_fwd <= d_rev
+            d_min = numpy.where(mask_fwd, d_fwd, d_rev)
+            prob = numpy.exp(-d_min / sigmasq)
+            sum_p = prob.sum(axis=-1)
+            denom = sum_p + 1e-20
+            total_loss += float((-numpy.log(denom / float(n_fixed))).sum())
+            p_fwd = numpy.where(mask_fwd, prob, 0.0)
+            p_rev = prob - p_fwd
+            weighted_F = (
+                p_fwd.dot(self._F_flat) + p_rev.dot(self._F_rev_flat)
+            ).reshape(e - s, n_points_per_fiber, 3)
+            grad_q[s:e] = (grad_scale / denom)[:, None, None] * (
+                sum_p[:, None, None] * q_c - weighted_F
+            )
+
+        g_pts = grad_q.reshape(self.points.shape[0], 3)
+        if numpy.any(self.invalid):
+            g_pts = numpy.where(self.invalid[:, None], 0.0, g_pts)
+        dC = self._W_t_csr.dot(g_pts)
+        dD = _apply_separable_3d_numpy(self._prefilter_matrix.T, dC.reshape(R, R, R, 3))
+        return float(total_loss), numpy.ascontiguousarray(dD.reshape(-1), dtype=numpy.float64)
+
     def value_and_gradient(self, displacement, sigma):
         """Return (objective_value, grad_displacement) analytically without finite differences."""
+        if not self._use_torch:
+            return self._value_and_gradient_numpy(displacement, sigma)
+
         R = self.resolution
         n_moving = self.shape[1]
         n_points_per_fiber = self.shape[2]
@@ -402,32 +662,31 @@ class NonrigidObjective:
             s = e
 
         g_pts = grad_q.reshape(self.points.shape[0], 3)
-        g_pts = torch.where(self.invalid[:, None], torch.zeros_like(g_pts), g_pts)
-        dC = torch.zeros((R ** 3, 3), dtype=self._dtype, device=self.device)
-        n_pts = self.points.shape[0]
-        if n_pts > 0:
-            scatter_chunk = 8192
-            for start in range(0, n_pts, scatter_chunk):
-                end = min(start + scatter_chunk, n_pts)
-                ix_c = self.indices[start:end, 0, :].to(torch.int64)
-                iy_c = self.indices[start:end, 1, :].to(torch.int64)
-                iz_c = self.indices[start:end, 2, :].to(torch.int64)
-                wx_c = self.weights[start:end, 0, :]
-                wy_c = self.weights[start:end, 1, :]
-                wz_c = self.weights[start:end, 2, :]
-                flat_idx = ((iz_c[:, :, None, None] * R + iy_c[:, None, :, None]) * R
-                            + ix_c[:, None, None, :]).reshape(-1)
-                w64 = (wz_c[:, :, None, None] * wy_c[:, None, :, None]
-                       * wx_c[:, None, None, :])
-                vals = (w64[..., None] * g_pts[start:end, None, None, None, :]).reshape(-1, 3)
-                dC.index_add_(0, flat_idx, vals)
-
+        dC = self._apply_wt_backward(g_pts)
         dD = _apply_separable_3d(self._prefilter_matrix.t(), dC.reshape(R, R, R, 3))
         grad_np = dD.reshape(-1).detach().cpu().numpy().astype(numpy.float64)
         return float(total_loss), grad_np
 
     def __call__(self, displacement, sigma):
         moved = self.transform(displacement)
+        if not self._use_torch:
+            n_moving = moved.shape[0]
+            n_fixed = self.fixed.shape[0]
+            if n_moving == 0 or n_fixed == 0:
+                return 0.0
+            sigmasq = float(sigma) * float(sigma)
+            points_f = float(moved.shape[1])
+            chunk_rows = max(1, min(n_moving, 256))
+            total_loss = 0.0
+            for s in range(0, n_moving, chunk_rows):
+                e = min(s + chunk_rows, n_moving)
+                q_c = moved[s:e]
+                d_fwd = _squared_point_distances_numpy(self.fixed, q_c).sum(axis=-1) / points_f
+                d_rev = _squared_point_distances_numpy(self.fixed, q_c[:, ::-1, :]).sum(axis=-1) / points_f
+                d_min = numpy.minimum(d_fwd, d_rev)
+                sum_p = numpy.exp(-d_min / sigmasq).sum(axis=-1)
+                total_loss += float((-numpy.log((sum_p + 1e-20) / float(n_fixed))).sum())
+            return float(total_loss)
         return registration._inner_loop_objective(self.fixed, moved, sigma * sigma,
                                                   self.device, workspace=self.workspace)
 

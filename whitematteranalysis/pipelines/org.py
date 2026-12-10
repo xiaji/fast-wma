@@ -208,6 +208,16 @@ def _build_arg_parser():
                         help='Outlier standard deviation threshold (default: 2.0).')
     parser.add_argument('--outlier-sigma', type=float, default=20.0,
                         help='Local sigma in mm for cluster outlier removal (default: 20.0).')
+    parser.add_argument('--nonrigid-analytic-grad', dest='nonrigid_analytic_grad',
+                        action='store_true', default=None,
+                        help='Use analytic gradient with precomputed sparse B-spline backward in '
+                             'nonrig registration (20x-100x faster and reaches lower registration '
+                             'objective, though borderline fiber cluster assignments may differ '
+                             'from legacy finite differences; default: off or WMA_NONRIGID_ANALYTIC_GRAD).')
+    parser.add_argument('--no-nonrigid-analytic-grad', dest='nonrigid_analytic_grad',
+                        action='store_false',
+                        help='Force legacy finite-difference gradient in nonrig registration even '
+                             'when WMA_NONRIGID_ANALYTIC_GRAD=1 is set.')
     parser.add_argument('--verbose', action='store_true', default=False,
                         help='Print detailed per-cluster diagnostics.')
     wma.gpu.add_gpu_arguments(parser)
@@ -337,7 +347,8 @@ def _strip_to_registration_geometry(polydata):
 
 
 def _run_registration_stage(subject_pd, atlas_pd, subject_id, atlas_id, preset_name,
-                            fiber_length, fiber_length_max, reg_outdir, save_iter_tfms):
+                            fiber_length, fiber_length_max, reg_outdir, save_iter_tfms,
+                            nonrigid_analytic_grad=None):
     preset = _PRESETS[preset_name]
     register = wma.congeal_to_atlas.SubjectToAtlasRegistration()
     register.output_directory = str(reg_outdir)
@@ -347,6 +358,7 @@ def _run_registration_stage(subject_pd, atlas_pd, subject_id, atlas_id, preset_n
     register.save_iteration_transforms = save_iter_tfms
     if preset_name == 'nonrigid':
         register.mode = "Nonrigid"
+        register.nonrigid_analytic_grad = nonrigid_analytic_grad
     register.set_subject(subject_pd, subject_id)
     register.set_atlas(atlas_pd, atlas_id)
     register.points_per_fiber = preset['points_per_fiber']
@@ -1419,6 +1431,7 @@ def _run_subject(case_id, input_path, args, session, workers, slicer_path, progr
                 args.fiber_length, args.fiber_length_max,
                 nonrig_case_dir if keep >= 2 else (scratch_dir / 'reg_nonrig_iters'),
                 save_iter_tfms=(keep >= 2),
+                nonrigid_analytic_grad=getattr(args, 'nonrigid_analytic_grad', None),
             )
             del atlas_reg_pd
             session.release_reg_atlas()
@@ -2257,6 +2270,7 @@ class ORGConfig:
     gpu_float32: Optional[bool] = None
     gpu_devices: Optional[Union[str, Sequence[int]]] = None
     gpu_strict: Optional[bool] = None
+    nonrigid_analytic_grad: Optional[bool] = None
     verbose: bool = False
 
     def __post_init__(self):
@@ -2274,6 +2288,8 @@ class ORGConfig:
         self.fiber_length_max = float(self.fiber_length_max)
         self.outlier_std = float(self.outlier_std)
         self.outlier_sigma = float(self.outlier_sigma)
+        if self.nonrigid_analytic_grad is not None:
+            self.nonrigid_analytic_grad = bool(self.nonrigid_analytic_grad)
 
     def _to_namespace(self, output_dir=None, transform=None, continue_on_error=False):
         return types.SimpleNamespace(
@@ -2289,6 +2305,7 @@ class ORGConfig:
             no_xvfb=bool(self.no_xvfb),
             outlier_std=self.outlier_std,
             outlier_sigma=self.outlier_sigma,
+            nonrigid_analytic_grad=self.nonrigid_analytic_grad,
             verbose=bool(self.verbose),
             output=str(output_dir) if output_dir is not None else None,
             transform=str(transform) if transform is not None else None,
@@ -2417,6 +2434,7 @@ class ORGParcellationPipeline:
         gpu_float32: Optional[bool] = None,
         gpu_devices: Optional[Union[str, Sequence[int]]] = None,
         gpu_strict: Optional[bool] = None,
+        nonrigid_analytic_grad: Optional[bool] = None,
         verbose: bool = False,
     ) -> None:
         if config is not None:
@@ -2441,6 +2459,7 @@ class ORGParcellationPipeline:
                 gpu_float32=gpu_float32,
                 gpu_devices=gpu_devices,
                 gpu_strict=gpu_strict,
+                nonrigid_analytic_grad=nonrigid_analytic_grad,
                 verbose=verbose,
             )
         self._workers = _effective_workers(self.config.jobs)
@@ -2490,6 +2509,7 @@ class ORGParcellationPipeline:
         fiber_length_max: Optional[float] = None,
         outlier_std: Optional[float] = None,
         outlier_sigma: Optional[float] = None,
+        nonrigid_analytic_grad: Optional[bool] = None,
     ) -> SubjectResult:
         """Run parcellation on a single subject tractogram (``.vtp`` or ``.vtk``).
 
@@ -2510,7 +2530,8 @@ class ORGParcellationPipeline:
         cfg, workers = self._run_config(dict(
             jobs=jobs, verbose=verbose, keep_intermediates=keep_intermediates,
             reg_mode=reg_mode, fiber_length=fiber_length, fiber_length_max=fiber_length_max,
-            outlier_std=outlier_std, outlier_sigma=outlier_sigma))
+            outlier_std=outlier_std, outlier_sigma=outlier_sigma,
+            nonrigid_analytic_grad=nonrigid_analytic_grad))
         input_path = Path(input_file).resolve()
         if not input_path.is_file():
             raise FileNotFoundError(f'Input tractography file does not exist: {input_path}')
@@ -2552,6 +2573,7 @@ class ORGParcellationPipeline:
         fiber_length_max: Optional[float] = None,
         outlier_std: Optional[float] = None,
         outlier_sigma: Optional[float] = None,
+        nonrigid_analytic_grad: Optional[bool] = None,
     ) -> BatchResult:
         """Run parcellation across multiple subjects while reusing resident atlas state.
 
@@ -2568,7 +2590,8 @@ class ORGParcellationPipeline:
         overrides = dict(
             jobs=jobs, verbose=verbose, keep_intermediates=keep_intermediates,
             reg_mode=reg_mode, fiber_length=fiber_length, fiber_length_max=fiber_length_max,
-            outlier_std=outlier_std, outlier_sigma=outlier_sigma)
+            outlier_std=outlier_std, outlier_sigma=outlier_sigma,
+            nonrigid_analytic_grad=nonrigid_analytic_grad)
         cfg, workers = self._run_config(overrides)  # checks the overrides before any subject runs
         input_paths = _normalize_batch_inputs(inputs)
         output_root = Path(output_dir).resolve()

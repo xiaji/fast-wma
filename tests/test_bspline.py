@@ -80,11 +80,6 @@ class BatchVTKTests(unittest.TestCase):
                     actual32.cpu().numpy().transpose(2, 0, 1), ref_coords, rtol=1e-3, atol=1e-3)
 
     def test_analytic_value_and_gradient_matches_finite_differences_cpu(self):
-        try:
-            import torch  # noqa: F401
-        except ImportError:
-            self.skipTest('torch is required')
-
         rng = np.random.RandomState(123)
         for resolution in (3, 4):
             fixed = rng.uniform(-80., 80., (3, 11, 5))
@@ -109,12 +104,64 @@ class BatchVTKTests(unittest.TestCase):
                 fd = (v_plus - v_minus) / (2.0 * eps)
                 self.assertAlmostEqual(grad[idx], fd, places=6)
 
-    def test_bfgs_analytic_grad_converges_faster_and_does_not_swallow_oom(self):
-        try:
-            import torch  # noqa: F401
-        except ImportError:
-            self.skipTest('torch is required')
+    def test_sparse_wt_backward_matches_explicit_64_neighbor_scatter_add(self):
+        rng = np.random.RandomState(2026)
+        for resolution in (2, 3, 4, 6, 8):
+            fibers, disp = samples(resolution)
+            fixed = rng.uniform(-80., 80., (3, 9, fibers.shape[2]))
+            coords, indices, weights, invalid = bspline._sampling_geometry(fibers, resolution)
+            n_pts = coords.shape[0]
+            g_pts = rng.normal(size=(n_pts, 3))
+            # Put non-finite values on invalid points to ensure W^T masks them cleanly
+            if np.any(invalid):
+                g_pts_with_nan = g_pts.copy()
+                g_pts_with_nan[invalid] = np.nan
+            else:
+                g_pts_with_nan = g_pts
 
+            # Reference 64-neighbor scatter-add
+            g_clean = np.where(invalid[:, None], 0.0, g_pts)
+            dC_ref = np.zeros((resolution ** 3, 3), dtype=np.float64)
+            ix = indices[:, 0, :].astype(np.int64)
+            iy = indices[:, 1, :].astype(np.int64)
+            iz = indices[:, 2, :].astype(np.int64)
+            wx = weights[:, 0, :]
+            wy = weights[:, 1, :]
+            wz = weights[:, 2, :]
+            flat_idx = ((iz[:, :, None, None] * resolution + iy[:, None, :, None]) * resolution
+                        + ix[:, None, None, :]).reshape(-1)
+            w64 = (wz[:, :, None, None] * wy[:, None, :, None] * wx[:, None, None, :])
+            vals = (w64[..., None] * g_clean[:, None, None, None, :]).reshape(-1, 3)
+            np.add.at(dC_ref, flat_idx, vals)
+
+            wt_csr = bspline._build_sparse_wt_csr_numpy(indices, weights, invalid, resolution)
+            dC_csr = wt_csr.dot(np.where(invalid[:, None], 0.0, g_pts_with_nan))
+            with self.subTest(resolution=resolution):
+                np.testing.assert_allclose(dC_csr, dC_ref, rtol=1e-13, atol=1e-13)
+
+                # Forward W @ coeffs parity
+                coeffs = rng.normal(size=(resolution ** 3, 3))
+                delta_csr = wt_csr.T.tocsr().dot(coeffs)
+                gathered = coeffs[flat_idx].reshape(n_pts, 4, 4, 4, 3)
+                delta_ref = (gathered * w64[..., None]).sum(axis=(1, 2, 3))
+                delta_ref[invalid] = 0.0
+                np.testing.assert_allclose(delta_csr, delta_ref, rtol=1e-13, atol=1e-13)
+
+                # If torch is installed, verify dense W^T vs sparse COO W^T (dense_wt_max_elements=0)
+                if bspline.torch is not None:
+                    obj_dense = bspline.NonrigidObjective(
+                        fixed, fibers, resolution, device='cpu', gpu_float32=False)
+                    obj_sparse = bspline.NonrigidObjective(
+                        fixed, fibers, resolution, device='cpu', gpu_float32=False,
+                        dense_wt_max_elements=0)
+                    v_d, g_d = obj_dense.value_and_gradient(disp, sigma=20.0)
+                    v_s, g_s = obj_sparse.value_and_gradient(disp, sigma=20.0)
+                    self.assertIsNotNone(obj_dense._W_t_dense)
+                    self.assertIsNotNone(obj_sparse._W_t_sparse)
+                    np.testing.assert_allclose(v_s, v_d, rtol=1e-13, atol=1e-13)
+                    np.testing.assert_allclose(g_s, g_d, rtol=1e-13, atol=1e-13)
+
+    def test_bfgs_analytic_grad_converges_faster_and_does_not_swallow_oom(self):
         rng = np.random.RandomState(77)
         fixed = rng.uniform(-60., 60., (3, 16, 4))
         moving = fixed[:, :8, :] + rng.normal(scale=0.5, size=(3, 8, 4)) + 4.0
