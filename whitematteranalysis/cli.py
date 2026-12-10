@@ -1,6 +1,8 @@
 """Unified ``wma`` command-line interface and environment diagnostics."""
 
 from importlib import import_module
+from importlib import metadata as importlib_metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -112,30 +114,57 @@ _TRACKED_ENV_VARS = (
     'WMA_CPU_THREADS',
     'WMA_CPU_BLAS_THREADS',
     'WMA_NONRIGID_ANALYTIC_GRAD',
+    'WMA_ORG_ROUNDTRIP_HARDEN',
+    'WMA_ORG_ASYNC_BATCH',
     'WMA_VTP_COMPRESSION',
     'WMA_IO_PREFETCH',
     'WMA_ATLAS_CACHE',
 )
 
+_DIST_FALLBACK_NAMES = {
+    'triton': ('triton', 'pytorch-triton'),
+}
 
-def _package_version(module_name):
-    try:
-        mod = import_module(module_name)
-    except Exception:
-        return None
+
+def _loaded_module_version(module_name, mod):
     if module_name == 'vtk':
         try:
             return mod.vtkVersion.GetVTKVersion()
         except Exception:
             pass
-    version = getattr(mod, '__version__', None)
-    if version is None:
+    return getattr(mod, '__version__', None)
+
+
+def _package_version(module_name):
+    if module_name in sys.modules:
+        loaded = sys.modules[module_name]
+        if loaded is None:
+            return None
+        ver = _loaded_module_version(module_name, loaded)
+        if ver is not None:
+            return ver
+
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except Exception:
+        spec = None
+    if spec is None:
+        return None
+
+    for dist_name in _DIST_FALLBACK_NAMES.get(module_name, (module_name,)):
         try:
-            from importlib.metadata import version as _dist_version
-            version = _dist_version(module_name)
+            ver = importlib_metadata.version(dist_name)
+            if ver:
+                return ver
         except Exception:
-            version = 'installed'
-    return version
+            continue
+
+    try:
+        mod = import_module(module_name)
+    except Exception:
+        return None
+    ver = _loaded_module_version(module_name, mod)
+    return ver if ver is not None else 'installed'
 
 
 def _threadpoolctl_blas_cap_supported(version):
@@ -189,31 +218,39 @@ def collect_doctor_info() -> DoctorInfo:
         'cuda_devices': [],
         'mps_available': False,
     }
-    try:
-        import torch
-        torch_info['installed'] = True
-        torch_info['version'] = getattr(torch, '__version__', None)
-        torch_info['cuda_build'] = getattr(torch.version, 'cuda', None)
-        cuda_ok = bool(torch.cuda.is_available())
-        torch_info['cuda_available'] = cuda_ok
-        if cuda_ok:
-            count = int(torch.cuda.device_count())
-            torch_info['cuda_device_count'] = count
-            devices = []
-            for idx in range(count):
-                props = torch.cuda.get_device_properties(idx)
-                devices.append({
-                    'index': idx,
-                    'name': props.name,
-                    'capability': f'{props.major}.{props.minor}',
-                    'total_memory_gib': round(props.total_memory / (1024 ** 3), 2),
-                })
-            torch_info['cuda_devices'] = devices
-        torch_info['mps_available'] = bool(
-            hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()
+    torch_blocked = (
+        ('torch' in sys.modules and sys.modules['torch'] is None)
+        or (
+            'torch' not in sys.modules
+            and importlib.util.find_spec('torch') is None
         )
-    except Exception:
-        pass
+    )
+    if not torch_blocked:
+        try:
+            import torch
+            torch_info['installed'] = True
+            torch_info['version'] = getattr(torch, '__version__', None)
+            torch_info['cuda_build'] = getattr(torch.version, 'cuda', None)
+            cuda_ok = bool(torch.cuda.is_available())
+            torch_info['cuda_available'] = cuda_ok
+            if cuda_ok:
+                count = int(torch.cuda.device_count())
+                torch_info['cuda_device_count'] = count
+                devices = []
+                for idx in range(count):
+                    props = torch.cuda.get_device_properties(idx)
+                    devices.append({
+                        'index': idx,
+                        'name': props.name,
+                        'capability': f'{props.major}.{props.minor}',
+                        'total_memory_gib': round(props.total_memory / (1024 ** 3), 2),
+                    })
+                torch_info['cuda_devices'] = devices
+            torch_info['mps_available'] = bool(
+                hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()
+            )
+        except Exception:
+            pass
 
     triton_ver = _package_version('triton')
     from . import gpu

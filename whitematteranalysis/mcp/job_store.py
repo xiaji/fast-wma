@@ -40,6 +40,8 @@ class JobStore(object):
     def __init__(self, path):
         self.path = Path(path).expanduser()
         self._lock_fd = None
+        self._last_written_data = None
+        self._last_written_path = None
         self.info = {'path': str(self.path), 'persistent': False, 'reason': None,
                      'restored_jobs': 0, 'marked_failed': 0}
 
@@ -71,23 +73,42 @@ class JobStore(object):
         self.info['persistent'] = True
         return records
 
-    def save(self, records):
+    def save(self, records, fsync=True):
         """Write ``records`` atomically; return True on success. Never raises."""
         if self._lock_fd is None:
             return False
-        tmp = None
         try:
             data = json.dumps({'version': STORE_VERSION, 'jobs': records},
                               default=str, indent=1)
+        except Exception as exc:
+            _warn(f'could not save the job table to {self.path}: {exc}')
+            return False
+        return self.save_serialized(data, fsync=fsync)
+
+    def save_serialized(self, data, fsync=True):
+        """Atomically persist pre-serialized JSON ``data``, skipping identical consecutive payloads."""
+        if self._lock_fd is None:
+            return False
+        target_str = str(self.path)
+        if (self._last_written_data == data
+                and self._last_written_path == target_str
+                and self.path.is_file()):
+            return True
+        tmp = None
+        try:
             fd, tmp = tempfile.mkstemp(prefix='.mcp-jobs-', suffix='.tmp',
                                        dir=str(self.path.parent))
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:  # mkstemp: mode 0600
                 handle.write(data)
                 handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, str(self.path))
+                if fsync:
+                    os.fsync(handle.fileno())
+            os.replace(tmp, target_str)
+            self._last_written_data = data
+            self._last_written_path = target_str
             return True
         except Exception as exc:  # the job must not fail because the table was not saved
+            self._last_written_data = None
             _warn(f'could not save the job table to {self.path}: {exc}')
             if tmp is not None:
                 try:

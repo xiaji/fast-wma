@@ -2171,6 +2171,26 @@ class HardenSecurityAndConcurrencyTests(_TmpDirCase):
         self.assertFalse(jobs._pid_alive(1 << 80))
         self.assertFalse(jobs._pid_alive(0))
 
+        # JobStore deduplicates identical consecutive serialized payloads and caches finished records
+        dedup_path = self.tmp / 'dedup.json'
+        dedup_store = JobStore(dedup_path)
+        self.addCleanup(dedup_store.close)
+        self.assertEqual(dedup_store.open(), [])
+        recs = [{'job_id': 'wma-1', 'seq': 1, 'status': 'succeeded'}]
+        with mock.patch('os.replace', wraps=os.replace) as rep_spy:
+            self.assertTrue(dedup_store.save(recs))
+            self.assertTrue(dedup_store.save(recs))
+            self.assertEqual(rep_spy.call_count, 1)
+            self.assertTrue(dedup_store.save(recs + [{'job_id': 'wma-2', 'seq': 2, 'status': 'failed'}]))
+            self.assertEqual(rep_spy.call_count, 2)
+
+        fin_job = jobs.Job({'kind': 'subject', 'target': str(self.tmp / 'fin')}, 1)
+        r_before = fin_job.to_record()
+        self.assertIsNot(fin_job.to_record(), r_before)
+        fin_job.done.set()
+        r_after = fin_job.to_record()
+        self.assertIs(fin_job.to_record(), r_after)
+
     def test_concurrent_job_log_append_and_snapshot(self):
         job = jobs.Job({'kind': 'subject', 'target': str(self.tmp / 'o')}, 1)
         errors = []

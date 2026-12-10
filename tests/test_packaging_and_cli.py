@@ -312,6 +312,89 @@ class WMACLITests(unittest.TestCase):
         self.assertEqual(caught64, [])
         np.testing.assert_allclose(np.diag(pinv64), [0.0, 0.5, -0.25], rtol=1e-12)
 
+    def test_doctor_uses_metadata_without_eager_heavy_imports(self):
+        env = os.environ.copy()
+        env['PYTHONPATH'] = str(ROOT)
+        code = (
+            "import json, sys\n"
+            "from whitematteranalysis import cli\n"
+            "info = cli.collect_doctor_info()\n"
+            "heavy = [m for m in ('scipy', 'matplotlib', 'pandas', 'nibabel', 'statsmodels', 'mcp') "
+            "if m in sys.modules]\n"
+            "print(json.dumps({'deps': info['dependencies'], 'loaded_heavy': heavy}))\n"
+        )
+        proc = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out['loaded_heavy'], [])
+        self.assertIsNotNone(out['deps']['numpy'])
+        self.assertIsNotNone(out['deps']['scipy'])
+
+    def test_vectorized_wm_tract_to_volume_density_and_measure_parity(self):
+        import importlib.util
+        import tempfile
+        import nibabel as nib
+        import numpy as np
+        import vtk
+        from vtk.util.numpy_support import numpy_to_vtk
+
+        script_path = ROOT / 'bin' / 'wm_tract_to_volume.py'
+        spec = importlib.util.spec_from_file_location('wm_tract_to_volume', script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Build polydata with shared vertices, unreferenced point (index 4), and an out-of-bounds point
+        pts_np = np.array([
+            [2.1, 4.0, 6.0],    # ijk = (1, 2, 3)
+            [2.0, 3.9, 6.1],    # ijk = (1, 2, 3) (same voxel, tests accumulation & mean)
+            [6.0, 2.0, 4.0],    # ijk = (3, 1, 2)
+            [-10.0, 0.0, 0.0],  # out of bounds -> skipped
+            [2.0, 4.0, 6.0],    # unreferenced point -> must NOT be counted
+        ], dtype=np.float64)
+        fa_vals = np.array([0.2, 0.6, 0.8, 0.9, 99.0], dtype=np.float32)
+
+        pd = vtk.vtkPolyData()
+        vpts = vtk.vtkPoints()
+        vpts.SetData(numpy_to_vtk(pts_np, deep=True))
+        pd.SetPoints(vpts)
+        lines = vtk.vtkCellArray()
+        for cell in ([0, 1, 2], [0, 3]):  # vertex 0 visited twice across two lines
+            idl = vtk.vtkIdList()
+            for vid in cell:
+                idl.InsertNextId(vid)
+            lines.InsertNextCell(idl)
+        pd.SetLines(lines)
+        fa_vtk = numpy_to_vtk(fa_vals, deep=True)
+        fa_vtk.SetName('FA')
+        pd.GetPointData().AddArray(fa_vtk)
+
+        aff = np.diag([2.0, 2.0, 2.0, 1.0])
+        vol = nib.Nifti1Image(np.zeros((5, 5, 5), dtype=np.float32), aff)
+
+        density = mod.convert_cluster_to_volume(pd, vol, measure=None)
+        self.assertEqual(density.shape, (5, 5, 5))
+        # Visited vertices: 0 -> (1,2,3), 1 -> (1,2,3), 2 -> (3,1,2), 0 -> (1,2,3), 3 -> OOB
+        self.assertEqual(density[1, 2, 3], 3.0)
+        self.assertEqual(density[3, 1, 2], 1.0)
+        self.assertEqual(float(density.sum()), 4.0)
+
+        fa_map = mod.convert_cluster_to_volume(pd, vol, measure='FA')
+        # At (1,2,3): vertices [0, 1, 0] -> (0.2 + 0.6 + 0.2) / 3 = 1.0 / 3.0
+        np.testing.assert_allclose(fa_map[1, 2, 3], (0.2 + 0.6 + 0.2) / 3.0, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(fa_map[3, 1, 2], 0.8, rtol=1e-6, atol=1e-6)
+
+        with tempfile.TemporaryDirectory(prefix='wma_t2v_') as td:
+            td_p = Path(td)
+            vtp_p = td_p / 'in.vtp'
+            ref_p = td_p / 'ref.nii.gz'
+            out_p = td_p / 'out.nii.gz'
+            wma.io.write_polydata(pd, str(vtp_p))
+            nib.save(vol, str(ref_p))
+            with patch('sys.argv', ['wm_tract_to_volume.py', str(vtp_p), str(ref_p), str(out_p), '-m', 'FA']):
+                mod.main()
+            saved = nib.load(str(out_p)).get_fdata()
+            np.testing.assert_allclose(saved, fa_map, rtol=1e-6, atol=1e-6)
+
 
 if __name__ == '__main__':
     unittest.main()
