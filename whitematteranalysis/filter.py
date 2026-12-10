@@ -157,8 +157,28 @@ def _extract_polydata_schema_and_arrays(inpd, preserve_point_data=True, preserve
     return point_specs, cell_specs, tensor_names
 
 
+def _extract_active_attribute_names(inpd):
+    """Capture active Scalars/Vectors/Normals/Tensors array names on PointData and CellData."""
+    def _name(arr):
+        return arr.GetName() if arr is not None and arr.GetName() else None
+
+    pd = inpd.GetPointData() if inpd is not None else None
+    cd = inpd.GetCellData() if inpd is not None else None
+    return {
+        'point_scalars': _name(pd.GetScalars()) if pd is not None else None,
+        'point_vectors': _name(pd.GetVectors()) if pd is not None else None,
+        'point_normals': _name(pd.GetNormals()) if pd is not None else None,
+        'point_tensors': _name(pd.GetTensors()) if pd is not None else None,
+        'cell_scalars': _name(cd.GetScalars()) if cd is not None else None,
+        'cell_vectors': _name(cd.GetVectors()) if cd is not None else None,
+        'cell_normals': _name(cd.GetNormals()) if cd is not None else None,
+        'cell_tensors': _name(cd.GetTensors()) if cd is not None else None,
+    }
+
+
 def _build_polydata_from_indexed_lines(geometry, line_indices, point_specs=(), cell_specs=(),
-                                       tensor_names=(), extra_per_line_point_arrays=()):
+                                       tensor_names=(), extra_per_line_point_arrays=(),
+                                       indexed_cell_specs=(), active_attrs=None):
     """Build a vtkPolyData slice using only NumPy/local VTK objects (thread-safe)."""
     from vtk.util import numpy_support
 
@@ -188,6 +208,11 @@ def _build_polydata_from_indexed_lines(geometry, line_indices, point_specs=(), c
         out_array = _select_vtk_array(full, keep_indices, output_dtype)
         out_array.SetName(name)
         outcelldata.AddArray(out_array)
+    for name, full, sub_indices, output_dtype in indexed_cell_specs:
+        out_array = _select_vtk_array(
+            full, numpy.asarray(sub_indices, dtype=numpy.int64), output_dtype)
+        out_array.SetName(name)
+        outcelldata.AddArray(out_array)
 
     outpointdata = outpd.GetPointData()
     for name, full in point_specs:
@@ -207,10 +232,29 @@ def _build_polydata_from_indexed_lines(geometry, line_indices, point_specs=(), c
         out_array.SetName(name)
         outpointdata.AddArray(out_array)
 
-    for name in tensor_names:
-        if name in ('tensors', 'Tensors', 'tensor1', 'Tensor1'):
-            outpointdata.SetTensors(outpointdata.GetArray(name))
-            break
+    pt_tensors_set = False
+    if active_attrs is not None:
+        if active_attrs.get('point_scalars') and outpointdata.GetArray(active_attrs['point_scalars']) is not None:
+            outpointdata.SetScalars(outpointdata.GetArray(active_attrs['point_scalars']))
+        if active_attrs.get('point_vectors') and outpointdata.GetArray(active_attrs['point_vectors']) is not None:
+            outpointdata.SetVectors(outpointdata.GetArray(active_attrs['point_vectors']))
+        if active_attrs.get('point_normals') and outpointdata.GetArray(active_attrs['point_normals']) is not None:
+            outpointdata.SetNormals(outpointdata.GetArray(active_attrs['point_normals']))
+        if active_attrs.get('point_tensors') and outpointdata.GetArray(active_attrs['point_tensors']) is not None:
+            outpointdata.SetTensors(outpointdata.GetArray(active_attrs['point_tensors']))
+            pt_tensors_set = True
+        if active_attrs.get('cell_vectors') and outcelldata.GetArray(active_attrs['cell_vectors']) is not None:
+            outcelldata.SetVectors(outcelldata.GetArray(active_attrs['cell_vectors']))
+        if active_attrs.get('cell_normals') and outcelldata.GetArray(active_attrs['cell_normals']) is not None:
+            outcelldata.SetNormals(outcelldata.GetArray(active_attrs['cell_normals']))
+        if active_attrs.get('cell_tensors') and outcelldata.GetArray(active_attrs['cell_tensors']) is not None:
+            outcelldata.SetTensors(outcelldata.GetArray(active_attrs['cell_tensors']))
+
+    if not pt_tensors_set:
+        for name in tensor_names:
+            if name in ('tensors', 'Tensors', 'tensor1', 'Tensor1'):
+                outpointdata.SetTensors(outpointdata.GetArray(name))
+                break
     outcelldata.SetActiveScalars(None)
     outpd.SetPoints(outpoints)
     outpd.SetLines(outlines)

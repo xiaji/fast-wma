@@ -517,19 +517,50 @@ class ORGPipelineCLITests(unittest.TestCase):
             self.assertFalse((out_root / 'sub-fail').exists())
             self.assertFalse(list(out_root.glob('.staging_*')))
 
-    def test_tensor_input_requires_slicer_in_rig_mode(self):
+    def test_tensor_input_runs_slicer_free_and_roundtrip_or_exotic_tfm_requires_slicer(self):
         org_cli = _load_module('wm_apply_ORG_atlas_tensor_req', ORG_CLI_PATH)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             atlas_root = root / 'ORG-Atlas'
             _build_synthetic_org_atlas(atlas_root)
-            fibers = _bundle_coords(-35.0, 0.0, 4, n_pts=21, step=3.0, seed=30)
+            fibers = (
+                _bundle_coords(-35.0, 0.0, 4, n_pts=21, step=3.0, seed=30)
+                + _bundle_coords(35.0, 0.0, 4, n_pts=21, step=3.0, seed=31)
+                + _bundle_coords(0.0, 35.0, 4, n_pts=21, step=3.0, commissural=True, seed=32)
+            )
             subj_path = root / 'sub-tensor.vtp'
             wma.io.write_polydata(_make_tract_polydata(fibers, tensors=True), str(subj_path))
-            out_root = root / 'out_tensor'
+            out_slicer_free = root / 'out_tensor_free'
             with patch.object(sys, 'argv', [
-                str(ORG_CLI_PATH), '-i', str(subj_path), '-o', str(out_root),
+                str(ORG_CLI_PATH), '-i', str(subj_path), '-o', str(out_slicer_free),
                 '-a', str(atlas_root), '-r', 'rig', '-gpu', 'off']):
+                org_cli.main()
+            qc_free = json.loads((out_slicer_free / 'sub-tensor' / 'qc_summary.json').read_text())
+            self.assertTrue(qc_free['has_tensor_arrays'])
+            self.assertEqual(qc_free['retained_clustered_fibers'], len(fibers))
+            t_af_l = wma.io.read_polydata(str(out_slicer_free / 'sub-tensor' / 'AnatomicalTracts' / 'T_AF_left.vtp'))
+            self.assertIsNotNone(t_af_l.GetPointData().GetTensors())
+
+            # Forcing WMA_ORG_ROUNDTRIP_HARDEN=1 on tensor input without -s still requires Slicer
+            out_rt = root / 'out_tensor_rt'
+            with patch.dict(os.environ, {'WMA_ORG_ROUNDTRIP_HARDEN': '1'}), \
+                    patch.object(sys, 'argv', [
+                        str(ORG_CLI_PATH), '-i', str(subj_path), '-o', str(out_rt),
+                        '-a', str(atlas_root), '-r', 'rig', '-gpu', 'off']):
+                with self.assertRaisesRegex(RuntimeError, 'Slicer'):
+                    org_cli.main()
+
+            # Unsupported ITK pre-transform without -s still requires Slicer
+            bad_tfm = root / 'unsupported.tfm'
+            bad_tfm.write_text(
+                '#Insight Transform File V1.0\n'
+                'Transform: DisplacementFieldTransform_double_3_3\n'
+                'Parameters: 0 0 0\nFixedParameters: 1 1 1 0 0 0 1 1 1 1 0 0 0 1 0 0 0 1\n',
+                encoding='utf-8',
+            )
+            with patch.object(sys, 'argv', [
+                str(ORG_CLI_PATH), '-i', str(subj_path), '-o', str(root / 'out_bad_tfm'),
+                '-a', str(atlas_root), '-t', str(bad_tfm), '-r', 'rig', '-gpu', 'off']):
                 with self.assertRaisesRegex(RuntimeError, 'Slicer'):
                     org_cli.main()
 
@@ -1220,6 +1251,492 @@ class ORGPipelineCLITests(unittest.TestCase):
                         vtk_to_numpy(pd2.GetPoints().GetData()),
                         atol=1e-6,
                     )
+
+
+class NonUkfNativeSpaceParityBaselineTests(unittest.TestCase):
+    """Baseline parity guards for non-UKF ORG parcellation before native-space zero-copy slicing & async batch I/O."""
+
+    @staticmethod
+    def _build_tagged_non_ukf_polydata(fibers_list):
+        pd = _make_tract_polydata(fibers_list)
+        n_pts = pd.GetNumberOfPoints()
+        n_lines = pd.GetNumberOfLines()
+
+        pt_id = numpy_to_vtk(np.arange(n_pts, dtype=np.int32), deep=True)
+        pt_id.SetName('orig_point_id')
+        pd.GetPointData().AddArray(pt_id)
+
+        orig_fa = numpy_to_vtk(np.linspace(0.15, 0.85, n_pts, dtype=np.float32), deep=True)
+        orig_fa.SetName('orig_fa')
+        pd.GetPointData().AddArray(orig_fa)
+
+        fiber_uid = numpy_to_vtk(np.arange(1000, 1000 + n_lines, dtype=np.int32), deep=True)
+        fiber_uid.SetName('fiber_uid')
+        pd.GetCellData().AddArray(fiber_uid)
+
+        orig_score = numpy_to_vtk((np.arange(n_lines, dtype=np.float32) * 0.5 + 1.25), deep=True)
+        orig_score.SetName('orig_score')
+        pd.GetCellData().AddArray(orig_score)
+        return pd
+
+    def test_non_ukf_provenance_attributes_and_native_coords_across_rig_nonrig_and_pre_tfm(self):
+        from whitematteranalysis.pipelines.org import ORGParcellationPipeline
+
+        fast_nonrig = {
+            'grid_resolution': [4],
+            'sigma': [20],
+            'initial_step': [2],
+            'final_step': [1],
+            'iterations': [1],
+            'mean_brain_size': [16],
+            'subject_brain_size': [12],
+            'maxfun': [12],
+            'points_per_fiber': 3,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atlas_root = root / 'ORG-Atlas'
+            _build_synthetic_org_atlas(atlas_root)
+
+            # Atlas-space fibers with variable point counts per fiber (17, 21, 25)
+            atlas_space_fibers = (
+                _bundle_coords(-35.0, 0.0, 4, n_pts=17, step=3.5, seed=201)
+                + _bundle_coords(35.0, 0.0, 4, n_pts=21, step=3.0, seed=202)
+                + _bundle_coords(0.0, 35.0, 4, n_pts=25, step=2.5, commissural=True, seed=203)
+            )
+            # Displace subject in native space and supply matching pre-transform (-t)
+            # Forward (subject -> pre-aligned atlas): scale 1.25 + translate
+            fwd_tx = vtk.vtkTransform()
+            fwd_tx.Translate(6.0, -4.0, 3.0)
+            fwd_tx.Scale(1.25, 1.25, 1.25)
+            pre_tfm_path = Path(
+                wma.io.write_transforms_to_itk_format([fwd_tx], str(root), ['pre'])[0]
+            )
+            inv_mat = wma.transform.read_itk_transform_ras(str(pre_tfm_path), inverse=True)
+            native_fibers = [
+                (coords @ inv_mat[:3, :3].T) + inv_mat[:3, 3]
+                for coords in atlas_space_fibers
+            ]
+
+            native_pd = self._build_tagged_non_ukf_polydata(native_fibers)
+            subj_path = root / 'sub-provenance.vtp'
+            wma.io.write_polydata(native_pd, str(subj_path))
+            reread_native = wma.io.read_polydata(str(subj_path))
+            orig_pts = vtk_to_numpy(reread_native.GetPoints().GetData())
+            orig_fa_vals = vtk_to_numpy(reread_native.GetPointData().GetArray('orig_fa'))
+            orig_uid_vals = vtk_to_numpy(reread_native.GetCellData().GetArray('fiber_uid'))
+            orig_score_vals = vtk_to_numpy(reread_native.GetCellData().GetArray('orig_score'))
+
+            expected_cell_arrays = {
+                'fiber_uid', 'orig_score',
+                'ClusterNumber', 'EmbeddingColor', 'EmbeddingCoordinate',
+                'TotalFiberSimilarity', 'MeasuredFiberSimilarity',
+            }
+            expected_point_arrays = {'orig_point_id', 'orig_fa', 'HemisphereLocation', 'cluster_idx'}
+
+            with patch.dict(wma.pipelines.org._PRESETS, {'nonrigid': fast_nonrig}):
+                for reg_mode, coord_tol in (('rig', 5e-5), ('nonrig', 5e-2)):
+                    pipe = ORGParcellationPipeline(
+                        atlas_root, reg_mode=reg_mode, jobs=2, gpu=False)
+                    try:
+                        res_k0 = pipe.run(
+                            subj_path, root / f'out_{reg_mode}_k0',
+                            transform=pre_tfm_path, keep_intermediates=0)
+                        res_k2 = pipe.run(
+                            subj_path, root / f'out_{reg_mode}_k2',
+                            transform=pre_tfm_path, keep_intermediates=2)
+                    finally:
+                        pipe.close()
+
+                    self.assertEqual(res_k0.qc_summary['tracts'], res_k2.qc_summary['tracts'])
+                    self.assertEqual(res_k0.qc_summary['retained_clustered_fibers'], len(native_fibers))
+
+                    seen_uids = []
+                    for tract_name in ('T_AF_left.vtp', 'T_AF_right.vtp', 'T_CC1.vtp'):
+                        pd0 = wma.io.read_polydata(str(res_k0.tracts_dir / tract_name))
+                        pd2 = wma.io.read_polydata(str(res_k2.tracts_dir / tract_name))
+                        self.assertEqual(pd0.GetNumberOfLines(), pd2.GetNumberOfLines())
+                        self.assertEqual(pd0.GetNumberOfPoints(), pd2.GetNumberOfPoints())
+
+                        cell_names = {
+                            pd0.GetCellData().GetArrayName(i)
+                            for i in range(pd0.GetCellData().GetNumberOfArrays())
+                        }
+                        point_names = {
+                            pd0.GetPointData().GetArrayName(i)
+                            for i in range(pd0.GetPointData().GetNumberOfArrays())
+                        }
+                        self.assertTrue(expected_cell_arrays.issubset(cell_names), cell_names)
+                        self.assertTrue(expected_point_arrays.issubset(point_names), point_names)
+                        space = pd0.GetFieldData().GetAbstractArray('SPACE')
+                        self.assertIsNotNone(space)
+                        self.assertEqual(space.GetValue(0), 'RAS')
+
+                        if pd0.GetNumberOfLines() == 0:
+                            continue
+
+                        uids0 = vtk_to_numpy(pd0.GetCellData().GetArray('fiber_uid'))
+                        uids2 = vtk_to_numpy(pd2.GetCellData().GetArray('fiber_uid'))
+                        np.testing.assert_array_equal(uids0, uids2)
+                        seen_uids.extend(uids0.tolist())
+
+                        # Input CellData and clustering CellData must match between keep=0 and keep=2
+                        for cname in ('orig_score', 'ClusterNumber', 'EmbeddingCoordinate', 'TotalFiberSimilarity'):
+                            np.testing.assert_allclose(
+                                vtk_to_numpy(pd0.GetCellData().GetArray(cname)),
+                                vtk_to_numpy(pd2.GetCellData().GetArray(cname)),
+                                rtol=1e-6, atol=1e-6,
+                            )
+                        line_rows = [int(np.flatnonzero(orig_uid_vals == u)[0]) for u in uids0]
+                        np.testing.assert_array_equal(
+                            vtk_to_numpy(pd0.GetCellData().GetArray('orig_score')),
+                            orig_score_vals[line_rows],
+                        )
+
+                        # PointData arrays are cast to float32 by filter.mask / _build_polydata_from_indexed_lines
+                        pt_ids_raw = vtk_to_numpy(pd0.GetPointData().GetArray('orig_point_id'))
+                        self.assertEqual(pt_ids_raw.dtype, np.float32)
+                        np.testing.assert_array_equal(
+                            pt_ids_raw, vtk_to_numpy(pd2.GetPointData().GetArray('orig_point_id')))
+                        pt_ids = pt_ids_raw.astype(np.int64)
+                        np.testing.assert_array_equal(pt_ids.astype(np.float32), pt_ids_raw)
+                        np.testing.assert_array_equal(
+                            vtk_to_numpy(pd0.GetPointData().GetArray('orig_fa')),
+                            orig_fa_vals[pt_ids],
+                        )
+                        np.testing.assert_array_equal(
+                            vtk_to_numpy(pd0.GetPointData().GetArray('HemisphereLocation')),
+                            vtk_to_numpy(pd2.GetPointData().GetArray('HemisphereLocation')),
+                        )
+                        # Native-space zero-copy slicing preserves exact input coordinates (0.0 drift)
+                        np.testing.assert_array_equal(
+                            vtk_to_numpy(pd0.GetPoints().GetData()),
+                            orig_pts[pt_ids],
+                        )
+                        np.testing.assert_array_equal(
+                            vtk_to_numpy(pd2.GetPoints().GetData()),
+                            orig_pts[pt_ids],
+                        )
+
+                    self.assertEqual(sorted(seen_uids), sorted(orig_uid_vals.tolist()))
+
+                    # Compare side-by-side against WMA_ORG_ROUNDTRIP_HARDEN=1 on the exact same subject
+                    with patch.dict(os.environ, {'WMA_ORG_ROUNDTRIP_HARDEN': '1'}):
+                        pipe_rt = ORGParcellationPipeline(
+                            atlas_root, reg_mode=reg_mode, jobs=2, gpu=False)
+                        try:
+                            res_rt = pipe_rt.run(
+                                subj_path, root / f'out_{reg_mode}_rt',
+                                transform=pre_tfm_path, keep_intermediates=0)
+                        finally:
+                            pipe_rt.close()
+
+                    self.assertEqual(res_k0.qc_summary['tracts'], res_rt.qc_summary['tracts'])
+                    for tract_name in ('T_AF_left.vtp', 'T_AF_right.vtp', 'T_CC1.vtp'):
+                        pd_nat = wma.io.read_polydata(str(res_k0.tracts_dir / tract_name))
+                        pd_rt = wma.io.read_polydata(str(res_rt.tracts_dir / tract_name))
+                        self.assertEqual(pd_nat.GetNumberOfLines(), pd_rt.GetNumberOfLines())
+                        if pd_nat.GetNumberOfLines() == 0:
+                            continue
+                        for cname in ('fiber_uid', 'orig_score', 'ClusterNumber', 'EmbeddingCoordinate'):
+                            np.testing.assert_allclose(
+                                vtk_to_numpy(pd_nat.GetCellData().GetArray(cname)),
+                                vtk_to_numpy(pd_rt.GetCellData().GetArray(cname)),
+                                rtol=1e-6, atol=1e-6,
+                            )
+                        for pname in ('orig_point_id', 'orig_fa', 'HemisphereLocation', 'cluster_idx'):
+                            np.testing.assert_array_equal(
+                                vtk_to_numpy(pd_nat.GetPointData().GetArray(pname)),
+                                vtk_to_numpy(pd_rt.GetPointData().GetArray(pname)),
+                            )
+                        np.testing.assert_allclose(
+                            vtk_to_numpy(pd_nat.GetPoints().GetData()),
+                            vtk_to_numpy(pd_rt.GetPoints().GetData()),
+                            atol=coord_tol,
+                        )
+
+    def test_length_filter_applies_in_atlas_space_not_native_space(self):
+        from whitematteranalysis.pipelines.org import ORGParcellationPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atlas_root = root / 'ORG-Atlas'
+            _build_synthetic_org_atlas(atlas_root)
+
+            # Forward pre-transform scales native space UP by 1.25x into atlas space:
+            # - 36 mm native -> 45 mm in atlas space (>= 40 mm threshold -> MUST BE KEPT)
+            # - 28 mm native -> 35 mm in atlas space (<  40 mm threshold -> MUST BE DROPPED)
+            fwd_tx = vtk.vtkTransform()
+            fwd_tx.Scale(1.25, 1.25, 1.25)
+            pre_tfm_path = Path(
+                wma.io.write_transforms_to_itk_format([fwd_tx], str(root), ['scale125'])[0]
+            )
+            inv_mat = wma.transform.read_itk_transform_ras(str(pre_tfm_path), inverse=True)
+
+            # 45 mm in atlas -> 36 mm in native (< 40 mm native, >= 40 mm atlas)
+            kept_atlas_fibers = (
+                _bundle_coords(-35.0, 0.0, 4, n_pts=16, step=3.0, seed=301)   # 15 * 3.0 = 45 mm in atlas
+                + _bundle_coords(35.0, 0.0, 4, n_pts=16, step=3.0, seed=302)
+                + _bundle_coords(0.0, 35.0, 4, n_pts=16, step=3.0, commissural=True, seed=303)
+            )
+            # 35 mm in atlas -> 28 mm in native (< 40 mm in both)
+            short_atlas_fibers = _bundle_coords(-35.0, 0.0, 3, n_pts=8, step=5.0, seed=304)  # 7 * 5.0 = 35 mm
+
+            all_native = [
+                (coords @ inv_mat[:3, :3].T) + inv_mat[:3, 3]
+                for coords in (kept_atlas_fibers + short_atlas_fibers)
+            ]
+            # Lock registration to identity so only pre_tfm scaling governs atlas-space length
+            native_pd = self._build_tagged_non_ukf_polydata(all_native)
+            subj_path = root / 'sub-borderline.vtp'
+            wma.io.write_polydata(native_pd, str(subj_path))
+
+            with patch.object(wma.pipelines.org, '_run_registration_stage',
+                              return_value=vtk.vtkTransform()):
+                pipe = ORGParcellationPipeline(
+                    atlas_root, reg_mode='rig', fiber_length=40.0, jobs=1, gpu=False)
+                try:
+                    res = pipe.run(subj_path, root / 'out_borderline', transform=pre_tfm_path)
+                finally:
+                    pipe.close()
+
+            self.assertEqual(res.qc_summary['input_fibers'], 15)
+            self.assertEqual(res.qc_summary['filtered_fibers'], 12)
+            self.assertEqual(res.qc_summary['excluded_short_fibers'], 3)
+
+    def test_batch_execution_matches_isolated_single_subject_runs_exactly(self):
+        from whitematteranalysis.pipelines.org import ORGParcellationPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atlas_root = root / 'ORG-Atlas'
+            _build_synthetic_org_atlas(atlas_root)
+
+            in_dir = root / 'subjects'
+            in_dir.mkdir()
+            subj_paths = []
+            for s_idx in range(3):
+                fibers = (
+                    _bundle_coords(-35.0, 0.0, 4 + s_idx, n_pts=19, step=3.0, seed=400 + s_idx * 10)
+                    + _bundle_coords(35.0, 0.0, 4 + s_idx, n_pts=21, step=3.0, seed=401 + s_idx * 10)
+                    + _bundle_coords(0.0, 35.0, 4 + s_idx, n_pts=23, step=3.0, commissural=True, seed=402 + s_idx * 10)
+                )
+                p = in_dir / f'sub-{s_idx + 1:02d}.vtp'
+                wma.io.write_polydata(self._build_tagged_non_ukf_polydata(fibers), str(p))
+                subj_paths.append(p)
+
+            single_out = root / 'single_out'
+            batch_out = root / 'batch_out'
+            pipe = ORGParcellationPipeline(atlas_root, reg_mode='rig', jobs=2, gpu=False)
+            try:
+                for p in subj_paths:
+                    pipe.run(p, single_out)
+                batch_res = pipe.run_batch(in_dir, batch_out)
+            finally:
+                pipe.close()
+
+            self.assertEqual(batch_res.summary['succeeded_subjects'], 3)
+            for p in subj_paths:
+                cid = p.stem
+                qc_s = json.loads((single_out / cid / 'qc_summary.json').read_text())
+                qc_b = json.loads((batch_out / cid / 'qc_summary.json').read_text())
+                self.assertEqual(qc_s['tracts'], qc_b['tracts'])
+                for tract_name in ('T_AF_left.vtp', 'T_AF_right.vtp', 'T_CC1.vtp'):
+                    pd_s = wma.io.read_polydata(str(single_out / cid / 'AnatomicalTracts' / tract_name))
+                    pd_b = wma.io.read_polydata(str(batch_out / cid / 'AnatomicalTracts' / tract_name))
+                    self.assertEqual(pd_s.GetNumberOfLines(), pd_b.GetNumberOfLines())
+                    np.testing.assert_array_equal(
+                        vtk_to_numpy(pd_s.GetPoints().GetData()),
+                        vtk_to_numpy(pd_b.GetPoints().GetData()),
+                    )
+                    for cname in ('fiber_uid', 'ClusterNumber', 'EmbeddingCoordinate'):
+                        np.testing.assert_array_equal(
+                            vtk_to_numpy(pd_s.GetCellData().GetArray(cname)),
+                            vtk_to_numpy(pd_b.GetCellData().GetArray(cname)),
+                        )
+                    for pname in ('orig_point_id', 'orig_fa', 'HemisphereLocation', 'cluster_idx'):
+                        np.testing.assert_array_equal(
+                            vtk_to_numpy(pd_s.GetPointData().GetArray(pname)),
+                            vtk_to_numpy(pd_b.GetPointData().GetArray(pname)),
+                        )
+
+    def test_slicer_free_ukf_multitensor_vectors_and_lps_normalization(self):
+        from whitematteranalysis.pipelines.org import ORGParcellationPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atlas_root = root / 'ORG-Atlas'
+            _build_synthetic_org_atlas(atlas_root)
+
+            ras_fibers = (
+                _bundle_coords(-35.0, 0.0, 4, n_pts=15, step=3.5, seed=501)
+                + _bundle_coords(35.0, 0.0, 4, n_pts=15, step=3.5, seed=502)
+                + _bundle_coords(0.0, 35.0, 4, n_pts=15, step=3.5, commissural=True, seed=503)
+            )
+            ras_pd = self._build_tagged_non_ukf_polydata(ras_fibers)
+            n_pts = ras_pd.GetNumberOfPoints()
+            rng = np.random.RandomState(505)
+            # Build 2 symmetric diffusion tensors (UKF tensor1 + tensor2) and active vectors
+            A1 = rng.normal(size=(n_pts, 3, 3)).astype(np.float32)
+            T1 = (np.einsum('nij,nkj->nik', A1, A1) + np.eye(3, dtype=np.float32)).reshape(n_pts, 9)
+            A2 = rng.normal(size=(n_pts, 3, 3)).astype(np.float32)
+            T2 = (np.einsum('nij,nkj->nik', A2, A2) + 0.5 * np.eye(3, dtype=np.float32)).reshape(n_pts, 9)
+            V = rng.normal(size=(n_pts, 3)).astype(np.float32)
+
+            t1_vtk = numpy_to_vtk(T1.copy(), deep=True)
+            t1_vtk.SetName('tensor1')
+            ras_pd.GetPointData().AddArray(t1_vtk)
+            ras_pd.GetPointData().SetTensors(t1_vtk)
+
+            t2_vtk = numpy_to_vtk(T2.copy(), deep=True)
+            t2_vtk.SetName('tensor2')
+            ras_pd.GetPointData().AddArray(t2_vtk)
+
+            vec_vtk = numpy_to_vtk(V.copy(), deep=True)
+            vec_vtk.SetName('flow_vec')
+            ras_pd.GetPointData().AddArray(vec_vtk)
+            ras_pd.GetPointData().SetVectors(vec_vtk)
+
+            ras_path = root / 'ukf-ras.vtp'
+            wma.io.write_polydata(ras_pd, str(ras_path))
+
+            # Construct equivalent LPS-tagged UKF input
+            lps_fibers = [c * np.array([-1.0, -1.0, 1.0]) for c in ras_fibers]
+            lps_pd = self._build_tagged_non_ukf_polydata(lps_fibers)
+            T1_lps = T1.copy()
+            T1_lps[:, [2, 5, 6, 7]] *= -1
+            T2_lps = T2.copy()
+            T2_lps[:, [2, 5, 6, 7]] *= -1
+            V_lps = V.copy()
+            V_lps[:, :2] *= -1
+            t1_lps_vtk = numpy_to_vtk(T1_lps, deep=True)
+            t1_lps_vtk.SetName('tensor1')
+            lps_pd.GetPointData().AddArray(t1_lps_vtk)
+            lps_pd.GetPointData().SetTensors(t1_lps_vtk)
+            t2_lps_vtk = numpy_to_vtk(T2_lps, deep=True)
+            t2_lps_vtk.SetName('tensor2')
+            lps_pd.GetPointData().AddArray(t2_lps_vtk)
+            vec_lps_vtk = numpy_to_vtk(V_lps, deep=True)
+            vec_lps_vtk.SetName('flow_vec')
+            lps_pd.GetPointData().AddArray(vec_lps_vtk)
+            lps_pd.GetPointData().SetVectors(vec_lps_vtk)
+            space_lps = vtk.vtkStringArray()
+            space_lps.SetName('SPACE')
+            space_lps.InsertNextValue('LPS')
+            lps_pd.GetFieldData().AddArray(space_lps)
+            lps_path = root / 'ukf-lps.vtp'
+            wma.io.write_polydata(lps_pd, str(lps_path))
+
+            pipe = ORGParcellationPipeline(atlas_root, reg_mode='rig', jobs=2, gpu=False)
+            try:
+                res_ras_k0 = pipe.run(ras_path, root / 'out_ras_k0', keep_intermediates=0)
+                res_ras_k2 = pipe.run(ras_path, root / 'out_ras_k2', keep_intermediates=2)
+                res_lps_k0 = pipe.run(lps_path, root / 'out_lps_k0', keep_intermediates=0)
+            finally:
+                pipe.close()
+
+            self.assertEqual(res_ras_k0.qc_summary['tracts'], res_ras_k2.qc_summary['tracts'])
+            self.assertEqual(res_ras_k0.qc_summary['tracts'], res_lps_k0.qc_summary['tracts'])
+            self.assertGreater(res_lps_k0.qc_summary['tracts']['T_AF_left.vtp']['fibers'], 0)
+
+            for tract_name in ('T_AF_left.vtp', 'T_AF_right.vtp', 'T_CC1.vtp'):
+                pd_rk0 = wma.io.read_polydata(str(res_ras_k0.tracts_dir / tract_name))
+                pd_rk2 = wma.io.read_polydata(str(res_ras_k2.tracts_dir / tract_name))
+                pd_lk0 = wma.io.read_polydata(str(res_lps_k0.tracts_dir / tract_name))
+                if pd_rk0.GetNumberOfLines() == 0:
+                    continue
+                self.assertEqual(pd_rk0.GetPointData().GetTensors().GetName(), 'tensor1')
+                self.assertEqual(pd_rk2.GetPointData().GetTensors().GetName(), 'tensor1')
+                self.assertEqual(pd_lk0.GetPointData().GetTensors().GetName(), 'tensor1')
+                self.assertEqual(pd_rk0.GetPointData().GetVectors().GetName(), 'flow_vec')
+                self.assertEqual(pd_lk0.GetFieldData().GetAbstractArray('SPACE').GetValue(0), 'RAS')
+
+                pt_ids = vtk_to_numpy(pd_rk0.GetPointData().GetArray('orig_point_id')).astype(np.int64)
+                np.testing.assert_array_equal(vtk_to_numpy(pd_rk0.GetPointData().GetArray('tensor1')), T1[pt_ids])
+                np.testing.assert_array_equal(vtk_to_numpy(pd_rk0.GetPointData().GetArray('tensor2')), T2[pt_ids])
+                np.testing.assert_array_equal(vtk_to_numpy(pd_rk0.GetPointData().GetArray('flow_vec')), V[pt_ids])
+                np.testing.assert_array_equal(
+                    vtk_to_numpy(pd_lk0.GetPoints().GetData()),
+                    vtk_to_numpy(pd_rk0.GetPoints().GetData()),
+                )
+                np.testing.assert_array_equal(
+                    vtk_to_numpy(pd_lk0.GetPointData().GetArray('tensor1')),
+                    T1[pt_ids],
+                )
+                np.testing.assert_array_equal(
+                    vtk_to_numpy(pd_lk0.GetPointData().GetArray('tensor2')),
+                    T2[pt_ids],
+                )
+                np.testing.assert_array_equal(
+                    vtk_to_numpy(pd_lk0.GetPointData().GetArray('flow_vec')),
+                    V[pt_ids],
+                )
+
+    def test_async_batch_progress_ordering_skip_existing_and_sync_parity(self):
+        import threading
+        from whitematteranalysis.pipelines.org import ORGParcellationPipeline, PIPELINE_STAGES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atlas_root = root / 'ORG-Atlas'
+            _build_synthetic_org_atlas(atlas_root)
+
+            in_dir = root / 'batch_in'
+            in_dir.mkdir()
+            for idx in range(3):
+                fibers = (
+                    _bundle_coords(-35.0, 0.0, 4, n_pts=17, step=3.0, seed=600 + idx * 10)
+                    + _bundle_coords(35.0, 0.0, 4, n_pts=17, step=3.0, seed=601 + idx * 10)
+                    + _bundle_coords(0.0, 35.0, 4, n_pts=17, step=3.0, commissural=True, seed=602 + idx * 10)
+                )
+                wma.io.write_polydata(
+                    self._build_tagged_non_ukf_polydata(fibers),
+                    str(in_dir / f'sub-{idx + 1:02d}.vtp'),
+                )
+
+            main_ident = threading.get_ident()
+            events = []
+
+            def _on_progress(cid, stage):
+                self.assertEqual(threading.get_ident(), main_ident)
+                events.append((cid, stage))
+
+            out_async = root / 'out_async'
+            out_sync = root / 'out_sync'
+            with ORGParcellationPipeline(atlas_root, reg_mode='rig', jobs=2, gpu=False) as pipe:
+                res_async = pipe.run_batch(in_dir, out_async, progress=_on_progress)
+                with patch.dict(os.environ, {'WMA_ORG_ASYNC_BATCH': '0'}):
+                    res_sync = pipe.run_batch(in_dir, out_sync)
+
+                # Progress events fire on calling thread in strict subject & stage order
+                expected_events = [
+                    (f'sub-{i:02d}', st)
+                    for i in (1, 2, 3)
+                    for st in PIPELINE_STAGES
+                ]
+                self.assertEqual(events, expected_events)
+                self.assertEqual(
+                    [r['case_id'] for r in res_async.summary['subjects']],
+                    ['sub-01', 'sub-02', 'sub-03'],
+                )
+                for cid in ('sub-01', 'sub-02', 'sub-03'):
+                    for tract_name in ('T_AF_left.vtp', 'T_AF_right.vtp', 'T_CC1.vtp'):
+                        pa = wma.io.read_polydata(str(out_async / cid / 'AnatomicalTracts' / tract_name))
+                        ps = wma.io.read_polydata(str(out_sync / cid / 'AnatomicalTracts' / tract_name))
+                        np.testing.assert_array_equal(
+                            vtk_to_numpy(pa.GetPoints().GetData()),
+                            vtk_to_numpy(ps.GetPoints().GetData()),
+                        )
+
+                # Mixed skip_existing: remove sub-02 so sub-01 & sub-03 are skipped and sub-02 runs
+                import shutil
+                shutil.rmtree(out_async / 'sub-02')
+                res_resume = pipe.run_batch(in_dir, out_async, skip_existing=True)
+                self.assertEqual(
+                    [(r['index'], r['case_id'], r['status']) for r in res_resume.summary['subjects']],
+                    [(1, 'sub-01', 'skipped'), (2, 'sub-02', 'ok'), (3, 'sub-03', 'skipped')],
+                )
 
 
 if __name__ == '__main__':
