@@ -295,7 +295,7 @@ def _run_pure_python(inputs, transform_paths, transform_cache, outdir, workers,
                 tx = _thread_transform(str(tf_path))
                 if is_lps:
                     tx = wma.transform.compose_ras_transforms([lps_to_ras, tx])
-                hardened = wma.transform.apply_transform_to_polydata(pd, tx)
+                hardened = wma.transform.apply_transform_to_polydata(pd, tx, points_only=True)
                 if not keep_tensors_unrotated and wma.transform.has_tensor_data(pd):
                     try:
                         rotated = wma.transform.reorient_tensor_data(pd, hardened, tx)

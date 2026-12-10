@@ -240,6 +240,17 @@ class TransformModuleTests(unittest.TestCase):
             vtk_to_numpy(actual.GetPoints().GetData()),
             vtk_to_numpy(expected.GetPoints().GetData()))
 
+        # points_only=True skips vtkTransformPolyDataFilter on 9-comp tensors without vectors/normals
+        with patch.object(vtk, 'vtkTransformPolyDataFilter',
+                          wraps=vtk.vtkTransformPolyDataFilter) as filter_cls_fast:
+            fast_actual = wma.transform.apply_affine_to_polydata(tensor_pd, tx, points_only=True)
+        self.assertEqual(filter_cls_fast.call_count, 0)
+        np.testing.assert_allclose(
+            vtk_to_numpy(fast_actual.GetPoints().GetData()),
+            vtk_to_numpy(expected.GetPoints().GetData()),
+            atol=1e-12,
+        )
+
     def test_read_itk_affine_matrix_ras_against_io_and_centered_fixture(self):
         tx = vtk.vtkTransform()
         tx.Translate(12.5, -7.25, 3.75)
@@ -783,6 +794,61 @@ class DirectSamplingTests(unittest.TestCase):
         no_pts_src.GetPointData().SetTensors(tarr)
         with self.assertRaises(ValueError):
             wma.transform.reorient_tensor_data(no_pts_src, vtk.vtkPolyData(), vtk.vtkGeneralTransform())
+
+        # Closed-form 3x3 PPD + similarity R T R^T fast path across spectral edge cases
+        q_rot, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        edge_tensors = np.stack([
+            np.zeros((3, 3)),
+            2.5 * np.eye(3),
+            q_rot @ np.diag([1.0, 1.0, 4.0]) @ q_rot.T,
+            q_rot @ np.diag([1.0, 4.0, 4.0]) @ q_rot.T,
+            q_rot @ np.diag([1.0, 1.0 + 1e-7, 4.0]) @ q_rot.T,
+            q_rot @ np.diag([0.5, 1.8, 3.7]) @ q_rot.T,
+        ])
+        sim_M = 2.3 * q_rot  # uniform scale * orthogonal: M^T M = alpha I
+        sim_actual = wma.transform._ppd_reorient(edge_tensors, sim_M)
+        np.testing.assert_allclose(sim_actual, q_rot @ edge_tensors @ q_rot.T, atol=1e-12)
+
+        shear_J = np.stack([np.eye(3) + 0.15 * rng.normal(size=(3, 3)) for _ in range(len(edge_tensors))])
+        shear_actual = wma.transform._ppd_reorient(edge_tensors, shear_J)
+        for idx in range(len(edge_tensors)):
+            np.testing.assert_allclose(
+                shear_actual[idx], _reference_ppd(edge_tensors[idx], shear_J[idx]), atol=1e-11)
+
+        # Analytic chain extractor handles composite linear+forward BSpline and skips inverted BSpline
+        with tempfile.TemporaryDirectory() as tmp_chain:
+            comp_tfm = Path(tmp_chain) / 'comp_bs.tfm'
+            coeffs = rng.uniform(-1.5, 1.5, size=(64, 3))
+            comp_tfm.write_text(
+                '#Insight Transform File V1.0\n'
+                '#Transform 0\nTransform: CompositeTransform_double_3_3\n'
+                '#Transform 1\nTransform: AffineTransform_double_3_3\n'
+                'Parameters: 0.96 -0.08 0.03 0.08 1.01 -0.02 -0.03 0.02 0.99 2.0 -1.5 3.0\n'
+                'FixedParameters: 1.0 -1.0 2.0\n'
+                '#Transform 2\nTransform: BSplineTransform_double_3_3\n'
+                'Parameters: ' + ' '.join(f'{v:.15g}' for v in coeffs.T.ravel()) + '\n'
+                'FixedParameters: 4 4 4 -90 -90 -90 60 60 60 1 0 0 0 1 0 0 0 1\n',
+                encoding='utf-8',
+            )
+            tx_inv = wma.transform.read_itk_transform_ras(str(comp_tfm), inverse=True)
+            tx_fwd = wma.transform.read_itk_transform_ras(str(comp_tfm), inverse=False)
+            chain = wma.transform._extract_analytic_chain(tx_inv)
+            self.assertIsNotNone(chain)
+            self.assertIsNone(wma.transform._extract_analytic_chain(tx_fwd))
+
+            from whitematteranalysis.gpu import harden as gpu_harden
+            if gpu_harden.torch is not None:
+                probe_pts = rng.uniform(-140, 140, size=(48, 3))
+                pts_t, jac_t = gpu_harden.eval_analytic_chain_torch(
+                    probe_pts, chain, need_jacobian=True, device='cpu')
+                tx_inv.Update()
+                for idx in range(len(probe_pts)):
+                    mp, jc = [0.0] * 3, [[0.0] * 3 for _ in range(3)]
+                    tx_inv.InternalTransformDerivative(probe_pts[idx].tolist(), mp, jc)
+                    np.testing.assert_allclose(pts_t[idx], mp, atol=1e-12)
+                    np.testing.assert_allclose(jac_t[idx], jc, atol=1e-12)
+                ppd_t = gpu_harden.ppd_reorient_torch(edge_tensors, shear_J, device='cpu')
+                np.testing.assert_allclose(ppd_t, shear_actual, atol=1e-12)
 
         # HDF5 transform stored with non-.h5 extension (.tfm) returns transform object, not list
         try:
